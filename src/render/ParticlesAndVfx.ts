@@ -21,6 +21,8 @@ export const PARTICLE_RING = 8;
 export const PARTICLE_KELP = 9;
 export const PARTICLE_SPONGE = 10;
 export const PARTICLE_CAPSULE = 11;
+export const PARTICLE_PIXEL_BUBBLE = 12;
+export const PARTICLE_PIXEL_PUFF = 13;
 
 export class ParticlesAndVfx {
   readonly active = new Uint8Array(MAX_PARTICLES);
@@ -705,26 +707,29 @@ export class ParticlesAndVfx {
       // Crisp turquoise fin-kick bubble & slipstream trail behind diver flippers
       const swimSpd = Math.hypot(dive.diver.vx, dive.diver.vy);
       if (swimSpd > 0.65 || dive.diver.dashActive) {
-        const finRate = settings.reducedMotion ? 0.18 : dive.diver.dashActive ? 0.024 : 0.068;
+        // Denser, finer pixel-bubble plume: many tiny crisp bubbles instead of a few large rounds
+        const finRate = settings.reducedMotion ? 0.12 : dive.diver.dashActive ? 0.014 : 0.026;
         this.finAccum += dt;
         const tailX = dive.diver.x - dive.diver.facing * 1.12;
         const tailY = dive.diver.y + 0.12;
         while (this.finAccum >= finRate) {
           this.finAccum -= finRate;
-          const kickOff = (this.rand() - 0.5) * 0.44;
-          const isPearl = !dive.diver.dashActive && this.rand() < 0.35;
+          const kickOff = (this.rand() - 0.5) * 0.5;
+          const roll = this.rand();
+          const isPearl = !dive.diver.dashActive && roll < 0.12;
+          const isRound = roll > 0.9;
           this.spawn(
-            tailX + (this.rand() - 0.5) * 0.22,
+            tailX + (this.rand() - 0.5) * 0.3,
             tailY + kickOff,
-            -dive.diver.vx * 0.26 + (this.rand() - 0.5) * 0.65,
-            -dive.diver.vy * 0.18 - 0.55 - this.rand() * 0.75,
-            dive.diver.dashActive ? 0.22 + this.rand() * 0.20 : 0.14 + this.rand() * 0.14,
-            dive.diver.dashActive ? 0.72 + this.rand() * 0.42 : 0.56 + this.rand() * 0.34,
-            0.22,
+            -dive.diver.vx * 0.26 + (this.rand() - 0.5) * 0.75,
+            -dive.diver.vy * 0.18 - 0.6 - this.rand() * 0.9,
+            isRound ? 0.12 + this.rand() * 0.08 : dive.diver.dashActive ? 0.1 + this.rand() * 0.08 : 0.065 + this.rand() * 0.075,
+            dive.diver.dashActive ? 0.7 + this.rand() * 0.45 : 0.6 + this.rand() * 0.45,
+            isPearl ? 0.22 : 0.72,
             0.97,
-            0.99,
-            dive.diver.dashActive ? 0.94 : 0.82,
-            isPearl ? PARTICLE_ORB : PARTICLE_BUBBLE,
+            1.0,
+            dive.diver.dashActive ? 0.94 : 0.86,
+            isPearl ? PARTICLE_ORB : isRound ? PARTICLE_BUBBLE : PARTICLE_PIXEL_BUBBLE,
             0,
             1.45,
             isPearl ? -0.6 : -1.75,
@@ -784,8 +789,8 @@ export class ParticlesAndVfx {
             0.88,
             0.99,
             0.90,
-            0.34,
-            PARTICLE_ORB,
+            0.36,
+            PARTICLE_PIXEL_PUFF,
             0,
             0.48,
             -0.36,
@@ -803,12 +808,34 @@ export class ParticlesAndVfx {
               1.0,
               0.96,
               0.86,
-              0.44,
-              PARTICLE_ORB,
+              0.34,
+              PARTICLE_PIXEL_PUFF,
               0,
               0.56,
               -0.38,
               0.68,
+            );
+          }
+          // Pixel steam wisps curling up off freshly served nigiri plates
+          for (let i = 0; i < sushi.customers.length; i++) {
+            const c = sushi.customers[i]!;
+            if (c.state !== "eating" || this.rand() > 0.7) continue;
+            this.spawn(
+              c.x - 0.1 + (this.rand() - 0.5) * 0.5,
+              -0.02,
+              (this.rand() - 0.5) * 0.2,
+              -0.7 - this.rand() * 0.45,
+              0.16 + this.rand() * 0.12,
+              0.95 + this.rand() * 0.4,
+              0.98,
+              0.97,
+              0.92,
+              0.42,
+              PARTICLE_PIXEL_PUFF,
+              0,
+              0.45,
+              -0.3,
+              0.5,
             );
           }
           // Soft ambient savory steam curl rising toward the right-side stainless exhaust hood

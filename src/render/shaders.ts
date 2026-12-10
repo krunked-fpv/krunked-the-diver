@@ -9,6 +9,7 @@
  */
 import * as THREE from "three";
 import { PixelSurface, mixHex, ramp } from "../assets/proceduralPack.js";
+import type { AtlasFrameRect } from "../assets/proceduralPack.js";
 
 export interface TopCapCausticUniforms {
   readonly uTime: { value: number };
@@ -641,7 +642,57 @@ function menuPlaque(seed: number): DecalPainter {
   };
 }
 
+/** Gnarled sakura branch reaching in from the right edge, heavy with dark-pink pixel blossom clusters. */
+function sakuraBranch(seed: number): DecalPainter {
+  return (s) => {
+    const w = s.w;
+    const h = s.h;
+    const bark = ramp(0x4a2a26);
+    // main limb entering from the upper-right, drooping toward the left
+    const pts: number[] = [];
+    for (let k = 0; k <= 8; k++) {
+      const t = k / 8;
+      pts.push(w - 1 - t * (w * 0.92), h * 0.16 + Math.sin(t * 2.6) * h * 0.22 + t * h * 0.22 + (hashDet(seed, k, 3) - 0.5) * 4);
+    }
+    s.mat(bark, { vgrad: 0.5 });
+    for (let k = 0; k < 8; k++) s.mLine(pts[k * 2]!, pts[k * 2 + 1]!, pts[k * 2 + 2]!, pts[k * 2 + 3]!, Math.max(1.5, 5 - k * 0.5));
+    // side twigs
+    const tips: number[] = [];
+    for (let k = 1; k < 8; k++) {
+      const bx = pts[k * 2]!;
+      const by = pts[k * 2 + 1]!;
+      const up = hashDet(seed, k, 7) > 0.5 ? -1 : 1;
+      const tx = bx - 6 - hashDet(seed, k, 11) * 10;
+      const ty = by + up * (5 + hashDet(seed, k, 13) * 9);
+      s.mLine(bx, by, tx, ty, 1.5);
+      tips.push(tx, ty);
+    }
+    for (let k = 0; k <= 8; k += 2) tips.push(pts[k * 2]!, pts[k * 2 + 1]!);
+    // blossom clusters (two tone pink, baked & outlined)
+    s.mat(ramp(0xd0507a), { vgrad: 0.6 });
+    for (let k = 0; k < tips.length; k += 2) {
+      const cx = tips[k]!;
+      const cy = tips[k + 1]!;
+      const n = 3 + Math.floor(hashDet(seed, k, 17) * 3);
+      for (let j = 0; j < n; j++) {
+        s.mEllipse(cx + (hashDet(seed, k * 5 + j, 19) - 0.5) * 9, cy + (hashDet(seed, k * 5 + j, 23) - 0.5) * 7, 2.6, 2.3);
+      }
+    }
+    s.bake().selOut();
+    // pale petal hearts, falling petals
+    for (let k = 0; k < tips.length; k += 2) {
+      s.px(tips[k]! - 1, tips[k + 1]! - 1, 0xffd2e2);
+      s.px(tips[k]! + 2, tips[k + 1]! + 1, 0xffe8f0);
+    }
+    for (let k = 0; k < 7; k++) {
+      s.px(hashDet(seed, k, 29) * w * 0.85, h * 0.55 + hashDet(seed, k, 31) * h * 0.42, k % 2 === 0 ? 0xf08ab0 : 0xc04070);
+    }
+  };
+}
+
 const DECAL_DEFS: ReadonlyArray<readonly [string, number, number, DecalPainter]> = [
+  ["sakura_a", 120, 64, sakuraBranch(5)],
+  ["sakura_b", 96, 56, sakuraBranch(19)],
   ["karst_a", 112, 176, karstTower(11)],
   ["karst_b", 96, 150, karstTower(29)],
   ["karst_c", 128, 132, karstTower(53)],
@@ -958,20 +1009,30 @@ export function createOceanBackdropMaterial(): THREE.ShaderMaterial {
           vec3 skyCol = mix(skyHorizon, skyMid, smoothstep(0.0, 0.34, h));
           skyCol = mix(skyCol, skyZenith, smoothstep(0.28, 1.0, h));
 
-          // Soft radiant sun disk & warm atmospheric scattering corona in open azure sky
-          vec2 sunPos = vec2(-13.8, 12.6);
-          float sd = length((vWorldPos.xy - sunPos) * vec2(0.78, 1.0));
-          float halo = exp(-sd * 0.085) * 0.44 * uSunStrength;
-          float core = smoothstep(3.1, 1.2, sd) * 0.80 * uSunStrength;
-          skyCol += sunCol * (halo + core);
+          // Blazing radiant sun: HDR white-gold core (feeds the bloom), warm scattering corona,
+          // slow-turning sunburst rays and a faint prismatic circular lens halo
+          vec2 sunPos = vec2(-27.5, 11.4);
+          vec2 sdv = (vWorldPos.xy - sunPos) * vec2(0.78, 1.0);
+          float sd = length(sdv);
+          float halo = exp(-sd * 0.075) * 0.5 * uSunStrength;
+          float core = smoothstep(3.3, 1.1, sd) * 1.55 * uSunStrength;
+          skyCol += sunCol * halo + mix(sunCol, vec3(1.0, 0.98, 0.9), 0.6) * core;
+          float ang = atan(sdv.y, sdv.x);
+          float rays = pow(abs(sin(ang * 7.0 + uTime * 0.03)), 10.0) + 0.6 * pow(abs(sin(ang * 11.0 - uTime * 0.02 + 1.3)), 14.0);
+          skyCol += vec3(1.0, 0.9, 0.66) * rays * exp(-sd * 0.06) * smoothstep(2.0, 5.0, sd) * 0.16 * uSunStrength;
+          float ring = exp(-pow((sd - 8.6) / 0.75, 2.0));
+          vec3 prism = mix(vec3(1.0, 0.72, 0.5), vec3(0.62, 0.9, 1.0), smoothstep(7.8, 9.4, sd));
+          skyCol += prism * ring * 0.085 * uSunStrength;
 
-          // Warm sunlit horizon flare: a low golden haze band brightest beneath the sun,
-          // plus a thin anamorphic streak hugging the waterline
-          float horizonBand = exp(-wy * 0.42) * (0.55 + 0.45 * exp(-abs(vWorldPos.x - sunPos.x) * 0.035));
-          vec3 flareCol = mix(sunCol, vec3(1.0, 0.78, 0.46), 0.55);
-          skyCol += flareCol * horizonBand * 0.34 * uSunStrength;
-          float streak = exp(-abs(wy - 0.35) * 3.2) * exp(-abs(vWorldPos.x - sunPos.x) * 0.02);
-          skyCol += vec3(1.0, 0.86, 0.6) * streak * 0.22 * uSunStrength;
+          // Huge luminous white-gold horizon sunburst: a broad flattened glow pooled on the
+          // horizon beneath the sun, a golden haze band and an anamorphic waterline streak
+          float horizonBand = exp(-wy * 0.36) * (0.55 + 0.45 * exp(-abs(vWorldPos.x - sunPos.x) * 0.03));
+          vec3 flareCol = mix(sunCol, vec3(1.0, 0.8, 0.5), 0.5);
+          skyCol += flareCol * horizonBand * 0.42 * uSunStrength;
+          float burst = exp(-length((vWorldPos.xy - vec2(sunPos.x * 0.85, 0.6)) * vec2(0.03, 0.26)));
+          skyCol += vec3(1.0, 0.95, 0.8) * burst * 0.62 * uSunStrength;
+          float streak = exp(-abs(wy - 0.35) * 3.0) * exp(-abs(vWorldPos.x - sunPos.x) * 0.018);
+          skyCol += vec3(1.0, 0.88, 0.62) * streak * 0.34 * uSunStrength;
 
           // Layered painterly coastal cumulus cloud bands receding softly toward horizon
           vec2 cuv = vec2(vWorldPos.x * 0.024 + uTime * 0.0055, (wy - 3.0) * 0.085);
@@ -1024,6 +1085,20 @@ export function createOceanBackdropMaterial(): THREE.ShaderMaterial {
   });
 }
 
+/** Waterline foam anchors on the surface skyline: [x, z, half-width, strength]. */
+const OCEAN_FOAM_ANCHORS: ReadonlyArray<readonly [number, number, number, number]> = [
+  [-16.5, -24.0, 3.6, 0.85], // palm islet
+  [-18.4, -23.4, 3.0, 0.6],
+  [18.2, -22.6, 4.4, 0.8], // stilt sushi shack
+  [25.0, -23.4, 2.6, 0.55],
+  [-29.0, -29.0, 4.2, 0.62], // near karst towers
+  [31.0, -29.0, 4.6, 0.62],
+  [-36.0, -38.0, 5.0, 0.36], // mid karst towers (fainter with distance)
+  [-22.0, -38.0, 3.4, 0.34],
+  [22.0, -38.0, 4.4, 0.34],
+  [37.0, -38.0, 4.0, 0.34],
+];
+
 /** Translucent animated 3D coastal sea plane with specular glint, foam wake, and cross-section crest line. */
 export function createOceanSurfaceMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -1040,6 +1115,7 @@ export function createOceanSurfaceMaterial(): THREE.ShaderMaterial {
       uSunCol: { value: new THREE.Color("#fff5d6") },
       uSunStrength: { value: 1.0 },
       uBoatWakeX: { value: 0 },
+      uFoamAnchors: { value: OCEAN_FOAM_ANCHORS.map((a) => new THREE.Vector4(a[0], a[1], a[2], a[3])) },
       uColorblind: { value: 0 },
     },
     vertexShader: /* glsl */ `
@@ -1067,11 +1143,18 @@ export function createOceanSurfaceMaterial(): THREE.ShaderMaterial {
       uniform vec3 uSunCol;
       uniform float uSunStrength;
       uniform float uBoatWakeX;
+      uniform vec4 uFoamAnchors[${OCEAN_FOAM_ANCHORS.length}];
       uniform int uColorblind;
       varying vec3 vWorldPos;
       varying float vWaveH;
 
       ${COLORBLIND_GLSL}
+
+      float wHash(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 19.19);
+        return fract(p.x * p.y);
+      }
 
       void main() {
         vec3 deepCol = pow(max(uDeepCol, vec3(0.0)), vec3(1.0 / 2.2));
@@ -1098,12 +1181,32 @@ export function createOceanSurfaceMaterial(): THREE.ShaderMaterial {
         float specTight = pow(max(dot(N, H), 0.0), 160.0) * 0.85 * uSunStrength;
         col += sunCol * (specBroad + specTight);
 
-        // Soft animated elliptical foam ring around the floating dive trawler hull
-        vec2 wakeP = vec2((vWorldPos.x - uBoatWakeX) / 6.3, (vWorldPos.z + 0.15) / 2.25);
+        // Shimmering golden-white specular sun-path: a widening glitter road from the
+        // low sun toward the viewer, broken into crisp pixel glints by the swell
+        float sunPathX = cameraPosition.x + (-27.5 - cameraPosition.x) * clamp((cameraPosition.z - vWorldPos.z) / (cameraPosition.z + 64.0), 0.0, 1.0);
+        float pathW = mix(1.1, 6.5, smoothstep(0.0, 0.85, zDist));
+        float pathMask = exp(-pow((vWorldPos.x - sunPathX) / pathW, 2.0)) * smoothstep(-0.05, 0.12, zDist);
+        vec2 gcell = floor(vec2(vWorldPos.x * 2.6, vWorldPos.z * 5.5 + uTime * 1.7));
+        float glint = step(0.86 - pathMask * 0.3, wHash(gcell + floor(uTime * 3.0) * 0.37)) * step(0.0, nx + nz * 0.6);
+        col += mix(sunCol, vec3(1.0, 0.86, 0.52), 0.35) * pathMask * (0.16 + glint * 1.35) * uSunStrength;
+
+        // Bright white waterline foam collar hugging the trawler hull (+ soft lapping ring)
+        vec2 wakeP = vec2((vWorldPos.x - uBoatWakeX - 0.45) / 6.7, (vWorldPos.z + 0.3) / 2.55);
         float wd = length(wakeP);
-        float rippleRing = smoothstep(0.09, 0.0, abs(wd - (1.03 + 0.04 * sin(uTime * 2.4 + vWorldPos.x * 0.8))));
-        float innerFoam = smoothstep(1.02, 0.82, wd) * smoothstep(0.55, 0.86, wd) * 0.55;
-        float foam = clamp(rippleRing * 0.78 + innerFoam, 0.0, 0.92);
+        float lap = 0.05 * sin(uTime * 2.4 + vWorldPos.x * 0.8) + 0.025 * sin(uTime * 3.7 - vWorldPos.x * 1.9);
+        float rippleRing = smoothstep(0.07, 0.0, abs(wd - (1.1 + lap)));
+        float collar = smoothstep(1.02 + lap, 0.9, wd) * smoothstep(0.55, 0.8, wd);
+        float chunk = step(0.38, wHash(floor(vWorldPos.xz * vec2(5.0, 9.0)) + floor(uTime * 4.0)));
+        float foam = clamp(rippleRing * 0.62 + collar * (0.72 + 0.28 * chunk), 0.0, 0.96);
+
+        // Waterline foam lapping the bases of karst islets, reef rocks & the stilt shack
+        for (int i = 0; i < ${OCEAN_FOAM_ANCHORS.length}; i++) {
+          vec4 fa = uFoamAnchors[i];
+          float along = smoothstep(fa.z, fa.z - 1.2, abs(vWorldPos.x - fa.x));
+          float band = exp(-pow((vWorldPos.z - fa.y - 0.9 - 0.3 * sin(uTime * 1.6 + vWorldPos.x)) / 1.05, 2.0));
+          float brk = 0.55 + 0.45 * step(0.35, wHash(floor(vec2(vWorldPos.x * 3.0, uTime * 2.0 + fa.x))));
+          foam = max(foam, along * band * brk * fa.w);
+        }
 
         // Delicate backlit crest highlights along gentle swells and soft feathered foreground cut
         float crest = smoothstep(0.16, 0.29, vWaveH) * (1.0 - zDist) * 0.30;
@@ -1205,7 +1308,16 @@ export function createNightBayBackdropMaterial(): THREE.ShaderMaterial {
 }
 
 /** Animated moonlit ocean bay water plane stretching outward behind the sushi veranda railing. */
+/** Max harbor / boat light sources reflected as soft vertical color columns on the night bay. */
+export const NIGHT_BAY_MAX_LIGHTS = 24;
+
 export function createNightBayWaterMaterial(): THREE.ShaderMaterial {
+  const lights: THREE.Vector4[] = [];
+  const colors: THREE.Color[] = [];
+  for (let i = 0; i < NIGHT_BAY_MAX_LIGHTS; i++) {
+    lights.push(new THREE.Vector4(0, 0, 0, 0));
+    colors.push(new THREE.Color(0, 0, 0));
+  }
   return new THREE.ShaderMaterial({
     depthWrite: true,
     fog: false,
@@ -1213,6 +1325,9 @@ export function createNightBayWaterMaterial(): THREE.ShaderMaterial {
     uniforms: {
       uTime: { value: 0 },
       uColorblind: { value: 0 },
+      // xyz = light world position (x, y, z), w = strength (0 = unused slot)
+      uLights: { value: lights },
+      uLightCols: { value: colors },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
@@ -1225,6 +1340,8 @@ export function createNightBayWaterMaterial(): THREE.ShaderMaterial {
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform int uColorblind;
+      uniform vec4 uLights[${NIGHT_BAY_MAX_LIGHTS}];
+      uniform vec3 uLightCols[${NIGHT_BAY_MAX_LIGHTS}];
       varying vec3 vWorldPos;
 
       ${COLORBLIND_GLSL}
@@ -1252,6 +1369,19 @@ export function createNightBayWaterMaterial(): THREE.ShaderMaterial {
         float nearEdge = exp(-max(0.0, -vWorldPos.z - 3.8) * 0.24);
         float lanternPool = 0.55 + 0.45 * cos(vWorldPos.x * 1.42);
         col += vec3(0.96, 0.58, 0.20) * nearEdge * lanternPool * (0.20 + 0.18 * shimmer);
+
+        // Harbor & boat lights: soft vertical color reflection columns broken into rippling pixel bands
+        for (int i = 0; i < ${NIGHT_BAY_MAX_LIGHTS}; i++) {
+          vec4 L = uLights[i];
+          if (L.w <= 0.0) continue;
+          float dz = vWorldPos.z - L.z;
+          if (dz < 0.0) continue;
+          float w = 0.32 + dz * 0.07;
+          float wob = sin(dz * 3.1 - uTime * 2.2 + L.x) * 0.06 * (1.0 + dz * 0.1);
+          float col1 = exp(-pow((vWorldPos.x - L.x - wob) / w, 2.0));
+          float bands = 0.45 + 0.55 * step(0.0, sin(dz * 7.5 - uTime * 3.0 + L.x * 2.0));
+          col += uLightCols[i] * col1 * bands * exp(-dz * 0.11) * L.w * 1.8;
+        }
 
         gl_FragColor = vec4(applyColorblind(col, uColorblind), 1.0);
       }
@@ -1678,6 +1808,21 @@ export function createPrimBatchMaterial(): THREE.ShaderMaterial {
           vec2 q = abs(vLocal) - vec2(0.56, 0.52);
           float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.44;
           a *= 1.0 - smoothstep(-0.06, 0.05, d);
+        } else if (mode == 12) {
+          // Crisp 6x6 pixel-art bubble: hard pixel ring, hollow core, single top-left glint pixel
+          vec2 c = floor((vLocal * 0.5 + 0.5) * 6.0) - 2.5;
+          float pr = length(c);
+          if (pr > 2.95) discard;
+          float ring = step(1.6, pr);
+          bool glint = c.x < -0.9 && c.x > -1.1 && c.y > 0.9 && c.y < 1.1;
+          col = glint ? vec3(1.0) : mix(col * 0.55, col, ring);
+          a *= glint ? 1.0 : (ring > 0.5 ? 1.0 : 0.16);
+        } else if (mode == 13) {
+          // Chunky pixel steam / vapor puff: 5x5 quantized soft blob with hard pixel edges
+          vec2 c = floor((vLocal * 0.5 + 0.5) * 5.0) - 2.0;
+          float pr = length(c);
+          if (pr > 2.3) discard;
+          a *= pr < 1.1 ? 1.0 : 0.55;
         }
 
         if (a < 0.012) discard;
@@ -1732,7 +1877,7 @@ function pushFacetQuad(
 }
 
 /**
- * Append a 3D chamfered beveled canyon stone prism (top cap, 45° beveled rim collars,
+ * Append a 3D chamfered beveled canyon stone prism (top cap, 45Â° beveled rim collars,
  * vertical rock front/side faces, and shadowed underside soffit) into grouped index lists.
  * Outer buried faces can be skipped via flags to cut triangle count and avoid internal seams.
  */
@@ -2186,6 +2331,726 @@ export function createRockArchGeometry(): THREE.BufferGeometry {
     parts.push(block);
   }
   return mergeSimpleGeometries(parts);
+}
+
+// ---------------------------------------------------------------------------
+// Blue Hole living background: terraced canyon walls, bracket corals, fish
+// schools, volumetric god-rays & light-catching plankton motes
+// ---------------------------------------------------------------------------
+
+/**
+ * Depth-banded atmospheric water haze (display space): bright teal-cyan in the
+ * sunlit Shallows, moody deep-slate teal through Medium Depth, abyssal indigo below.
+ */
+const ABYSS_HAZE_GLSL = /* glsl */ `
+vec3 abyssHaze(float depth) {
+  vec3 sh = vec3(0.24, 0.62, 0.70);
+  vec3 md = vec3(0.10, 0.29, 0.36);
+  vec3 dp = vec3(0.07, 0.07, 0.2);
+  return mix(mix(sh, md, smoothstep(28.0, 78.0, depth)), dp, smoothstep(104.0, 160.0, depth));
+}
+`;
+
+/** Shared slanted sunbeam field so the god-ray planes and the motes agree on where light falls. */
+const GOD_RAY_GLSL = /* glsl */ `
+float godRayField(vec3 wp, float t) {
+  float depth = max(0.0, -wp.y);
+  float skew = wp.x - wp.y * 0.36 + wp.z * 0.55;
+  float a = sin(skew * 0.21 + t * 0.07);
+  float b = sin(skew * 0.53 - t * 0.05 + 1.7);
+  float c = sin(skew * 0.097 + t * 0.03 + 4.1);
+  float beams = smoothstep(0.38, 0.96, a) * 0.75 + smoothstep(0.62, 0.99, b) * 0.5 + smoothstep(0.32, 0.92, c) * 0.6;
+  float flicker = 0.78 + 0.22 * sin(t * 0.8 + skew * 0.6);
+  return beams * flicker * exp(-depth * 0.026) * smoothstep(0.0, -1.2, wp.y);
+}
+`;
+
+function mergePositionNormal(parts: readonly THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  for (const g of parts) {
+    const src = g.index ? g.toNonIndexed() : g;
+    const p = src.getAttribute("position");
+    const n = src.getAttribute("normal");
+    for (let i = 0; i < p.count; i++) {
+      pos.push(p.getX(i), p.getY(i), p.getZ(i));
+      norm.push(n.getX(i), n.getY(i), n.getZ(i));
+    }
+    if (src !== g) src.dispose();
+    g.dispose();
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute("normal", new THREE.Float32BufferAttribute(norm, 3));
+  out.computeBoundingSphere();
+  return out;
+}
+
+/**
+ * Massive stepped canyon wall (normalized x,y in [-0.5, 0.5], z in [-1, 0]):
+ * stacked strata whose inner (+x) edge steps back as it rises, so every bed
+ * exposes a terrace ledge; occasional protruding beds form overhang lips.
+ */
+export function createCanyonTerraceGeometry(seed: number): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const beds = 7;
+  for (let i = 0; i < beds; i++) {
+    const y0 = -0.5 + i / beds;
+    const h = 1 / beds + 0.003;
+    const overhang = hashDet(seed, i, 3) > 0.78 && i > 1;
+    const step = overhang ? 0.02 : 0.03 + i * 0.045 + hashDet(seed, i, 5) * 0.07;
+    const x1 = 0.5 - step;
+    const w = x1 + 0.5;
+    const zf = -hashDet(seed, i, 7) * 0.16;
+    const d = 1 + zf;
+    const box = new THREE.BoxGeometry(w, h, d);
+    box.translate(-0.5 + w * 0.5, y0 + h * 0.5, -1 + d * 0.5);
+    parts.push(box);
+    // Broken block at the lip: a smaller fallen/jutting boulder course on every other bed
+    if (hashDet(seed, i, 9) > 0.45) {
+      const bw = 0.05 + hashDet(seed, i, 11) * 0.06;
+      const bh = h * (0.45 + hashDet(seed, i, 13) * 0.4);
+      const b = new THREE.BoxGeometry(bw, bh, d * 0.7);
+      b.translate(x1 + bw * 0.5 - 0.01, y0 + bh * 0.5, -1 + d * 0.65);
+      parts.push(b);
+    }
+  }
+  return mergePositionNormal(parts);
+}
+
+/**
+ * Pixel-diorama shaded canyon wall material: cream-lit terrace tops, teal
+ * vertical faces, dark undersides, world-texel strata dither, depth light
+ * falloff and per-layer (near / mid / far) depth-banded atmospheric haze.
+ */
+export function createCanyonTerraceMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    side: THREE.DoubleSide,
+    fog: false,
+    toneMapped: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uLayerHaze: { value: new THREE.Vector3(0.3, 0.52, 0.72) },
+      uNight: { value: 0 },
+      uCaustic: { value: 1 },
+      uColorblind: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      attribute float aLayer;
+      attribute float aTint;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vLayer;
+      varying float vTint;
+      varying float vLocalY;
+      void main() {
+        mat4 m = modelMatrix * instanceMatrix;
+        vec4 wp = m * vec4(position, 1.0);
+        vWorld = wp.xyz;
+        vNormal = normalize(mat3(m) * normal);
+        vLayer = aLayer;
+        vTint = aTint;
+        vLocalY = position.y;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uLayerHaze;
+      uniform float uNight;
+      uniform float uCaustic;
+      uniform int uColorblind;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vLayer;
+      varying float vTint;
+      varying float vLocalY;
+
+      ${COLORBLIND_GLSL}
+      ${ABYSS_HAZE_GLSL}
+
+      float h21(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+
+      void main() {
+        float depth = max(0.0, -vWorld.y);
+        float tMed = smoothstep(28.0, 78.0, depth);
+        float tDeep = smoothstep(104.0, 160.0, depth);
+        vec3 side = mix(mix(vec3(0.16, 0.39, 0.45), vec3(0.1, 0.24, 0.3), tMed), vec3(0.08, 0.09, 0.2), tDeep);
+        vec3 top = mix(mix(vec3(0.84, 0.86, 0.72), vec3(0.46, 0.58, 0.56), tMed), vec3(0.2, 0.22, 0.38), tDeep);
+        vec3 n = normalize(vNormal);
+        vec3 col;
+        vec2 plane;
+        if (n.y > 0.55) {
+          col = top;
+          plane = vWorld.xz;
+          // Soft caustic shimmer on sunlit terraces
+          float cz = sin(vWorld.x * 1.3 + uTime * 0.9) * sin(vWorld.z * 1.7 - uTime * 0.7);
+          col += vec3(0.16, 0.14, 0.08) * smoothstep(0.35, 0.9, cz) * uCaustic * (1.0 - tMed);
+        } else if (n.y < -0.55) {
+          col = side * 0.4;
+          plane = vWorld.xz;
+        } else if (abs(n.z) > 0.55) {
+          col = side;
+          plane = vWorld.xy;
+        } else {
+          col = side * (n.x < 0.0 ? 1.14 : 0.78);
+          plane = vWorld.zy;
+        }
+        // Terrace beds: lit cream ledge lip along each bed crest, shadow band under the overhanging bed above
+        float bed = fract((vLocalY + 0.5) * 7.0);
+        if (n.y <= 0.55 && n.y >= -0.55) {
+          float lip = step(0.88, bed);
+          float under = step(bed, 0.07);
+          col = mix(col, top * 0.82, lip * 0.75);
+          col *= 1.0 - under * 0.38;
+        }
+        // World-texel pixel strata: posterized grain, dark bedding seams, sparse flecks
+        vec2 cell = floor(plane * 2.2);
+        float grain = h21(cell);
+        float seam = step(0.9, fract(plane.y * 0.55 + floor(plane.x * 0.31) * 0.17));
+        col *= 0.9 + floor(grain * 3.0) * 0.06 - seam * 0.16 * step(n.y, 0.55);
+        // Light falls from above: lift toward the wall crest, darken toward the base
+        col *= mix(0.78, 1.08, smoothstep(-0.5, 0.5, vLocalY)) * vTint;
+        col *= mix(1.0, 0.6, tDeep) * (1.0 - uNight * 0.45);
+        float haze = vLayer < 0.5 ? uLayerHaze.x : (vLayer < 1.5 ? uLayerHaze.y : uLayerHaze.z);
+        col = mix(col, abyssHaze(depth) * (1.0 - uNight * 0.5), clamp(haze, 0.0, 0.95));
+        gl_FragColor = vec4(applyColorblind(col, uColorblind), 1.0);
+      }
+    `,
+  });
+}
+
+/** Side-mounted bracket / shelf plate-coral cluster jutting out along +X from a cliff face at x = 0. */
+export function createBracketCoralGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const specs: ReadonlyArray<readonly [number, number, number, number]> = [
+    // [y, radius, thickness, z offset]
+    [0.0, 1.0, 0.2, 0.0],
+    [0.42, 0.78, 0.17, -0.18],
+    [0.78, 0.56, 0.15, 0.12],
+    [-0.36, 0.62, 0.15, 0.2],
+  ];
+  for (const [y, r, th, oz] of specs) {
+    const g = new THREE.CylinderGeometry(r, r * 0.9, th, 14, 1, false, 0, Math.PI);
+    const pos = g.getAttribute("position");
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const py = pos.getY(i);
+      const z = pos.getZ(i);
+      const ang = Math.atan2(x, z);
+      const rad = Math.hypot(x, z);
+      const flute = 1 + Math.sin(ang * 9 + y * 7) * 0.07;
+      const cup = (rad * rad) * 0.16;
+      pos.setXYZ(i, x * flute, py + cup + Math.sin(ang * 9) * 0.02 * rad, z * flute * 0.8 + oz);
+    }
+    g.translate(0, y, 0);
+    g.computeVertexNormals();
+    paintGeometryTint(g, 1.2, 0.62, y - th * 0.5, y + th * 0.5 + 0.16);
+    parts.push(g);
+  }
+  return mergeSimpleGeometries(parts);
+}
+
+/** Tiny fish silhouette (head toward +X, length 1) for instanced background schools. */
+export function createSchoolFishGeometry(): THREE.BufferGeometry {
+  const g = new THREE.BufferGeometry();
+  const p = [
+    // body diamond
+    0.5, 0.0, 0, 0.05, 0.16, 0, -0.25, 0.0, 0,
+    0.5, 0.0, 0, -0.25, 0.0, 0, 0.05, -0.15, 0,
+    // forked tail
+    -0.2, 0.0, 0, -0.5, 0.15, 0, -0.42, 0.0, 0,
+    -0.2, 0.0, 0, -0.42, 0.0, 0, -0.5, -0.15, 0,
+  ];
+  g.setAttribute("position", new THREE.Float32BufferAttribute(p, 3));
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e5);
+  return g;
+}
+
+/**
+ * GPU-animated distant fish schools: each instance carries its school track
+ * (aSchool: baseX, baseY, z, speed) and in-school offset (aFish: dx, dy, phase,
+ * size). Zero CPU per frame - only uTime advances. Hazed silhouettes with an
+ * occasional silver flank flash as individuals turn into the light.
+ */
+export function createFishSchoolMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+    toneMapped: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uNight: { value: 0 },
+      uColorblind: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec4 aSchool;
+      attribute vec4 aFish;
+      uniform float uTime;
+      varying float vDepth;
+      varying float vFlash;
+      varying float vBelly;
+      varying float vZ;
+      void main() {
+        // Schools patrol back and forth across the open sinkhole chasm, turning at each end
+        float ph = uTime * aSchool.w * 0.06 + aSchool.x;
+        float sx = sin(ph) * 12.5;
+        float dir = cos(ph) * sign(aSchool.w) >= 0.0 ? 1.0 : -1.0;
+        float sy = aSchool.y + sin(uTime * 0.19 + aSchool.x * 0.7) * 1.4;
+        vec2 off = vec2(aFish.x * dir, aFish.y) + vec2(sin(uTime * 0.8 + aFish.z) * 0.4, cos(uTime * 0.65 + aFish.z * 1.3) * 0.28);
+        vec3 p = position * aFish.w;
+        float tail = smoothstep(-0.05, -0.5, position.x);
+        p.y += sin(uTime * 8.5 + aFish.z * 5.0) * 0.1 * tail * aFish.w;
+        p.x *= dir;
+        vec3 wp = vec3(sx + off.x, sy + off.y, aSchool.z) + p;
+        vDepth = max(0.0, -wp.y);
+        vFlash = pow(max(0.0, sin(uTime * 0.9 + aFish.z * 7.3)), 28.0);
+        vBelly = position.y < 0.0 ? 1.0 : 0.0;
+        vZ = aSchool.z;
+        gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uNight;
+      uniform int uColorblind;
+      varying float vDepth;
+      varying float vFlash;
+      varying float vBelly;
+      varying float vZ;
+      ${COLORBLIND_GLSL}
+      ${ABYSS_HAZE_GLSL}
+      void main() {
+        vec3 haze = abyssHaze(vDepth);
+        float far = smoothstep(-12.0, -28.0, vZ);
+        vec3 sil = haze * mix(0.42, 0.7, far) + vec3(0.04, 0.06, 0.07) * vBelly * (1.0 - far);
+        sil += vec3(0.75, 0.9, 0.95) * vFlash * (1.0 - far * 0.6) * exp(-vDepth * 0.02);
+        sil *= 1.0 - uNight * 0.5;
+        gl_FragColor = vec4(applyColorblind(sil, uColorblind), mix(0.92, 0.6, far));
+      }
+    `,
+  });
+}
+
+/** Additive volumetric diagonal sunbeam sheet slicing down through the water column. */
+export function createGodRayMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false,
+    toneMapped: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uStrength: { value: 1 },
+      uColor: { value: new THREE.Color(0.8, 1.0, 0.94) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorld;
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorld = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uStrength;
+      uniform vec3 uColor;
+      varying vec3 vWorld;
+      varying vec2 vUv;
+      ${GOD_RAY_GLSL}
+      void main() {
+        float f = godRayField(vWorld, uTime);
+        float edge = smoothstep(0.0, 0.12, vUv.x) * smoothstep(1.0, 0.88, vUv.x) * smoothstep(0.0, 0.1, vUv.y);
+        float a = f * edge * uStrength * 0.3;
+        if (a < 0.002) discard;
+        gl_FragColor = vec4(uColor * a, a);
+      }
+    `,
+  });
+}
+
+/** Crisp square plankton / marine-snow motes that sparkle when drifting through a sunbeam. */
+export function createMoteFieldMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false,
+    toneMapped: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uCam: { value: new THREE.Vector3() },
+      uRay: { value: 1 },
+      uGlow: { value: new THREE.Color(0.95, 1.0, 0.92) },
+      uBase: { value: 0.22 },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec4 aMote;
+      uniform float uTime;
+      uniform vec3 uCam;
+      varying float vLight;
+      varying vec3 vWorld;
+      void main() {
+        vec2 box = vec2(70.0, 40.0);
+        vec2 local = aMote.xy * box + vec2(sin(uTime * 0.17 + aMote.w * 6.3) * 0.7, -uTime * (0.16 + aMote.w * 0.12));
+        vec2 rel = mod(local - uCam.xy + box * 0.5, box) - box * 0.5;
+        float z = -1.5 - aMote.z * 13.0;
+        float size = 0.06 + aMote.w * 0.07;
+        vec3 wp = vec3(uCam.xy + rel, z) + vec3(position.xy * size, 0.0);
+        vWorld = wp;
+        vLight = 1.0 - smoothstep(0.7, 1.0, abs(rel.y) / (box.y * 0.5));
+        gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uRay;
+      uniform vec3 uGlow;
+      uniform float uBase;
+      varying float vLight;
+      varying vec3 vWorld;
+      ${GOD_RAY_GLSL}
+      void main() {
+        if (vWorld.y > -0.3) discard;
+        float lit = uBase + godRayField(vWorld, uTime) * 2.4 * uRay;
+        float a = clamp(lit, 0.0, 1.6) * vLight * 0.55;
+        gl_FragColor = vec4(uGlow * a, a);
+      }
+    `,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Sushi bar patron variants: exact-ramp CPU palette swaps of the guest sprites
+// ---------------------------------------------------------------------------
+
+export interface PatronVariantAtlas {
+  readonly width: number;
+  readonly height: number;
+  readonly pixels: Uint8Array;
+  /** variants[archetype * 4 + sub] -> per-animation-frame rects in this atlas. */
+  readonly variants: ReadonlyArray<readonly AtlasFrameRect[]>;
+}
+
+type RampSwap = readonly [number, number];
+
+// Source ramps exactly as painted by the procedural guest sprites
+const GA_SKIN = 0xd99a6c;
+const GA_HAIR = 0x5a3a22;
+const GA_TOP = 0x2a7ab8;
+const GA_BOTTOM = 0x8a7a58;
+const GA_SHOES = 0xe8e4dc;
+const GA_CAP = 0xd6963d;
+const GB_SKIN = 0xf0c49a;
+const GB_HAIR = 0xa8482e;
+const GB_TOP = 0xf2b02e;
+const GB_BOTTOM = 0x3a5a8a;
+const GB_SHOES = 0x5a3a2a;
+const GB_SASH = 0xb02a44;
+
+/** Three recolors per archetype (sub-variant 0 keeps the original painting). */
+const PATRON_SWAPS: ReadonlyArray<ReadonlyArray<readonly RampSwap[]>> = [
+  [
+    // A1: deep-brown skin, black hair, jade aloha, crimson cap, slate slacks
+    [[GA_SKIN, 0x8d5a3c], [GA_HAIR, 0x231c1c], [GA_TOP, 0x2f9a6a], [GA_CAP, 0xc83a3a], [GA_BOTTOM, 0x3e4458]],
+    // A2: fair skin, cap-less dark hair, pink aloha, charcoal shoes
+    [[GA_SKIN, 0xeab48a], [GA_HAIR, 0x2c2a34], [GA_CAP, 0x2c2a34], [GA_TOP, 0xc85a8a], [GA_BOTTOM, 0x6a5a48], [GA_SHOES, 0x34302e]],
+    // A3: silver-haired uncle, tangerine aloha, navy cap
+    [[GA_SKIN, 0xb87c54], [GA_HAIR, 0x9a9aa2], [GA_TOP, 0xe08a2a], [GA_CAP, 0x2a4a92], [GA_BOTTOM, 0x4a4a4a]],
+  ],
+  [
+    // B1: black hair, sky-blue top, sunflower sash, white skirt
+    [[GB_SKIN, 0xc89066], [GB_HAIR, 0x1c1618], [GB_TOP, 0x46a0c8], [GB_SASH, 0xf2c83a], [GB_BOTTOM, 0xe4e0d8]],
+    // B2: deep skin, espresso hair, violet top, teal sash
+    [[GB_SKIN, 0x8d5a3c], [GB_HAIR, 0x3a2418], [GB_TOP, 0x9a5ac8], [GB_SASH, 0x2fa88a], [GB_BOTTOM, 0x2c2c3c]],
+    // B3: platinum-blonde, emerald top, coral sash, tan sandals
+    [[GB_HAIR, 0xe8c878], [GB_TOP, 0x3aa86a], [GB_SASH, 0xe85a3a], [GB_BOTTOM, 0x7a4a8a], [GB_SHOES, 0xa87a4a]],
+  ],
+];
+
+function addRampSwap(map: Map<number, number>, from: number, to: number): void {
+  const a = ramp(from);
+  const b = ramp(to);
+  for (let i = 0; i < 5; i++) map.set(a[i]!, b[i]!);
+  // Selective-outline soft edge tone emitted by PixelSurface.selOut()
+  map.set(mixHex(a[0]!, a[1]!, 0.38), mixHex(b[0]!, b[1]!, 0.38));
+}
+
+/**
+ * Build 8 distinct patron looks (guest_a x4, guest_b x4) by exact palette
+ * remapping of the baked guest frames. Runs once per atlas upload; zero per-frame work.
+ */
+export function buildPatronVariantAtlas(
+  src: { readonly width: number; readonly pixels: Uint8ClampedArray; readonly frames: ReadonlyMap<string, readonly AtlasFrameRect[]> },
+): PatronVariantAtlas | null {
+  const keys = ["sushi_guest_a", "sushi_guest_b"] as const;
+  let cellW = 0;
+  let cellH = 0;
+  let cols = 0;
+  for (const k of keys) {
+    const list = src.frames.get(k);
+    if (!list || list.length === 0) return null;
+    cols = Math.max(cols, list.length);
+    for (const r of list) {
+      cellW = Math.max(cellW, r.w);
+      cellH = Math.max(cellH, r.h);
+    }
+  }
+  const pad = 2;
+  const width = cols * (cellW + pad) + pad;
+  const height = 8 * (cellH + pad) + pad;
+  const pixels = new Uint8Array(width * height * 4);
+  const variants: AtlasFrameRect[][] = [];
+  for (let arch = 0; arch < 2; arch++) {
+    const list = src.frames.get(keys[arch]!)!;
+    for (let sub = 0; sub < 4; sub++) {
+      const map = new Map<number, number>();
+      if (sub > 0) for (const [f, t] of PATRON_SWAPS[arch]![sub - 1]!) addRampSwap(map, f, t);
+      const row = arch * 4 + sub;
+      const rects: AtlasFrameRect[] = [];
+      for (let fi = 0; fi < list.length; fi++) {
+        const r = list[fi]!;
+        const ox = pad + fi * (cellW + pad);
+        const oy = pad + row * (cellH + pad);
+        for (let y = 0; y < r.h; y++) {
+          for (let x = 0; x < r.w; x++) {
+            const si = ((r.y + y) * src.width + (r.x + x)) * 4;
+            const di = ((oy + y) * width + (ox + x)) * 4;
+            const a = src.pixels[si + 3]!;
+            let rgb = (src.pixels[si]! << 16) | (src.pixels[si + 1]! << 8) | src.pixels[si + 2]!;
+            if (a > 0) rgb = map.get(rgb) ?? rgb;
+            pixels[di] = (rgb >> 16) & 0xff;
+            pixels[di + 1] = (rgb >> 8) & 0xff;
+            pixels[di + 2] = rgb & 0xff;
+            pixels[di + 3] = a;
+          }
+        }
+        rects.push({
+          x: ox,
+          y: oy,
+          w: r.w,
+          h: r.h,
+          u0: ox / width,
+          v0: oy / height,
+          u1: (ox + r.w) / width,
+          v1: (oy + r.h) / height,
+        });
+      }
+      variants.push(rects);
+    }
+  }
+  return { width, height, pixels, variants };
+}
+
+// ---------------------------------------------------------------------------
+// HD-2D post pipeline: display-referred scene buffer, soft bloom, filmic grade
+// ---------------------------------------------------------------------------
+
+const displayEncoded = new WeakSet<THREE.Material>();
+
+/**
+ * Pin a built-in (Lambert/Standard/Basic) material to display-referred sRGB
+ * output regardless of the bound render target, so it composes identically to
+ * the hand-written ShaderMaterials (which already emit display values) when the
+ * scene is rendered into the off-screen HDR bloom buffer. Idempotent; chains
+ * any existing onBeforeCompile hook (e.g. the pixel-diorama patch).
+ */
+export function applyDisplayEncoding(mat: THREE.Material): void {
+  if (displayEncoded.has(mat) || (mat as THREE.ShaderMaterial).isShaderMaterial) return;
+  displayEncoded.add(mat);
+  const prev = mat.onBeforeCompile.bind(mat);
+  const prevKey = mat.customProgramCacheKey.bind(mat);
+  mat.customProgramCacheKey = () => `${prevKey()}|dispEnc`;
+  mat.onBeforeCompile = (shader, renderer) => {
+    prev(shader, renderer);
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <colorspace_fragment>",
+      "gl_FragColor = sRGBTransferOETF( gl_FragColor );",
+    );
+  };
+  mat.needsUpdate = true;
+}
+
+/** One oversized clip-space triangle covering the viewport (shared by every post pass). */
+export function createFullscreenTriangleGeometry(): THREE.BufferGeometry {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+  return g;
+}
+
+const POST_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = position.xy * 0.5 + 0.5;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+function postMaterial(uniforms: Record<string, THREE.IUniform>, fragmentShader: string): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: POST_VERT,
+    fragmentShader,
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false,
+  });
+}
+
+/** Soft-knee bright-pass + 4-tap box downsample feeding the bloom chain. */
+export function createBloomBrightMaterial(): THREE.ShaderMaterial {
+  return postMaterial(
+    {
+      uSrc: { value: null },
+      uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+      uThreshold: { value: 0.72 },
+      uKnee: { value: 0.22 },
+    },
+    /* glsl */ `
+      uniform sampler2D uSrc;
+      uniform vec2 uTexel;
+      uniform float uThreshold;
+      uniform float uKnee;
+      varying vec2 vUv;
+      vec3 prefilter(vec3 c) {
+        float br = max(c.r, max(c.g, c.b));
+        float soft = clamp(br - uThreshold + uKnee, 0.0, 2.0 * uKnee);
+        soft = soft * soft / (4.0 * uKnee + 1e-4);
+        float contrib = max(soft, br - uThreshold) / max(br, 1e-4);
+        return c * contrib;
+      }
+      void main() {
+        vec3 a = texture2D(uSrc, vUv + uTexel * vec2(-1.0, -1.0)).rgb;
+        vec3 b = texture2D(uSrc, vUv + uTexel * vec2(1.0, -1.0)).rgb;
+        vec3 c = texture2D(uSrc, vUv + uTexel * vec2(-1.0, 1.0)).rgb;
+        vec3 d = texture2D(uSrc, vUv + uTexel * vec2(1.0, 1.0)).rgb;
+        gl_FragColor = vec4(prefilter((a + b + c + d) * 0.25), 1.0);
+      }
+    `,
+  );
+}
+
+/** Separable 9-tap gaussian (linear-sampled) blur; also used as a downsample step. */
+export function createBloomBlurMaterial(): THREE.ShaderMaterial {
+  return postMaterial(
+    {
+      uSrc: { value: null },
+      uDir: { value: new THREE.Vector2(1 / 320, 0) },
+    },
+    /* glsl */ `
+      uniform sampler2D uSrc;
+      uniform vec2 uDir;
+      varying vec2 vUv;
+      void main() {
+        vec3 c = texture2D(uSrc, vUv).rgb * 0.2270270270;
+        c += texture2D(uSrc, vUv + uDir * 1.3846153846).rgb * 0.3162162162;
+        c += texture2D(uSrc, vUv - uDir * 1.3846153846).rgb * 0.3162162162;
+        c += texture2D(uSrc, vUv + uDir * 3.2307692308).rgb * 0.0702702703;
+        c += texture2D(uSrc, vUv - uDir * 3.2307692308).rgb * 0.0702702703;
+        gl_FragColor = vec4(c, 1.0);
+      }
+    `,
+  );
+}
+
+export interface PostGradeUniforms {
+  readonly uBloomStrength: { value: number };
+  readonly uBloomTint: { value: THREE.Color };
+  readonly uExposure: { value: number };
+  readonly uShoulder: { value: number };
+  readonly uContrast: { value: number };
+  readonly uSaturation: { value: number };
+  readonly uLift: { value: THREE.Color };
+  readonly uGain: { value: THREE.Color };
+  readonly uVignette: { value: THREE.Vector3 };
+  readonly uVignetteColor: { value: THREE.Color };
+}
+
+/**
+ * Final composite: scene + two-octave soft bloom halo, luminance-preserving
+ * filmic shoulder (highlights roll off into warm white instead of clipping),
+ * contrast/saturation/lift/gain grade, tinted lens vignette and 1-LSB dither.
+ */
+export function createPostCompositeMaterial(): THREE.ShaderMaterial {
+  return postMaterial(
+    {
+      uScene: { value: null },
+      uBloomA: { value: null },
+      uBloomB: { value: null },
+      uAspect: { value: 16 / 9 },
+      uBloomStrength: { value: 0.6 },
+      uBloomTint: { value: new THREE.Color(1, 0.96, 0.88) },
+      uExposure: { value: 1.0 },
+      uShoulder: { value: 0.78 },
+      uContrast: { value: 1.04 },
+      uSaturation: { value: 1.06 },
+      uLift: { value: new THREE.Color(0, 0, 0) },
+      uGain: { value: new THREE.Color(1, 1, 1) },
+      uVignette: { value: new THREE.Vector3(0.55, 1.25, 0.32) },
+      uVignetteColor: { value: new THREE.Color(0.06, 0.1, 0.16) },
+    },
+    /* glsl */ `
+      uniform sampler2D uScene;
+      uniform sampler2D uBloomA;
+      uniform sampler2D uBloomB;
+      uniform float uAspect;
+      uniform float uBloomStrength;
+      uniform vec3 uBloomTint;
+      uniform float uExposure;
+      uniform float uShoulder;
+      uniform float uContrast;
+      uniform float uSaturation;
+      uniform vec3 uLift;
+      uniform vec3 uGain;
+      uniform vec3 uVignette;
+      uniform vec3 uVignetteColor;
+      varying vec2 vUv;
+
+      float shoulder(float x) {
+        float k = uShoulder;
+        if (x <= k) return x;
+        return k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k)));
+      }
+
+      void main() {
+        vec3 scene = texture2D(uScene, vUv).rgb;
+        vec3 bloom = texture2D(uBloomA, vUv).rgb * 0.62 + texture2D(uBloomB, vUv).rgb * 0.9;
+        vec3 c = (scene + bloom * uBloomTint * uBloomStrength) * uExposure;
+
+        // Luminance-preserving filmic shoulder; blown highlights bleach toward warm white
+        float m = max(c.r, max(c.g, c.b));
+        float mt = shoulder(m);
+        vec3 tc = c * (mt / max(m, 1e-4));
+        tc = mix(tc, vec3(mt) * vec3(1.0, 0.97, 0.9), smoothstep(1.0, 2.4, m) * 0.55);
+
+        // Grade: gentle S-contrast around mid-grey, saturation, lift/gain
+        tc = clamp((tc - 0.5) * uContrast + 0.5, 0.0, 1.0);
+        float lum = dot(tc, vec3(0.2126, 0.7152, 0.0722));
+        tc = mix(vec3(lum), tc, uSaturation);
+        tc = tc * uGain + uLift * (1.0 - tc);
+
+        // Lens vignette (aspect-correct, tinted rather than pure black)
+        vec2 q = (vUv - 0.5) * 2.0 * vec2(1.0, mix(1.0, 1.0 / uAspect, 0.35));
+        float v = smoothstep(uVignette.x, uVignette.y, length(q)) * uVignette.z;
+        tc = mix(tc, tc * uVignetteColor * 2.0, v);
+
+        // 1-LSB ordered noise kills banding in the smooth sky / water gradients
+        float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+        tc += (n - 0.5) / 255.0;
+        gl_FragColor = vec4(clamp(tc, 0.0, 1.0), 1.0);
+      }
+    `,
+  );
 }
 
 /** Flattened faceted limestone boulder/pebble grounding shelf flora onto sandy rock caps. */

@@ -34,7 +34,12 @@ import {
 } from "./ParticlesAndVfx.js";
 import {
   appendBeveledPrism,
+  applyDisplayEncoding,
   applyPixelDiorama,
+  createBloomBlurMaterial,
+  createBloomBrightMaterial,
+  createFullscreenTriangleGeometry,
+  createPostCompositeMaterial,
   createCoralClusterGeometry,
   createDecalAtlas,
   createDecalMaterial,
@@ -44,6 +49,13 @@ import {
   SPRITE_MAX_LANTERNS,
   createKelpFrondGeometry,
   createKelpMaterial,
+  createCanyonTerraceGeometry,
+  createCanyonTerraceMaterial,
+  createBracketCoralGeometry,
+  createSchoolFishGeometry,
+  createFishSchoolMaterial,
+  createGodRayMaterial,
+  createMoteFieldMaterial,
   createNightBayBackdropMaterial,
   createNightBayWaterMaterial,
   createOceanBackdropMaterial,
@@ -56,6 +68,7 @@ import {
   createRockWallTexture,
   createSandyCapTexture,
   createSpriteBatchMaterial,
+  buildPatronVariantAtlas,
   createTopCapRockMaterial,
   createTubeSpongeGeometry,
   createWoodPlankTexture,
@@ -169,6 +182,16 @@ const RECIPE_PLATE_MAP: Readonly<Record<string, { readonly key: string; readonly
 
 const WOLF_ANCHOR_XS: readonly number[] = [3.5, 23.5];
 
+// Wheeling surface seagulls: [centerX, centerY, z, radiusX, radiusY, angularSpeed, phase, wingSpan]
+const SEAGULLS: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
+  [-7.5, 8.2, -12, 5.0, 0.8, 0.32, 0.0, 1.6],
+  [-3.5, 9.6, -16, 6.0, 1.0, 0.26, 2.2, 1.45],
+  [8.5, 8.8, -14, 4.6, 0.8, 0.36, 4.1, 1.5],
+  [12.0, 10.8, -22, 5.4, 0.9, 0.22, 1.1, 1.35],
+  [-15.0, 11.2, -24, 4.0, 0.7, 0.28, 3.3, 1.3],
+  [3.0, 11.6, -26, 6.5, 0.9, 0.2, 5.2, 1.25],
+];
+
 // Authentic grounded tiered plate-coral palette (teal, crimson/terracotta, golden ochre)
 const PLATE_CORAL_HEX: readonly number[] = [
   0x229c97, // reef teal
@@ -189,6 +212,8 @@ const CLUSTER_CORAL_HEX: readonly number[] = [
 
 const KELP_SHALLOW_HEX: readonly number[] = [0x2a8563, 0x36966d, 0x227559, 0x3f9d6b];
 const KELP_MEDIUM_HEX: readonly number[] = [0x1c695c, 0x257a6b, 0x175a52, 0x2a8474];
+/** Side-mounted bracket plate-coral palette: teal, crimson-rust, ochre. */
+const BRACKET_CORAL_HEX: readonly number[] = [0x3fd6c0, 0xe05a3a, 0xf2b648];
 const ABYSS_SPONGE_HEX: readonly number[] = [0x1bd6cb, 0x34dfb2, 0x2cb7e8, 0x7b6be6];
 
 // Floating walnut izakaya bottle shelves: [x, radius, height, hex]
@@ -254,6 +279,7 @@ const COL_RIM_DEEP = new THREE.Color("#4ec8de");
 const COL_RIM_SUSHI = new THREE.Color("#ffd08a");
 
 const COL_SUSHI_BG = new THREE.Color("#071022");
+const COL_SKY_HAZE_CYAN = new THREE.Color("#bfeaf2");
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -700,19 +726,19 @@ interface TerrainColorBand {
 }
 
 const BAND_SHALLOW: TerrainColorBand = {
-  top: makeLinearRgb(0.84, 0.81, 0.67),      // pale sunlit sandy limestone shelf cap
-  bevelTop: makeLinearRgb(0.62, 0.70, 0.61), // sunlit sandy-teal beveled lip
-  side: makeLinearRgb(0.15, 0.36, 0.43),     // weathered deep-teal vertical rock face
+  top: makeLinearRgb(0.97, 0.91, 0.74),      // bright sunlit cream-sand limestone shelf cap
+  bevelTop: makeLinearRgb(0.86, 0.83, 0.67), // sunlit cream bevel highlight lip
+  side: makeLinearRgb(0.12, 0.33, 0.41),     // weathered deep-teal vertical rock face
   innerSide: makeLinearRgb(0.20, 0.45, 0.52), // slightly brighter inner canyon wall showing perspective
-  bot: makeLinearRgb(0.05, 0.14, 0.20),      // dark shadowed overhang underside
+  bot: makeLinearRgb(0.03, 0.10, 0.15),      // dark shadowed overhang underside
 };
 
 const BAND_MEDIUM: TerrainColorBand = {
-  top: makeLinearRgb(0.46, 0.64, 0.66),      // muted pale cool silt-limestone cap
-  bevelTop: makeLinearRgb(0.30, 0.49, 0.54), // beveled slate-teal shoulder
+  top: makeLinearRgb(0.62, 0.74, 0.70),      // pale cool silt-limestone cap
+  bevelTop: makeLinearRgb(0.44, 0.58, 0.58), // beveled slate-teal shoulder highlight
   side: makeLinearRgb(0.10, 0.25, 0.32),     // moody deep petrol-teal vertical rock
   innerSide: makeLinearRgb(0.14, 0.33, 0.40),
-  bot: makeLinearRgb(0.03, 0.09, 0.14),      // deep brooding overhang shadow
+  bot: makeLinearRgb(0.02, 0.06, 0.10),      // deep brooding overhang shadow
 };
 
 const BAND_DEEP: TerrainColorBand = {
@@ -931,6 +957,15 @@ export class WebGL2DiverRenderer {
   private readonly reefCoralMat: THREE.MeshLambertMaterial;
   private readonly abyssSpongeMat: THREE.MeshBasicMaterial;
   private readonly kelpMat: THREE.ShaderMaterial;
+  // Blue Hole living background: terraced canyon walls, bracket corals, fish schools, god-rays, motes
+  private readonly canyonTerraceMat: THREE.ShaderMaterial;
+  private readonly bracketCoralGeom: THREE.BufferGeometry;
+  private readonly schoolFishGeom: THREE.BufferGeometry;
+  private readonly fishSchoolMat: THREE.ShaderMaterial;
+  private readonly godRayMat: THREE.ShaderMaterial;
+  private readonly godRayGroup = new THREE.Group();
+  private readonly moteFieldMat: THREE.ShaderMaterial;
+  private readonly moteField: THREE.InstancedMesh;
 
   // Pixel-art billboard decals: reef flora (fogged), surface skyline (sky haze), sushi bar props
   private readonly decalAtlas: DecalAtlas;
@@ -965,6 +1000,7 @@ export class WebGL2DiverRenderer {
   private readonly sushiLanterns: THREE.Group[] = [];
   private readonly sushiLanternLights: THREE.PointLight[] = [];
   private readonly sushiStools: THREE.Group[] = [];
+  private readonly sushiPlaceSettings: THREE.Group[] = [];
   private readonly sushiPassRunner: THREE.Mesh;
   private readonly sushiLeftHood: THREE.Group;
   private readonly sushiDisplayCase: THREE.Group;
@@ -983,6 +1019,11 @@ export class WebGL2DiverRenderer {
   private readonly spriteMain: SpriteBatch3D;
   private readonly primFore: PrimBatch3D;
   private readonly spriteFront: SpriteBatch3D;
+  // Palette-swapped sushi patrons (8 looks) drawn from their own small atlas, sharing the sprite uniforms
+  private readonly patronTex: THREE.DataTexture;
+  private readonly patronMat: THREE.ShaderMaterial;
+  private readonly patronBatch: SpriteBatch3D;
+  private patronVariants: ReadonlyArray<readonly AtlasFrameRect[]> = [];
 
   // Scratch vectors/colors (zero per-frame heap allocation)
   private readonly projScratch = new THREE.Vector3();
@@ -993,6 +1034,21 @@ export class WebGL2DiverRenderer {
   private readonly tmpHemiGnd = new THREE.Color();
   private readonly tmpSunCol = new THREE.Color();
   private readonly tmpCausticCol = new THREE.Color();
+
+  // HD-2D post pipeline (off-screen display-referred HDR scene buffer -> soft bloom -> filmic grade)
+  private readonly postScene = new THREE.Scene();
+  private readonly postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private readonly postQuad: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+  private readonly postBrightMat: THREE.ShaderMaterial;
+  private readonly postBlurMat: THREE.ShaderMaterial;
+  private readonly postCompositeMat: THREE.ShaderMaterial;
+  private readonly sceneRT: THREE.WebGLRenderTarget;
+  private readonly bloomRTs: readonly THREE.WebGLRenderTarget[];
+  private postEnabled = false;
+  /** 0..1 headlamp volumetric beam gate (visor rim-glow only in Medium Depth, full cone in the Depths). */
+  private lampBeam = 0;
+  private postW = 0;
+  private postH = 0;
 
   // Terrain cache key
   private cachedTerrainObstacles: readonly RenderObstacleBox[] | null = null;
@@ -1054,6 +1110,38 @@ export class WebGL2DiverRenderer {
     this.reefCoralMat = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.abyssSpongeMat = new THREE.MeshBasicMaterial({ vertexColors: true, fog: true });
     this.kelpMat = createKelpMaterial();
+    this.canyonTerraceMat = createCanyonTerraceMaterial();
+    this.bracketCoralGeom = createBracketCoralGeometry();
+    this.schoolFishGeom = createSchoolFishGeometry();
+    this.fishSchoolMat = createFishSchoolMaterial();
+    this.godRayMat = createGodRayMaterial();
+    this.moteFieldMat = createMoteFieldMaterial();
+    {
+      // Static diagonal sunbeam sheets layered through the sunlit water column behind the play plane
+      const rayGeom = new THREE.PlaneGeometry(120, 84);
+      const rayZ = [-4.5, -10.5, -17.5];
+      for (let i = 0; i < rayZ.length; i++) {
+        const ray = new THREE.Mesh(rayGeom, this.godRayMat);
+        ray.position.set(0, -42, rayZ[i]!);
+        ray.renderOrder = 3;
+        ray.frustumCulled = false;
+        this.godRayGroup.add(ray);
+      }
+      // Camera-wrapped plankton / marine-snow mote field (GPU drift, zero CPU per frame)
+      const moteCount = 520;
+      const moteGeom = new THREE.PlaneGeometry(1, 1);
+      const moteData = new Float32Array(moteCount * 4);
+      for (let i = 0; i < moteCount; i++) {
+        moteData[i * 4] = hashDet(i, 1, 77);
+        moteData[i * 4 + 1] = hashDet(i, 2, 77);
+        moteData[i * 4 + 2] = hashDet(i, 3, 77);
+        moteData[i * 4 + 3] = hashDet(i, 4, 77);
+      }
+      moteGeom.setAttribute("aMote", new THREE.InstancedBufferAttribute(moteData, 4));
+      this.moteField = new THREE.InstancedMesh(moteGeom, this.moteFieldMat, moteCount);
+      this.moteField.frustumCulled = false;
+      this.moteField.renderOrder = 4;
+    }
     // Hand-painted 16-bit diorama look: world-texel dithered, posterized, hue-shifted lighting
     applyPixelDiorama(this.topCapMat, { texelsPerUnit: 9, levels: 7, strength: 0.8 });
     applyPixelDiorama(this.sideRockMat, { texelsPerUnit: 9, levels: 6, strength: 0.9 });
@@ -1091,7 +1179,22 @@ export class WebGL2DiverRenderer {
     this.spriteMain = new SpriteBatch3D(1200, this.sharedQuadIndex, this.spriteMat, 20);
     this.primFore = new PrimBatch3D(2400, this.sharedQuadIndex, this.primMat, 30);
     this.spriteFront = new SpriteBatch3D(256, this.sharedQuadIndex, this.spriteMat, 40);
-    this.dynamicOverlay.add(this.primBack.mesh, this.spriteMain.mesh, this.primFore.mesh, this.spriteFront.mesh);
+    this.patronTex = new THREE.DataTexture(new Uint8Array(4), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.patronTex.flipY = false;
+    this.patronTex.minFilter = THREE.NearestFilter;
+    this.patronTex.magFilter = THREE.NearestFilter;
+    this.patronTex.generateMipmaps = false;
+    this.patronTex.unpackAlignment = 1;
+    this.patronTex.colorSpace = THREE.NoColorSpace;
+    this.patronMat = createSpriteBatchMaterial(this.patronTex);
+    // Share every per-frame sprite uniform object (fog, rim, lanterns, scene mode) except the atlas binding
+    for (const key of Object.keys(this.spriteMat.uniforms)) {
+      if (key === "uAtlas" || key === "uTexel") continue;
+      this.patronMat.uniforms[key] = this.spriteMat.uniforms[key]!;
+    }
+    this.patronBatch = new SpriteBatch3D(48, this.sharedQuadIndex, this.patronMat, 21);
+    this.rebuildPatronAtlas(initialAtlas);
+    this.dynamicOverlay.add(this.primBack.mesh, this.spriteMain.mesh, this.patronBatch.mesh, this.primFore.mesh, this.spriteFront.mesh);
 
     // ---- Build Ocean / Surface / Dive Scene ----
     this.oceanScene = new THREE.Scene();
@@ -1148,6 +1251,10 @@ export class WebGL2DiverRenderer {
     this.surfaceLedgesGroup = this.buildSurfaceLagoonLedges();
     this.oceanScene.add(this.surfaceLedgesGroup);
     this.oceanScene.add(this.diveTerrainGroup);
+    this.godRayGroup.visible = false;
+    this.moteField.visible = false;
+    this.oceanScene.add(this.godRayGroup);
+    this.oceanScene.add(this.moteField);
     this.oceanScene.add(this.dynamicOverlay);
 
     // ---- Build Open-Air Moonlit Night Sushi Bar Scene ----
@@ -1177,6 +1284,28 @@ export class WebGL2DiverRenderer {
     this.sushiNeonCoralMat = builtSushi.neonCoralMat;
     this.sushiNeonLight = builtSushi.neonLight;
 
+    // Post pipeline objects (GPU storage is only allocated lazily on first sized render)
+    this.postBrightMat = createBloomBrightMaterial();
+    this.postBlurMat = createBloomBlurMaterial();
+    this.postCompositeMat = createPostCompositeMaterial();
+    this.postQuad = new THREE.Mesh(createFullscreenTriangleGeometry(), this.postCompositeMat);
+    this.postQuad.frustumCulled = false;
+    this.postScene.add(this.postQuad);
+    const rtOpts = {
+      depthBuffer: false,
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      colorSpace: THREE.NoColorSpace,
+    } as const;
+    this.sceneRT = new THREE.WebGLRenderTarget(1, 1, { ...rtOpts, depthBuffer: true, samples: 4 });
+    this.bloomRTs = [
+      new THREE.WebGLRenderTarget(1, 1, rtOpts),
+      new THREE.WebGLRenderTarget(1, 1, rtOpts),
+      new THREE.WebGLRenderTarget(1, 1, rtOpts),
+      new THREE.WebGLRenderTarget(1, 1, rtOpts),
+    ];
+
     if (supportsThreeWebGL2(rawGl)) {
       const tr = new THREE.WebGLRenderer({
         canvas,
@@ -1192,13 +1321,157 @@ export class WebGL2DiverRenderer {
       tr.toneMapping = THREE.NoToneMapping;
       tr.autoClear = true;
       this.threeRenderer = tr;
+      // HDR headroom (values > 1 from emissive cores feed the bloom) when float targets are renderable
+      const hdr = tr.extensions.has("EXT_color_buffer_float");
+      const rtType = hdr ? THREE.HalfFloatType : THREE.UnsignedByteType;
+      this.sceneRT.texture.type = rtType;
+      for (const rt of this.bloomRTs) rt.texture.type = rtType;
+      this.postEnabled = true;
     } else {
       this.threeRenderer = null;
+    }
+
+    // Every built-in material emits display-referred sRGB so it matches the custom shaders
+    // inside the off-screen bloom buffer (identical output when drawing straight to screen).
+    for (const m of [this.topCapMat, this.sideRockMat, this.botRockMat, this.bgRockMat, this.bgArchMat, this.reefCoralMat, this.abyssSpongeMat]) {
+      applyDisplayEncoding(m);
+    }
+    this.encodeSceneMaterials(this.oceanScene);
+    this.encodeSceneMaterials(this.sushiScene);
+    if (this.postEnabled && this.sushiScene.background instanceof THREE.Color) {
+      this.sushiScene.background.convertLinearToSRGB();
     }
 
     this.canvas.addEventListener("webglcontextlost", this.handleContextLost, false);
     this.canvas.addEventListener("webglcontextrestored", this.handleContextRestored, false);
     this.resize();
+  }
+
+  private encodeSceneMaterials(root: THREE.Object3D): void {
+    root.traverse((obj) => {
+      const mat = (obj as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+      if (!mat) return;
+      if (Array.isArray(mat)) {
+        for (const m of mat) applyDisplayEncoding(m);
+      } else {
+        applyDisplayEncoding(mat);
+      }
+    });
+  }
+
+  /** (Re)size the off-screen scene buffer and the 1/4 + 1/8 resolution bloom octaves. */
+  private ensurePostTargets(): void {
+    const w = this.widthPx;
+    const h = this.heightPx;
+    if (w === this.postW && h === this.postH) return;
+    this.postW = w;
+    this.postH = h;
+    this.sceneRT.setSize(w, h);
+    const w4 = Math.max(1, Math.ceil(w / 4));
+    const h4 = Math.max(1, Math.ceil(h / 4));
+    const w8 = Math.max(1, Math.ceil(w / 8));
+    const h8 = Math.max(1, Math.ceil(h / 8));
+    this.bloomRTs[0]!.setSize(w4, h4);
+    this.bloomRTs[1]!.setSize(w4, h4);
+    this.bloomRTs[2]!.setSize(w8, h8);
+    this.bloomRTs[3]!.setSize(w8, h8);
+  }
+
+  private runPostPass(tr: THREE.WebGLRenderer, mat: THREE.ShaderMaterial, target: THREE.WebGLRenderTarget | null): void {
+    this.postQuad.material = mat;
+    tr.setRenderTarget(target);
+    tr.render(this.postScene, this.postCamera);
+  }
+
+  /** Render the active scene through the bloom + filmic grade chain (zero per-frame allocation). */
+  private renderWithPost(tr: THREE.WebGLRenderer, scene: THREE.Scene): void {
+    this.ensurePostTargets();
+    const b0 = this.bloomRTs[0]!;
+    const b1 = this.bloomRTs[1]!;
+    const b2 = this.bloomRTs[2]!;
+    const b3 = this.bloomRTs[3]!;
+    tr.setRenderTarget(this.sceneRT);
+    tr.render(scene, this.camera);
+
+    const bu = this.postBrightMat.uniforms;
+    bu["uSrc"]!.value = this.sceneRT.texture;
+    (bu["uTexel"]!.value as THREE.Vector2).set(1 / this.postW, 1 / this.postH);
+    this.runPostPass(tr, this.postBrightMat, b0);
+
+    const lu = this.postBlurMat.uniforms;
+    const dir = lu["uDir"]!.value as THREE.Vector2;
+    lu["uSrc"]!.value = b0.texture;
+    dir.set(1 / b0.width, 0);
+    this.runPostPass(tr, this.postBlurMat, b1);
+    lu["uSrc"]!.value = b1.texture;
+    dir.set(0, 1 / b0.height);
+    this.runPostPass(tr, this.postBlurMat, b0);
+    // Second, wider octave at 1/8 resolution for the broad atmospheric halo
+    lu["uSrc"]!.value = b0.texture;
+    dir.set(1 / b0.width, 0);
+    this.runPostPass(tr, this.postBlurMat, b2);
+    lu["uSrc"]!.value = b2.texture;
+    dir.set(1 / b2.width, 0);
+    this.runPostPass(tr, this.postBlurMat, b3);
+    lu["uSrc"]!.value = b3.texture;
+    dir.set(0, 1 / b2.height);
+    this.runPostPass(tr, this.postBlurMat, b2);
+
+    const cu = this.postCompositeMat.uniforms;
+    cu["uScene"]!.value = this.sceneRT.texture;
+    cu["uBloomA"]!.value = b0.texture;
+    cu["uBloomB"]!.value = b2.texture;
+    cu["uAspect"]!.value = this.postW / Math.max(1, this.postH);
+    this.runPostPass(tr, this.postCompositeMat, null);
+  }
+
+  /** Per-scene cinematic grade: warm sunlit surface, depth-graded ocean, amber izakaya night. */
+  private updatePostGrade(isSushi: boolean, isDive: boolean, depth: number, isNightDive: boolean, sunStrength: number): void {
+    const cu = this.postCompositeMat.uniforms;
+    const bu = this.postBrightMat.uniforms;
+    const tint = cu["uBloomTint"]!.value as THREE.Color;
+    const lift = cu["uLift"]!.value as THREE.Color;
+    const gain = cu["uGain"]!.value as THREE.Color;
+    const vig = cu["uVignette"]!.value as THREE.Vector3;
+    const vigCol = cu["uVignetteColor"]!.value as THREE.Color;
+    if (isSushi) {
+      bu["uThreshold"]!.value = 0.8;
+      cu["uBloomStrength"]!.value = 0.8;
+      tint.setRGB(1.0, 0.8, 0.56);
+      cu["uExposure"]!.value = 1.04;
+      cu["uContrast"]!.value = 1.06;
+      cu["uSaturation"]!.value = 1.1;
+      lift.setRGB(0.03, 0.012, 0.04);
+      gain.setRGB(1.05, 0.99, 0.92);
+      vig.set(0.5, 1.32, 0.5);
+      vigCol.setRGB(0.16, 0.07, 0.1);
+      return;
+    }
+    if (!isDive) {
+      bu["uThreshold"]!.value = 0.76;
+      cu["uBloomStrength"]!.value = 0.5 + 0.3 * sunStrength;
+      tint.setRGB(1.0, 0.92, 0.74);
+      cu["uExposure"]!.value = 1.03;
+      cu["uContrast"]!.value = 1.06;
+      cu["uSaturation"]!.value = 1.12;
+      lift.setRGB(0.0, 0.012, 0.024);
+      gain.setRGB(1.03, 1.0, 0.96);
+      vig.set(0.62, 1.4, 0.26);
+      vigCol.setRGB(0.12, 0.24, 0.32);
+      return;
+    }
+    const tMed = smoothstep(30, 70, depth);
+    const tDeep = smoothstep(105, 150, depth);
+    bu["uThreshold"]!.value = lerp(lerp(0.66, 0.52, tMed), 0.4, tDeep);
+    cu["uBloomStrength"]!.value = lerp(lerp(0.62, 0.74, tMed), 0.95, tDeep);
+    tint.setRGB(lerp(lerp(0.82, 0.86, tMed), 1.0, tDeep), lerp(lerp(1.0, 0.98, tMed), 0.9, tDeep), lerp(lerp(1.0, 0.96, tMed), 0.78, tDeep));
+    cu["uExposure"]!.value = lerp(lerp(1.03, 1.06, tMed), 1.1, tDeep) + (isNightDive ? 0.04 : 0);
+    cu["uContrast"]!.value = lerp(1.05, 1.1, tMed);
+    cu["uSaturation"]!.value = lerp(lerp(1.1, 1.02, tMed), 0.96, tDeep);
+    lift.setRGB(lerp(0.0, 0.02, tDeep), lerp(0.016, 0.012, tDeep), lerp(0.024, 0.05, tDeep));
+    gain.setRGB(lerp(0.98, 1.02, tDeep), 1.0, lerp(1.02, 0.98, tDeep));
+    vig.set(lerp(0.58, 0.42, tDeep), lerp(1.38, 1.18, tDeep), lerp(0.3, 0.55, tDeep));
+    vigCol.setRGB(lerp(0.05, 0.06, tDeep), lerp(0.2, 0.05, tDeep), lerp(0.26, 0.16, tDeep));
   }
 
   private readonly handleContextLost = (ev: Event): void => {
@@ -1252,6 +1525,19 @@ export class WebGL2DiverRenderer {
     this.atlasTex.magFilter = THREE.NearestFilter;
     this.atlasTex.needsUpdate = true;
     (this.spriteMat.uniforms["uTexel"]!.value as THREE.Vector2).set(1 / Math.max(1, atlas.width), 1 / Math.max(1, atlas.height));
+    this.rebuildPatronAtlas(atlas);
+  }
+
+  private rebuildPatronAtlas(atlas: SpriteAtlasData): void {
+    const pv = buildPatronVariantAtlas(atlas);
+    if (!pv) {
+      this.patronVariants = [];
+      return;
+    }
+    this.patronVariants = pv.variants;
+    this.patronTex.image = { data: pv.pixels, width: pv.width, height: pv.height };
+    this.patronTex.needsUpdate = true;
+    (this.patronMat.uniforms["uTexel"]!.value as THREE.Vector2).set(1 / pv.width, 1 / pv.height);
   }
 
   resize(): void {
@@ -1309,19 +1595,19 @@ export class WebGL2DiverRenderer {
       ["karst_a", 28, 21, true],
       ["karst_b", 46, 16, false],
     ];
-    for (const [name, x, h, flip] of far) items.push({ name, x, y: -1.2, z: -48, h, flip, r: 0.86, g: 0.94, b: 1.0, haze: 0.62 });
+    for (const [name, x, h, flip] of far) items.push({ name, x, y: -1.2, z: -48, h, flip, r: 0.86, g: 0.94, b: 1.0, haze: 0.78 });
     const mid: ReadonlyArray<readonly [string, number, number, boolean]> = [
       ["karst_a", -36, 16, false],
       ["karst_c", -22, 9.5, false],
       ["karst_b", 22, 13, true],
       ["karst_c", 37, 11, true],
     ];
-    for (const [name, x, h, flip] of mid) items.push({ name, x, y: -1.0, z: -38, h, flip, r: 0.92, g: 0.98, b: 1.0, haze: 0.36 });
+    for (const [name, x, h, flip] of mid) items.push({ name, x, y: -1.0, z: -38, h, flip, r: 0.92, g: 0.98, b: 1.0, haze: 0.56 });
     const near: ReadonlyArray<readonly [string, number, number, boolean]> = [
       ["karst_b", -29, 12.5, false],
       ["karst_a", 31, 13.5, true],
     ];
-    for (const [name, x, h, flip] of near) items.push({ name, x, y: -1.0, z: -29, h, flip, haze: 0.14 });
+    for (const [name, x, h, flip] of near) items.push({ name, x, y: -1.0, z: -29, h, flip, haze: 0.3 });
     // Low limestone islet with a palm cluster (left) and palms behind the stilt shack (right)
     items.push({ name: "karst_c", x: -16.5, y: -1.4, z: -24, h: 3.2, haze: 0.06 });
     const palms: ReadonlyArray<readonly [string, number, number, number, boolean]> = [
@@ -1349,8 +1635,8 @@ export class WebGL2DiverRenderer {
     const navyTrim = new THREE.MeshLambertMaterial({ color: 0x153547, fog: false });
     const teakMat = new THREE.MeshLambertMaterial({ color: 0xab7d52, map: this.woodTex, fog: false });
     const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x16384d,
-      emissive: 0x0b2230,
+      color: 0x1f5a74,
+      emissive: 0x143c52,
       roughness: 0.16,
       metalness: 0.55,
       fog: false,
@@ -1616,6 +1902,93 @@ export class WebGL2DiverRenderer {
     );
     scum.position.set(0.1, 0.1, 0);
     group.add(scum);
+
+    // ---- Hand-crafted trim pass: bevel highlights, framed bridge glass, boot stripe, piping ----
+    const trimCream = new THREE.MeshLambertMaterial({ color: 0xfffaf0, fog: false });
+    const trimRed = new THREE.MeshLambertMaterial({ color: 0xc8323a, fog: false });
+    const trimGold = new THREE.MeshLambertMaterial({ color: 0xffc94a, emissive: 0x3a2200, fog: false });
+    for (const m of [trimCream, trimRed, trimGold]) applyPixelDiorama(m, { texelsPerUnit: 16, levels: 10, strength: 0.4 });
+    const sky = new THREE.MeshBasicMaterial({ color: 0xbfeef8, transparent: true, opacity: 0.55, depthWrite: false, fog: false });
+
+    // Crisp white waterline boot-stripe & lit sheer-line bevel catching the sun
+    const boot = new THREE.Mesh(new THREE.BoxGeometry(11.5, 0.12, 3.24), trimCream);
+    boot.position.set(0.05, 0.2, 0);
+    group.add(boot);
+    const sheer = new THREE.Mesh(new THREE.BoxGeometry(12.12, 0.05, 3.36), trimCream);
+    sheer.position.set(0.32, 1.06, 0);
+    sheer.rotation.z = 0.022;
+    group.add(sheer);
+    const deckEdge = new THREE.Mesh(new THREE.BoxGeometry(11.64, 0.04, 2.9), trimGold);
+    deckEdge.position.set(0.25, 1.32, 0);
+    group.add(deckEdge);
+
+    // Framed, angled bridge windows: cream mullions + sills, a raked sun visor and sky glints
+    for (const [wx, ww] of [[2.12, 1.18], [0.68, 1.06]] as const) {
+      for (const sy of [2.22, 3.1]) {
+        const sill = new THREE.Mesh(new THREE.BoxGeometry(ww + 0.16, 0.08, 2.5), trimCream);
+        sill.position.set(wx, sy, 0);
+        group.add(sill);
+      }
+      for (const sx of [wx - ww * 0.5 - 0.04, wx + ww * 0.5 + 0.04]) {
+        const mull = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.96, 2.5), trimCream);
+        mull.position.set(sx, 2.66, 0);
+        group.add(mull);
+      }
+      const glintA = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.7), sky);
+      glintA.position.set(wx - ww * 0.18, 2.68, 1.235);
+      glintA.rotation.z = -0.6;
+      group.add(glintA);
+      const glintB = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.5), sky);
+      glintB.position.set(wx + ww * 0.02, 2.62, 1.235);
+      glintB.rotation.z = -0.6;
+      group.add(glintB);
+    }
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.08, 2.6), navyTrim);
+    visor.position.set(3.32, 3.22, 0);
+    visor.rotation.z = -0.38;
+    group.add(visor);
+    const frontFrame = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.02, 2.06), trimCream);
+    frontFrame.position.set(3.2, 2.68, 0);
+    frontFrame.rotation.z = -0.1;
+    group.add(frontFrame);
+
+    // Brass-ringed portholes along the forward hull
+    const glassPort = new THREE.MeshBasicMaterial({ color: 0x8fe0f0, fog: false });
+    for (const px of [2.55, 3.55, 4.5]) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.05, 6, 14), trimGold);
+      ring.position.set(px, 0.74, 1.66);
+      group.add(ring);
+      const pane = new THREE.Mesh(new THREE.CircleGeometry(0.14, 12), glassPort);
+      pane.position.set(px, 0.74, 1.65);
+      group.add(pane);
+    }
+
+    // Navy bow name board with gold pinstripe border
+    const board = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.34, 0.04), navyTrim);
+    board.position.set(5.35, 0.98, 1.7);
+    board.rotation.y = 0.12;
+    group.add(board);
+    for (const by of [0.84, 1.12]) {
+      const pin = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.035, 0.05), trimGold);
+      pin.position.set(5.35, by, 1.71);
+      pin.rotation.y = 0.12;
+      group.add(pin);
+    }
+
+    // Golden canopy: crimson piping along both eaves + scalloped valance tabs
+    for (const pz of [1.36, -1.36]) {
+      const pipe = new THREE.Mesh(new THREE.BoxGeometry(canopySpan + 0.1, 0.05, 0.06), trimRed);
+      pipe.position.set(-4.92 + canopySpan * 0.5, 3.23, pz);
+      pipe.rotation.z = 0.04;
+      group.add(pipe);
+    }
+    for (let i = 0; i < canopyStripes * 2; i++) {
+      const tab = new THREE.Mesh(new THREE.CylinderGeometry(stripeW * 0.24, stripeW * 0.24, 0.06, 10, 1, false, 0, Math.PI), i % 2 === 0 ? canopyGold : canopyRed);
+      tab.rotation.x = Math.PI * 0.5;
+      tab.rotation.y = Math.PI;
+      tab.position.set(-4.92 + (i + 0.5) * stripeW * 0.5, 2.84, 1.36);
+      group.add(tab);
+    }
 
     return { group, pennant };
   }
@@ -1914,65 +2287,137 @@ export class WebGL2DiverRenderer {
     const dummy = new THREE.Object3D();
     const colTmp = new THREE.Color();
 
-    const colItems: Array<{ x: number; y: number; z: number; sx: number; sy: number; sz: number; ry: number; hex: number }> = [];
-    for (let d = 10; d < maxDepth - 6; d += 11) {
-      const bandT = smoothstep(42, 72, d);
-      const deepT = smoothstep(115, 146, d);
-      const midHex = deepT > 0.55 ? 0x0f1f2f : bandT > 0.55 ? 0x164252 : 0x1c5364;
-      const farHex = deepT > 0.55 ? 0x0b1826 : bandT > 0.55 ? 0x133949 : 0x184b5c;
-
-      // Mid-ground stepped organic karst canyon flanks (kept wide so central sinkhole breathes in fog)
+    // Massive broad stepped canyon walls & terraced cliff silhouettes receding across 3 haze layers.
+    // Each wall's stepped inner edge faces the open sinkhole; left walls mirror via scale.x = -1.
+    const TERRACE_LAYERS: ReadonlyArray<readonly [number, number, number, number, number, number]> = [
+      // [layer, zFront, depth, innerX, innerJitter, wallStep]
+      [0, -11.5, 7, 15.5, 4.5, 15],
+      [1, -19.5, 8, 11.5, 4.0, 19],
+      [2, -30.5, 10, 8.0, 3.5, 24],
+    ];
+    for (let li = 0; li < TERRACE_LAYERS.length; li++) {
+      const [layer, zFront, zDepth, innerX, innerJit, wallStep] = TERRACE_LAYERS[li]!;
+      const items: number[] = [];
       for (const side of [-1, 1] as const) {
-        const j = hashDet(d, side + 5, layoutSeed);
-        const xOff = (14.5 + j * 9.5) * side + Math.sin(d * 0.052) * 3.4;
-        const zOff = -10.8 - hashDet(d, side + 11, layoutSeed) * 6.5;
-        const rad = 3.8 + hashDet(d, side + 17, layoutSeed) * 3.6;
-        const h = 18 + hashDet(d, side + 23, layoutSeed) * 16;
-        colItems.push({ x: xOff, y: -d, z: zOff, sx: rad, sy: h, sz: rad * 0.78, ry: j * Math.PI, hex: midHex });
-
-        // Outer receding karst terrace shoulder closing deep cave-pocket sightlines softly
-        const j2 = hashDet(d, side + 71, layoutSeed);
-        colItems.push({
-          x: side * (24.0 + j2 * 8.0),
-          y: -d + (j2 - 0.5) * 5,
-          z: -15.5 - hashDet(d, side + 79, layoutSeed) * 9.0,
-          sx: 6.4 + j2 * 4.2,
-          sy: 24 + j * 14,
-          sz: 5.2,
-          ry: j2 * Math.PI * 1.4,
-          hex: farHex,
-        });
+        for (let d = -6 + hashDet(li, side + 3, layoutSeed) * 6; d < maxDepth + 8; d += wallStep * (0.75 + hashDet(d | 0, side + li * 7, layoutSeed) * 0.5)) {
+          const r = hashDet(d | 0, side * 13 + li * 5, layoutSeed);
+          const h = wallStep * (1.35 + r * 0.7);
+          const w = 18 + hashDet(d | 0, side * 17 + li, layoutSeed) * 16 + layer * 6;
+          const inner = innerX + Math.sin(d * 0.045 + li * 1.7 + side) * innerJit + (r - 0.5) * 2.4;
+          const topY = Math.min(-0.6, -d + h * 0.08);
+          items.push(side, side * (inner + w * 0.5), topY - h * 0.5, zFront - hashDet(d | 0, side * 19 + li, layoutSeed) * 2.2, w, h, zDepth, 0.88 + r * 0.24);
+        }
       }
-
-      // Distant atmospheric karst sea-stack pillar drifting through the deep background chasm (z = -21..-31)
-      if (d % 22 === 10) {
-        const r1 = hashDet(d, 31, layoutSeed);
-        const r2 = hashDet(d, 43, layoutSeed);
-        const side = r1 > 0.5 ? 1 : -1;
-        const px = side * (6.2 + Math.abs(r1 - 0.5) * 16.0);
-        const pz = -21.5 - r2 * 9.8;
-        const rad = 2.6 + hashDet(d, 59, layoutSeed) * 2.8;
-        const h = 28 + hashDet(d, 61, layoutSeed) * 22;
-        colItems.push({ x: px, y: -d - (r1 - 0.5) * 5, z: pz, sx: rad, sy: h, sz: rad * 0.85, ry: r2 * Math.PI, hex: farHex });
+      const count = items.length / 8;
+      const geom = createCanyonTerraceGeometry(layoutSeed * 7 + li * 131);
+      const aLayer = new Float32Array(count);
+      const aTint = new Float32Array(count);
+      const mesh = new THREE.InstancedMesh(geom, this.canyonTerraceMat, count);
+      mesh.userData["sharedMat"] = true;
+      for (let i = 0; i < count; i++) {
+        const o = i * 8;
+        dummy.position.set(items[o + 1]!, items[o + 2]!, items[o + 3]!);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(items[o]! * items[o + 4]!, items[o + 5]!, items[o + 6]!);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+        aLayer[i] = layer;
+        aTint[i] = items[o + 7]!;
       }
+      geom.setAttribute("aLayer", new THREE.InstancedBufferAttribute(aLayer, 1));
+      geom.setAttribute("aTint", new THREE.InstancedBufferAttribute(aTint, 1));
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = -4 + li;
+      this.diveTerrainGroup.add(mesh);
     }
 
-    if (colItems.length > 0) {
-      const colMesh = new THREE.InstancedMesh(this.rockColumnGeom, this.bgRockMat, colItems.length);
-      colMesh.userData["sharedGeom"] = true;
-      colMesh.userData["sharedMat"] = true;
-      for (let i = 0; i < colItems.length; i++) {
-        const it = colItems[i]!;
-        dummy.position.set(it.x, it.y, it.z);
-        dummy.rotation.set(0, it.ry, (hashDet(i, 7, layoutSeed) - 0.5) * 0.09);
-        dummy.scale.set(it.sx, it.sy, it.sz);
-        dummy.updateMatrix();
-        colMesh.setMatrixAt(i, dummy.matrix);
-        colMesh.setColorAt(i, colTmp.setHex(it.hex));
+    // Side-protruding 3D bracket plate-corals jutting sideways off open gameplay cliff faces
+    const bracketItems: number[] = [];
+    for (let i = 0; i < obstacles.length; i++) {
+      const ob = obstacles[i]!;
+      if (ob.y >= 140 || ob.height < 2.4) continue;
+      const touchesL = ob.x <= -worldHalf + 0.5;
+      const touchesR = ob.x + ob.width >= worldHalf - 0.5;
+      for (const side of [-1, 1] as const) {
+        const faceX = side > 0 ? ob.x + ob.width : ob.x;
+        if ((side > 0 && touchesR) || (side < 0 && touchesL)) continue;
+        const probeY = ob.y + ob.height * 0.5;
+        if (isPointBlocked(faceX + side * 0.25, probeY, ob.id, obstacles)) continue;
+        const n = ob.height > 7 ? 2 : 1;
+        for (let k = 0; k < n; k++) {
+          if (hashDet(ob.id, side * 29 + k, layoutSeed) > 0.82) continue;
+          const yy = ob.y + 0.9 + ((k + 0.3 + hashDet(ob.id, side * 31 + k, layoutSeed) * 0.4) / n) * (ob.height - 1.8);
+          const pal = Math.floor(hashDet(ob.id, side * 37 + k, layoutSeed) * 3);
+          const s = 0.75 + hashDet(ob.id, side * 41 + k, layoutSeed) * 0.55;
+          bracketItems.push(faceX - side * 0.12, -yy, -0.5 - hashDet(ob.id, side * 43 + k, layoutSeed) * 2.0, side * s, pal, ob.y);
+        }
       }
-      colMesh.instanceMatrix.needsUpdate = true;
-      if (colMesh.instanceColor) colMesh.instanceColor.needsUpdate = true;
-      this.diveTerrainGroup.add(colMesh);
+    }
+    if (bracketItems.length > 0) {
+      const count = bracketItems.length / 6;
+      const m = new THREE.InstancedMesh(this.bracketCoralGeom, this.reefCoralMat, count);
+      m.userData["sharedGeom"] = true;
+      m.userData["sharedMat"] = true;
+      for (let i = 0; i < count; i++) {
+        const o = i * 6;
+        const s = bracketItems[o + 3]!;
+        dummy.position.set(bracketItems[o]!, bracketItems[o + 1]!, bracketItems[o + 2]!);
+        // Tilt the shelf tops toward the camera so the fluted plates read as broad brackets, not slivers
+        dummy.rotation.set(0.62, 0, (s > 0 ? 1 : -1) * 0.12);
+        dummy.scale.set(s, Math.abs(s) * 1.1, Math.abs(s));
+        dummy.updateMatrix();
+        m.setMatrixAt(i, dummy.matrix);
+        const depthDim = bracketItems[o + 5]! >= 48 ? 0.78 : 1;
+        colTmp.setHex(BRACKET_CORAL_HEX[bracketItems[o + 4]!]!).multiplyScalar(depthDim);
+        m.setColorAt(i, colTmp);
+      }
+      m.instanceMatrix.needsUpdate = true;
+      if (m.instanceColor) m.instanceColor.needsUpdate = true;
+      this.diveTerrainGroup.add(m);
+    }
+
+    // Instanced distant fish schools (GPU-animated: ~20 fish per school, one school every ~17 m)
+    {
+      const fishPer = 20;
+      const schools: number[] = [];
+      for (let d = 7; d < maxDepth - 8; d += 12) {
+        const r = hashDet(d, 5, layoutSeed);
+        const dir = hashDet(d, 7, layoutSeed) < 0.5 ? -1 : 1;
+        const far = (d / 12) % 2 > 1 ? 1 : 0;
+        schools.push((r - 0.5) * 70, -(d + r * 5), -12.5 - far * 9 - hashDet(d, 11, layoutSeed) * 4, dir * (1.1 + hashDet(d, 13, layoutSeed) * 1.3));
+      }
+      const nSchools = schools.length / 4;
+      const total = nSchools * fishPer;
+      if (total > 0) {
+        const geom = new THREE.InstancedBufferGeometry();
+        geom.setAttribute("position", this.schoolFishGeom.getAttribute("position").clone());
+        geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e5);
+        const aSchool = new Float32Array(total * 4);
+        const aFish = new Float32Array(total * 4);
+        for (let si = 0; si < nSchools; si++) {
+          for (let f = 0; f < fishPer; f++) {
+            const i = si * fishPer + f;
+            for (let c = 0; c < 4; c++) aSchool[i * 4 + c] = schools[si * 4 + c]!;
+            // Loose teardrop school shape, denser at its leading edge
+            const u = hashDet(i, 17, layoutSeed);
+            const v = hashDet(i, 19, layoutSeed);
+            const along = (u - 0.35) * 7.5;
+            aFish[i * 4] = -along;
+            aFish[i * 4 + 1] = (v - 0.5) * (3.4 - Math.abs(along) * 0.25);
+            aFish[i * 4 + 2] = hashDet(i, 23, layoutSeed) * 6.28;
+            aFish[i * 4 + 3] = 0.62 + hashDet(i, 29, layoutSeed) * 0.34;
+          }
+        }
+        geom.setAttribute("aSchool", new THREE.InstancedBufferAttribute(aSchool, 4));
+        geom.setAttribute("aFish", new THREE.InstancedBufferAttribute(aFish, 4));
+        geom.instanceCount = total;
+        const mesh = new THREE.Mesh(geom, this.fishSchoolMat);
+        mesh.userData["sharedMat"] = true;
+        mesh.frustumCulled = false;
+        mesh.renderOrder = -1;
+        this.diveTerrainGroup.add(mesh);
+      }
     }
 
     // ---- Dense pixel-art billboard reef (coral fans, anemones, sea-grass, tiered plates, sponges) ----
@@ -2049,32 +2494,70 @@ export class WebGL2DiverRenderer {
     headland(10, 46, 8.4, -40.5, 0x1a2c4c, 13);
     headland(-34, -8, 4.6, -36, 0x0f1d36, 17);
     headland(14, 38, 5.6, -36.5, 0x0f1d36, 19);
-    // Twinkling harbor lights strung along the far shore, each with a shimmering reflection streak
-    const harborMat = new THREE.MeshBasicMaterial({ color: 0xffcf77, fog: false });
-    const harborRed = new THREE.MeshBasicMaterial({ color: 0xff6a5a, fog: false });
-    const reflMat = new THREE.MeshBasicMaterial({
-      color: 0xffb860,
-      transparent: true,
-      opacity: 0.42,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      fog: false,
-    });
+    // Glowing harbor lights strung along the far shore (HDR so they bloom); their soft vertical
+    // color reflections are shaded directly into the night bay water (uLights / uLightCols)
+    const harborMat = new THREE.MeshBasicMaterial({ fog: false });
+    harborMat.color.setRGB(2.4, 1.75, 0.85);
+    const harborRed = new THREE.MeshBasicMaterial({ fog: false });
+    harborRed.color.setRGB(2.4, 0.7, 0.55);
+    const harborCyan = new THREE.MeshBasicMaterial({ fog: false });
+    harborCyan.color.setRGB(0.7, 1.9, 2.2);
+    const bayLights = this.nightBayWaterMat.uniforms["uLights"]!.value as THREE.Vector4[];
+    const bayCols = this.nightBayWaterMat.uniforms["uLightCols"]!.value as THREE.Color[];
+    let bayN = 0;
+    const addBayLight = (x: number, z: number, strength: number, r: number, g: number, b: number): void => {
+      if (bayN >= bayLights.length) return;
+      bayLights[bayN]!.set(x, 0, z, strength);
+      bayCols[bayN]!.setRGB(r, g, b);
+      bayN++;
+    };
     const harborXs = [-27.5, -25.2, -22.8, -21.5, -19.8, -17.9, -16.6, -15.4, 12.6, 13.8, 14.9, 16.4, 18.1, 19.2, 20.6, 22.1, 24.4];
     for (let i = 0; i < harborXs.length; i++) {
       const hx = harborXs[i]!;
       const hy = -0.3 + hashDet(Math.round(hx * 10), 3) * 0.55;
-      const dot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.13, 0.1), i % 5 === 2 ? harborRed : harborMat);
+      const red = i % 5 === 2;
+      const dot = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.24, 0.1), red ? harborRed : harborMat);
       dot.position.set(hx, hy, -33.5);
       scene.add(dot);
-      // Reflection streak laid flat on the bay surface, stretching toward the viewer
-      const len = 4.5 + hashDet(i, 9) * 4.0;
-      const reflGeom = new THREE.PlaneGeometry(0.16, len);
-      reflGeom.rotateX(-Math.PI * 0.5);
-      const refl = new THREE.Mesh(reflGeom, reflMat);
-      refl.position.set(hx, -0.53, -33.4 + len * 0.5);
-      refl.renderOrder = 2;
-      scene.add(refl);
+      if (red) addBayLight(hx, -33.4, 0.5, 1.0, 0.36, 0.28);
+      else addBayLight(hx, -33.4, 0.42 + hashDet(i, 9) * 0.2, 1.0, 0.7, 0.32);
+    }
+    // Small moored fishing boats bobbing out in the bay: dark hulls, cabin glow and a mast lamp
+    const boatHullMat = new THREE.MeshBasicMaterial({ color: 0x0a1424, fog: false });
+    const boatCabinMat = new THREE.MeshBasicMaterial({ color: 0x14223a, fog: false });
+    const boatWindowMat = new THREE.MeshBasicMaterial({ fog: false });
+    boatWindowMat.color.setRGB(1.9, 1.3, 0.6);
+    const boats: ReadonlyArray<readonly [number, number, number, boolean]> = [
+      [-11.5, -27, 1.0, false],
+      [17.5, -25, 1.2, true],
+      [-21, -30, 0.8, true],
+    ];
+    for (const [bx, bz, bs, cyanMast] of boats) {
+      const boat = new THREE.Group();
+      const hull = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.32, 0.6), boatHullMat);
+      hull.position.set(0, 0.06, 0);
+      boat.add(hull);
+      const bow = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.22, 0.56), boatHullMat);
+      bow.position.set(1.18, 0.14, 0);
+      bow.rotation.z = 0.5;
+      boat.add(bow);
+      const cabin = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.42, 0.5), boatCabinMat);
+      cabin.position.set(-0.3, 0.42, 0);
+      boat.add(cabin);
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.12, 0.52), boatWindowMat);
+      win.position.set(-0.3, 0.46, 0);
+      boat.add(win);
+      const mast = new THREE.Mesh(new THREE.BoxGeometry(0.05, 1.3, 0.05), boatHullMat);
+      mast.position.set(0.2, 0.9, 0);
+      boat.add(mast);
+      const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.13, 0.1), cyanMast ? harborCyan : harborMat);
+      lamp.position.set(0.2, 1.6, 0);
+      boat.add(lamp);
+      boat.scale.setScalar(bs);
+      boat.position.set(bx, -0.62, bz);
+      scene.add(boat);
+      addBayLight(bx - 0.3 * bs, bz + 0.4, 0.55, 1.0, 0.66, 0.3);
+      addBayLight(bx + 0.2 * bs, bz + 0.3, 0.6, cyanMast ? 0.35 : 1.0, cyanMast ? 0.9 : 0.72, cyanMast ? 1.0 : 0.34);
     }
 
     const darkCedar = new THREE.MeshLambertMaterial({ color: 0x2f1b10 });
@@ -2085,20 +2568,70 @@ export class WebGL2DiverRenderer {
     const floorTex = this.woodTex.clone();
     floorTex.repeat.set(6, 4.2);
     floorTex.needsUpdate = true;
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0x5c361e, map: floorTex, roughness: 0.56, metalness: 0.06 });
+    // Dark warm-stained matte veranda boards (Lambert: no grey specular checker glare under the lanterns)
+    const floorMat = new THREE.MeshLambertMaterial({ color: 0x3e2414, map: floorTex });
     const brassMat = new THREE.MeshStandardMaterial({ color: 0xe2b14c, roughness: 0.24, metalness: 0.84 });
     const ironMat = new THREE.MeshStandardMaterial({ color: 0x22262d, roughness: 0.55, metalness: 0.65 });
     const stainlessMat = new THREE.MeshStandardMaterial({ color: 0xc2ccd6, roughness: 0.30, metalness: 0.74 });
     const norenMat = new THREE.MeshLambertMaterial({ color: 0x172d4a, side: THREE.DoubleSide });
     // Pixel wood-grain diorama shading on all timber (texel-matched dither + warm/cool ramp shift)
-    for (const m of [darkCedar, warmCedar, hinokiTop, slatDark, slatWarm, floorMat]) {
+    for (const m of [darkCedar, warmCedar, hinokiTop, slatDark, slatWarm]) {
       applyPixelDiorama(m, { texelsPerUnit: 12, levels: 7, strength: 0.7 });
     }
+    applyPixelDiorama(floorMat, { texelsPerUnit: 12, levels: 6, strength: 0.42 });
 
     // Planked warm veranda deck floor extending cleanly to the bottom edge of the camera frustum
     const floor = new THREE.Mesh(new THREE.BoxGeometry(36, 0.36, 17.5), floorMat);
     floor.position.set(0, -3.55, 4.75);
     scene.add(floor);
+
+    // Soft 1D falloff ramp shared by floor contact shadows & amber lantern reflections (alphaMap uses G)
+    const rampPx = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32; i++) {
+      for (let j = 0; j < 32; j++) {
+        const across = Math.sin(((j + 0.5) / 32) * Math.PI);
+        const v = Math.round(255 * Math.pow(1 - i / 31, 1.6) * Math.pow(across, 0.8));
+        const o = (i * 32 + j) * 4;
+        rampPx[o] = v;
+        rampPx[o + 1] = v;
+        rampPx[o + 2] = v;
+        rampPx[o + 3] = 255;
+      }
+    }
+    const falloffTex = new THREE.DataTexture(rampPx, 32, 32, THREE.RGBAFormat, THREE.UnsignedByteType);
+    falloffTex.magFilter = THREE.LinearFilter;
+    falloffTex.minFilter = THREE.LinearFilter;
+    falloffTex.colorSpace = THREE.NoColorSpace;
+    falloffTex.needsUpdate = true;
+    // Contact shadow pooled along the foot of the bar counter
+    const counterShadowGeom = new THREE.PlaneGeometry(27.4, 1.9);
+    counterShadowGeom.rotateX(-Math.PI * 0.5);
+    counterShadowGeom.rotateY(Math.PI);
+    const counterShadow = new THREE.Mesh(
+      counterShadowGeom,
+      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.72, alphaMap: falloffTex, depthWrite: false }),
+    );
+    counterShadow.position.set(0, -3.355, 0.42 + 0.95);
+    counterShadow.renderOrder = 1;
+    scene.add(counterShadow);
+    // Glossy amber lantern reflections streaking down the stained boards toward the viewer
+    const reflMatFloor = new THREE.MeshBasicMaterial({
+      color: 0xff9a3c,
+      transparent: true,
+      opacity: 0.22,
+      alphaMap: falloffTex,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    for (const rx of [-10.9, -6.55, -2.2, 2.15, 6.5, 10.85]) {
+      const g = new THREE.PlaneGeometry(2.2, 7.5);
+      g.rotateX(-Math.PI * 0.5);
+      g.rotateY(Math.PI);
+      const refl = new THREE.Mesh(g, reflMatFloor);
+      refl.position.set(rx * 1.08, -3.35, 1.7 + 3.25);
+      refl.renderOrder = 2;
+      scene.add(refl);
+    }
 
     // Open-air seaside timber deck balustrade railing along z = -3.65 (leaves full moonlit bay open)
     const railTop = new THREE.Mesh(new THREE.BoxGeometry(32, 0.18, 0.28), warmCedar);
@@ -2346,6 +2879,10 @@ export class WebGL2DiverRenderer {
       const h = 0.86 + hashDet(k, 5, 607) * 0.1;
       plaques.push({ name: k % 2 === 0 ? "plaque_a" : "plaque_b", x: px, y: 3.78 - h, z: -3.0, h });
     }
+    // Dark-pink pixel sakura branches reaching in under the upper-right eaves
+    plaques.push({ name: "sakura_a", x: 11.2, y: 3.35, z: -2.35, h: 2.5, sway: 0.03 });
+    plaques.push({ name: "sakura_b", x: 13.8, y: 2.4, z: -2.2, h: 2.0, sway: 0.03 });
+    plaques.push({ name: "sakura_b", x: 8.8, y: 4.1, z: -2.5, h: 1.5, sway: 0.025, r: 0.86, g: 0.82, b: 0.9 });
     const plaqueMesh = buildDecalMesh(this.decalAtlas, this.sushiDecalMat, plaques);
     if (plaqueMesh) scene.add(plaqueMesh);
 
@@ -2481,9 +3018,52 @@ export class WebGL2DiverRenderer {
     scene.add(trashHamper);
 
     // Pool of 14 sunny-yellow cushioned 3D oak bar stools behind the counter
-    const cushionMat = new THREE.MeshLambertMaterial({ color: 0xf7cf2e });
-    const cushionRimMat = new THREE.MeshLambertMaterial({ color: 0xc27b11 });
+    const cushionMat = new THREE.MeshLambertMaterial({ color: 0xffd83a, emissive: 0x3a2600 });
+    const cushionRimMat = new THREE.MeshLambertMaterial({ color: 0xd88a14 });
+    const cushionHiMat = new THREE.MeshBasicMaterial({ color: 0xfff1a0 });
+    const piping = new THREE.MeshLambertMaterial({ color: 0x8a4a10 });
+    // Counter place settings: lacquered chopsticks on a hashi rest, soy dish & celadon teacup
+    const chopMat = new THREE.MeshLambertMaterial({ color: 0xb8322a });
+    const chopTipMat = new THREE.MeshLambertMaterial({ color: 0xf2e2c0 });
+    const restMat = new THREE.MeshLambertMaterial({ color: 0x2a3a5a });
+    const dishMat = new THREE.MeshLambertMaterial({ color: 0xf0ece2 });
+    const soyMat = new THREE.MeshBasicMaterial({ color: 0x2a1208 });
+    const cupMat = new THREE.MeshLambertMaterial({ color: 0x8cc4a2 });
+    const cupRimMat = new THREE.MeshLambertMaterial({ color: 0x4a7a62 });
+    const teaMat = new THREE.MeshBasicMaterial({ color: 0x9ab04a });
     for (let i = 0; i < 14; i++) {
+      const set = new THREE.Group();
+      for (const dz of [-0.035, 0.035]) {
+        const stick = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.025, 0.025), chopMat);
+        stick.position.set(0, 0.05, dz);
+        stick.rotation.y = dz * 0.6;
+        set.add(stick);
+        const tip = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.026, 0.026), chopTipMat);
+        tip.position.set(-0.27, 0.05, dz * 0.8);
+        set.add(tip);
+      }
+      const rest = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.04, 0.12), restMat);
+      rest.position.set(0.18, 0.02, 0);
+      set.add(rest);
+      const dish = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.12, 0.05, 10), dishMat);
+      dish.position.set(-0.62, 0.025, 0.22);
+      set.add(dish);
+      const soy = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.012, 10), soyMat);
+      soy.position.set(-0.62, 0.052, 0.22);
+      set.add(soy);
+      const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.085, 0.2, 10), cupMat);
+      cup.position.set(-0.95, 0.1, -0.06);
+      set.add(cup);
+      const cupRim = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.115, 0.03, 10), cupRimMat);
+      cupRim.position.set(-0.95, 0.19, -0.06);
+      set.add(cupRim);
+      const tea = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 0.01, 10), teaMat);
+      tea.position.set(-0.95, 0.205, -0.06);
+      set.add(tea);
+      set.visible = false;
+      scene.add(set);
+      this.sushiPlaceSettings.push(set);
+
       const stool = new THREE.Group();
       const seatBase = new THREE.Mesh(new THREE.CylinderGeometry(0.66, 0.60, 0.16, 12), cushionRimMat);
       seatBase.position.set(0, -0.54, 0);
@@ -2491,6 +3071,14 @@ export class WebGL2DiverRenderer {
       const cushion = new THREE.Mesh(new THREE.CylinderGeometry(0.64, 0.66, 0.24, 12), cushionMat);
       cushion.position.set(0, -0.36, 0);
       stool.add(cushion);
+      // Crisp cushion top highlight ring + stitched piping band
+      const hiRing = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.035, 4, 16), cushionHiMat);
+      hiRing.rotation.x = Math.PI * 0.5;
+      hiRing.position.set(0, -0.235, 0);
+      stool.add(hiRing);
+      const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.665, 0.665, 0.04, 12), piping);
+      pipe.position.set(0, -0.46, 0);
+      stool.add(pipe);
       for (const sx of [-0.36, 0.36]) {
         const spindle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.78, 6), warmCedar);
         spindle.position.set(sx, 0.02, -0.44);
@@ -2534,6 +3122,26 @@ export class WebGL2DiverRenderer {
       if (c.id === id) return c;
     }
     return null;
+  }
+
+  /**
+   * Pick one of 4 looks per archetype by guest id, then step past any same-archetype guest seated
+   * directly beside them (allocation-free O(n^2) over <= 14 seats) so neighbours never look like twins.
+   */
+  private patronSub(c: ServiceCustomer, list: readonly ServiceCustomer[]): number {
+    // Greedy colouring in id order: a guest only yields to lower-id same-archetype seat neighbours,
+    // whose final looks are resolved first (recursion strictly descends ids, so it terminates).
+    let left = -1;
+    let right = -1;
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i]!;
+      if (o.id >= c.id || o.archetypeId !== c.archetypeId) continue;
+      if (o.seatIndex === c.seatIndex - 1) left = this.patronSub(o, list);
+      else if (o.seatIndex === c.seatIndex + 1) right = this.patronSub(o, list);
+    }
+    let sub = (c.id * 3 + 1) & 3;
+    for (let k = 0; k < 4 && (sub === left || sub === right); k++) sub = (sub + 1) & 3;
+    return sub;
   }
 
   private findPrevCustomer(prevList: readonly ServiceCustomer[], id: number): ServiceCustomer | null {
@@ -2633,6 +3241,16 @@ export class WebGL2DiverRenderer {
         stool.visible = false;
       }
     }
+    for (let i = 0; i < this.sushiPlaceSettings.length; i++) {
+      const set = this.sushiPlaceSettings[i]!;
+      if (i < seatCount) {
+        set.visible = true;
+        const sx = sushi ? sushi.seats[i]!.x : -2.6 + i * 1.95;
+        set.position.set(sx + 0.35, -0.44, -0.72);
+      } else {
+        set.visible = false;
+      }
+    }
 
     // Soft additive warm glow pools around hanging lanterns & Chef Kuro pass
     for (let i = 0; i < this.sushiLanterns.length; i++) {
@@ -2718,13 +3336,19 @@ export class WebGL2DiverRenderer {
             ? Math.sin(t * 8 * animScale + c.id) * 0.05
             : 0;
         const flash = impatient ? -(0.18 + 0.24 * (0.5 + 0.5 * Math.sin(t * 14))) : 0;
-        this.spriteMain.push(
+        // 8 distinct patron looks: neighbouring seats always get a different sub-variant
+        const arch = c.archetypeId === "guest_b" ? 1 : 0;
+        const variant = this.patronVariants[arch * 4 + this.patronSub(c, sushi.customers)];
+        const vFrames = variant && variant.length > 0 ? variant : null;
+        const fIdx = Math.floor(t * rate * animScale + c.id);
+        const patronBatch = vFrames ? this.patronBatch : this.spriteMain;
+        patronBatch.push(
           cx,
           0.32 + bobY,
           -1.26,
           2.14,
           2.88,
-          this.getFrame(spriteKey, Math.floor(t * rate * animScale + c.id)),
+          vFrames ? vFrames[((fIdx % vFrames.length) + vFrames.length) % vFrames.length] : this.getFrame(spriteKey, fIdx),
           flip,
           0,
           1,
@@ -2795,6 +3419,7 @@ export class WebGL2DiverRenderer {
       // ---- Hall staff & player diver-server walking along the veranda floor in front of counter ----
       for (let i = 0; i < sushi.hallStaff.length; i++) {
         const hs = sushi.hallStaff[i]!;
+        this.primBack.pushQuad(hs.x, -3.3, 1.14, 2.0, 0.4, 0, 0.02, 0.008, 0.004, 0.72, PARTICLE_ORB);
         this.spriteMain.push(
           hs.x,
           -1.88,
@@ -2815,7 +3440,7 @@ export class WebGL2DiverRenderer {
 
       const sx = prevSushi ? lerp(prevSushi.server.x, sushi.server.x, alpha) : sushi.server.x;
       const sy = -1.94;
-      this.primBack.pushQuad(sx, -3.28, 1.30, 2.2, 0.5, 0, 0.02, 0.01, 0.005, 0.62, PARTICLE_ORB);
+      this.primBack.pushQuad(sx, -3.3, 1.30, 2.3, 0.42, 0, 0.02, 0.008, 0.004, 0.8, PARTICLE_ORB);
       const mode = sushi.server.moveMode;
       const sKey =
         mode === "sprint"
@@ -2925,6 +3550,8 @@ export class WebGL2DiverRenderer {
     const isDive = curr.phase === "dive" && dive !== null;
     this.surfaceLedgesGroup.visible = !isDive;
     this.diveTerrainGroup.visible = isDive;
+    this.godRayGroup.visible = isDive && drawCamY < 96;
+    this.moteField.visible = isDive;
     this.boatGroup.visible = !isDive || drawCamY < 18;
     this.horizonCliffsGroup.visible = !isDive || drawCamY < 16;
     this.oceanSurface.visible = !isDive || drawCamY < 20;
@@ -2940,6 +3567,28 @@ export class WebGL2DiverRenderer {
       this.spriteMain.push(s2x, -(3.85 + Math.cos(t * 1.8) * 0.35), -2.1, 1.85, 1.28, this.getFrame("fish_amber_snapper", ff + 2), true, 0, 1, 1, 1, 0.94, 0, 0.18);
       this.spriteMain.push(s3x, -(5.15 + Math.sin(t * 2.5) * 0.26), -3.2, 1.05, 0.66, this.getFrame("fish_cobalt_sardine", ff), false, 0, 1, 1, 1, 0.90, 0, 0.24);
       this.spriteMain.push(s3x - 1.25, -(4.85 + Math.sin(t * 2.5 + 1.0) * 0.26), -3.2, 1.05, 0.66, this.getFrame("fish_cobalt_sardine", ff + 1), false, 0, 1, 1, 1, 0.90, 0, 0.24);
+
+      // Wheeling pixel seagulls: crisp flapping V silhouettes (white inner wing, slate tips)
+      const gullT = settings.reducedMotion ? t * 0.3 : t;
+      for (let gi = 0; gi < SEAGULLS.length; gi++) {
+        const g = SEAGULLS[gi]!;
+        const a = gullT * g[5] + g[6];
+        const gx = g[0] + Math.cos(a) * g[3];
+        const gy = g[1] + Math.sin(a * 1.3) * g[4];
+        const span = g[7];
+        const dirX = -Math.sin(a) >= 0 ? 1 : -1;
+        const flap = Math.sin(gullT * (5.6 + gi * 0.7) + gi * 2.1);
+        const glide = Math.sin(a * 0.5) > 0.35 ? 0.25 : 1.0;
+        const lift = span * (0.12 + 0.3 * flap * glide);
+        const elbowY = gy + lift * 0.55;
+        const tipY = gy + lift * 1.25 - span * 0.06;
+        const th = span * 0.085;
+        this.primBack.pushSegment(gx, gy, gx - span * 0.26, elbowY, g[2], th, 0.97, 0.98, 1.0, 0.96);
+        this.primBack.pushSegment(gx - span * 0.26, elbowY, gx - span * 0.5, tipY, g[2], th * 0.85, 0.32, 0.38, 0.46, 0.96);
+        this.primBack.pushSegment(gx, gy, gx + span * 0.26, elbowY, g[2], th, 0.97, 0.98, 1.0, 0.96);
+        this.primBack.pushSegment(gx + span * 0.26, elbowY, gx + span * 0.5, tipY, g[2], th * 0.85, 0.32, 0.38, 0.46, 0.96);
+        this.primBack.pushQuad(gx + dirX * span * 0.05, gy - th * 0.3, g[2] + 0.01, span * 0.2, th * 1.3, 0, 0.94, 0.95, 0.97, 0.98, PARTICLE_SOLID);
+      }
 
       // Pixel crew working the trawler deck (boat-local -> world via the fixed 0.17 rad yaw)
       const deckY = 1.43 + boatBob;
@@ -3031,6 +3680,9 @@ export class WebGL2DiverRenderer {
       if (ready) {
         const halo = 2.8 + Math.sin(t * 3.6 + n.id) * 0.32;
         this.primBack.pushQuad(n.x, -(n.y - 0.1), -0.25, halo, halo, 0, 0.24, 0.90, 0.94, 0.26, PARTICLE_ORB);
+        // Bioluminescent HDR pearl core blooms through the post pass
+        const pp = 0.5 + 0.5 * Math.sin(t * 3.6 + n.id);
+        this.primFore.pushQuad(n.x, -(n.y - 0.12), 0.06, 0.62 + pp * 0.14, 0.62 + pp * 0.14, 0, 1.25, 1.85, 1.9, 0.5 + pp * 0.25, PARTICLE_ORB);
       } else {
         this.primFore.pushBar(n.x, -(n.y + 1.05), 0.55, 1.4, 0.17, 1 - n.cooldownTicks / 1000, 0.35, 0.88, 0.98);
       }
@@ -3175,6 +3827,28 @@ export class WebGL2DiverRenderer {
         const ag = c.speciesId === "viper_moray" || c.speciesId === "abyssal_ridge_shark" ? 0.36 : c.speciesId === "lantern_angler" ? 0.88 : 0.90;
         const ab = c.speciesId === "lantern_angler" ? 0.40 : 0.96;
         this.primBack.pushQuad(cx, wy, -0.16, desc.w * 1.52, desc.h * 1.52, 0, ar, ag, ab, cy >= 128 ? 0.24 : 0.12, PARTICLE_ORB);
+      }
+
+      // Bioluminescence: HDR cores bloom through the post pass (jelly bells, boss weak-point nodes)
+      if (isJelly && !isBoss) {
+        const jp = 0.5 + 0.5 * Math.sin(t * 2.6 + c.id * 1.3);
+        const jr = desc.r ?? 0.6;
+        const jg = desc.g ?? 1.0;
+        const jb = desc.b ?? 1.0;
+        this.primFore.pushQuad(cx, wy + desc.h * 0.16, 0.3, desc.w * 0.62, desc.w * 0.62, 0, jr * 1.7, jg * 1.7, jb * 1.8, 0.3 + jp * 0.3, PARTICLE_ORB);
+        this.primBack.pushQuad(cx, wy + desc.h * 0.1, -0.2, desc.w * 2.1, desc.h * 1.7, 0, jr * 0.7, jg * 0.9, jb, 0.1 + jp * 0.1, PARTICLE_ORB);
+      } else if (isBoss) {
+        const vulnerable = c.aiState === "stunned" || c.aiState === "carvable";
+        const wp = 0.5 + 0.5 * Math.sin(t * (vulnerable ? 9.0 : 3.2) + c.id);
+        const f = c.facing === -1 ? -1 : 1;
+        const wr = c.speciesId === "boss_giant_squid" ? 1.0 : 0.4;
+        const wg = c.speciesId === "boss_giant_squid" ? 0.42 : 1.0;
+        const wb = c.speciesId === "boss_giant_squid" ? 0.9 : 0.86;
+        const k = vulnerable ? 2.4 : 1.5;
+        const sz = (vulnerable ? 1.25 : 0.85) * (0.85 + wp * 0.3);
+        // Eye / brain node and a gill node pulsing with weak-point bioluminescence
+        this.primFore.pushQuad(cx + f * desc.w * 0.3, wy + desc.h * 0.12, 0.3, sz, sz, 0, wr * k, wg * k, wb * k, 0.55 + wp * 0.35, PARTICLE_ORB);
+        this.primFore.pushQuad(cx + f * desc.w * 0.08, wy - desc.h * 0.06, 0.3, sz * 0.75, sz * 0.75, 0, wr * k, wg * k, wb * k, 0.4 + wp * 0.3, PARTICLE_ORB);
       }
 
       if (c.aiState === "telegraph") {
@@ -3378,12 +4052,14 @@ export class WebGL2DiverRenderer {
       }
     }
 
-    // Subtle headlamp helmet bezel lens sparkle in abyssal / night dives
+    // Headlamp / visor rim-glow: a warm HDR bezel halo from Medium Depth that blooms through the post pass
     if (lampIntensity > 0.01) {
       const lx = diverX + Math.cos(diverAim) * 0.72;
       const ly = -(diverY + Math.sin(diverAim) * 0.72 - 0.18);
+      const halo = 1.3 + this.lampBeam * 0.5;
+      this.primFore.pushQuad(lx, ly, 0.5, halo, halo, 0, 1.0, 0.86, 0.6, 0.34 * lampIntensity, PARTICLE_ORB);
       this.primFore.pushQuad(lx, ly, 0.52, 0.95, 0.95, 0, 1.0, 0.94, 0.72, 0.56 * lampIntensity, PARTICLE_ORB);
-      this.primFore.pushQuad(lx, ly, 0.54, 0.34, 0.34, 0, 1.0, 0.99, 0.92, 0.94 * lampIntensity, PARTICLE_ORB);
+      this.primFore.pushQuad(lx, ly, 0.54, 0.34, 0.34, 0, 1.6, 1.55, 1.4, 0.94 * lampIntensity, PARTICLE_ORB);
     }
 
     // Aim sightline & reticle
@@ -3510,6 +4186,8 @@ export class WebGL2DiverRenderer {
     this.oceanFog.density = fogDensity;
     if (this.oceanScene.background instanceof THREE.Color) {
       this.oceanScene.background.copy(this.tmpFogCol);
+      // Off-screen buffer clears in working space: pre-encode so the clear matches on-screen output
+      if (this.postEnabled) this.oceanScene.background.convertLinearToSRGB();
     }
 
     // Sky mood (sunny / overcast rain / golden dusk)
@@ -3536,11 +4214,12 @@ export class WebGL2DiverRenderer {
       uSkyRef.set("#8eabb8");
       sunStrength = 0.35;
     } else {
-      uSkyZen.set("#2f7ab8");
-      uSkyMid.set("#72b9da");
-      uSkyHor.set("#d9edf2");
-      uSunCol.set("#fff2cf");
-      uSkyRef.set("#9fd4e5");
+      // Vibrant tropical cyan zenith melting into a luminous white-gold horizon
+      uSkyZen.set("#1478c8");
+      uSkyMid.set("#3fc0e6");
+      uSkyHor.set("#fff0cf");
+      uSunCol.set("#fff0c4");
+      uSkyRef.set("#8fd9ec");
       sunStrength = 1.0;
     }
     uSurfSun.copy(uSunCol);
@@ -3599,11 +4278,33 @@ export class WebGL2DiverRenderer {
     (reefU["uRimColor"]!.value as THREE.Color).copy(uSunCol);
     reefU["uColorblind"]!.value = cbMode;
 
+    // Blue Hole living background: terraced canyon haze layers, fish schools, god-rays, motes
+    const night01 = isNightDive ? 1 : 0;
+    const canyonU = this.canyonTerraceMat.uniforms;
+    canyonU["uTime"]!.value = animT;
+    canyonU["uNight"]!.value = night01;
+    canyonU["uCaustic"]!.value = isNightDive ? 0 : sunStrength;
+    canyonU["uColorblind"]!.value = cbMode;
+    const fishU = this.fishSchoolMat.uniforms;
+    fishU["uTime"]!.value = animT;
+    fishU["uNight"]!.value = night01;
+    fishU["uColorblind"]!.value = cbMode;
+    const raysOn = isNightDive ? 0 : sunStrength * (1 - smoothstep(30, 92, depth));
+    this.godRayMat.uniforms["uTime"]!.value = animT;
+    this.godRayMat.uniforms["uStrength"]!.value = raysOn;
+    const moteU = this.moteFieldMat.uniforms;
+    moteU["uTime"]!.value = animT;
+    (moteU["uCam"]!.value as THREE.Vector3).set(drawCamX, -drawCamY, 0);
+    moteU["uRay"]!.value = raysOn;
+    moteU["uBase"]!.value = lerp(lerp(0.22, 0.16, tMed), 0.1, tDeep);
+    (moteU["uGlow"]!.value as THREE.Color).setRGB(lerp(0.95, 0.55, tDeep), lerp(1.0, 0.75, tDeep), lerp(0.9, 1.0, tDeep));
+
     // Surface skyline decals: misty atmospheric perspective toward the horizon sky color
     const skyU = this.skyDecalMat.uniforms;
     skyU["uTime"]!.value = animT;
     skyU["uFogDensity"]!.value = 0;
-    (skyU["uHazeColor"]!.value as THREE.Color).copy(uSkyHor).lerp(uSkyMid, 0.25);
+    // Pale-cyan aerial perspective so distant karst recedes and foreground silhouettes separate
+    (skyU["uHazeColor"]!.value as THREE.Color).copy(uSkyHor).lerp(uSkyMid, 0.5).lerp(COL_SKY_HAZE_CYAN, sunStrength > 0.9 ? 0.45 : 0.15);
     (skyU["uRimColor"]!.value as THREE.Color).copy(uSunCol);
     skyU["uSunRim"]!.value = 0.3 * sunStrength;
     if (curr.timeOfDay === "evening" || isNightDive) {
@@ -3618,8 +4319,8 @@ export class WebGL2DiverRenderer {
     // Real 3D SpotLight + feathered Fresnel volumetric headlamp cone below 130m (or night dive)
     const lampWY = -lampY;
     const lampDirWY = -lampDy;
-    if (lampIntensity > 0.01) {
-      this.headlampSpot.intensity = 14.5 * lampIntensity;
+    if (lampIntensity > 0.01 && this.lampBeam > 0.01) {
+      this.headlampSpot.intensity = 14.5 * lampIntensity * this.lampBeam;
       this.headlampSpot.position.set(lampX, lampWY, 4.6);
       this.headlampTarget.position.set(lampX + lampDx * 18, lampWY + lampDirWY * 18, -2.8);
       this.headlampTarget.updateMatrixWorld();
@@ -3630,7 +4331,7 @@ export class WebGL2DiverRenderer {
       // Align ConeGeometry apex (+Y) back toward the diver headlamp origin
       const angZ = Math.atan2(lampDirWY, lampDx) + Math.PI * 0.5;
       this.headlampCone.rotation.set(0, 0, angZ);
-      this.headlampConeMat.uniforms["uIntensity"]!.value = lampIntensity;
+      this.headlampConeMat.uniforms["uIntensity"]!.value = lampIntensity * this.lampBeam;
     } else {
       this.headlampSpot.intensity = 0;
       this.headlampCone.visible = false;
@@ -3724,12 +4425,18 @@ export class WebGL2DiverRenderer {
       else if (dive.diver.pressureTier === "danger") danger = 0.56;
       else if (dive.diver.warningLevel === "low" || dive.diver.pressureTier === "warning") danger = 0.28;
 
-      if (dive.depthMeters >= 130 || dive.isNightDive) {
+      // Visor rim-glow kicks in through Medium Depth and grows into a full volumetric beam in the Depths
+      this.lampBeam = dive.isNightDive ? 1 : smoothstep(96, 132, dive.depthMeters);
+      if (dive.depthMeters >= 45 || dive.isNightDive) {
         lampDx = Math.cos(diverAim);
         lampDy = Math.sin(diverAim);
         lampX = diverX + lampDx * 0.78;
         lampY = diverY + lampDy * 0.78 - 0.14;
-        lampIntensity = dive.isNightDive ? 0.88 : 0.80 + 0.20 * clamp((dive.depthMeters - 130) / 30, 0, 1);
+        lampIntensity = dive.isNightDive
+          ? 0.88
+          : dive.depthMeters >= 130
+            ? 0.80 + 0.20 * clamp((dive.depthMeters - 130) / 30, 0, 1)
+            : lerp(0.18, 0.8, smoothstep(45, 130, dive.depthMeters));
       }
     }
 
@@ -3768,6 +4475,7 @@ export class WebGL2DiverRenderer {
     // Reset & populate shared dynamic sprite/primitive overlay batches
     this.primBack.reset();
     this.spriteMain.reset();
+    this.patronBatch.reset();
     this.primFore.reset();
     this.spriteFront.reset();
 
@@ -3801,11 +4509,25 @@ export class WebGL2DiverRenderer {
 
     this.primBack.commit();
     this.spriteMain.commit();
+    this.patronBatch.commit();
     this.primFore.commit();
     this.spriteFront.commit();
 
-    if (this.threeRenderer && this.gl && !this.gl.isContextLost()) {
-      this.threeRenderer.render(isSushiPhase ? this.sushiScene : this.oceanScene, this.camera);
+    const tr = this.threeRenderer;
+    if (tr && this.gl && !this.gl.isContextLost()) {
+      const scene = isSushiPhase ? this.sushiScene : this.oceanScene;
+      if (this.postEnabled) {
+        this.updatePostGrade(
+          isSushiPhase,
+          curr.phase === "dive",
+          Math.max(0, this.camY),
+          curr.phase === "dive" && Boolean(dive?.isNightDive),
+          this.oceanBackdropMat.uniforms["uSunStrength"]!.value as number,
+        );
+        this.renderWithPost(tr, scene);
+      } else {
+        tr.render(scene, this.camera);
+      }
     }
   }
 
@@ -3828,6 +4550,9 @@ export class WebGL2DiverRenderer {
     this.spriteMain.dispose();
     this.primFore.dispose();
     this.spriteFront.dispose();
+    this.patronBatch.dispose();
+    this.patronMat.dispose();
+    this.patronTex.dispose();
     this.spriteMat.dispose();
     this.primMat.dispose();
     this.topCapMat.dispose();
@@ -3838,6 +4563,14 @@ export class WebGL2DiverRenderer {
     this.reefCoralMat.dispose();
     this.abyssSpongeMat.dispose();
     this.kelpMat.dispose();
+    this.canyonTerraceMat.dispose();
+    this.bracketCoralGeom.dispose();
+    this.schoolFishGeom.dispose();
+    this.fishSchoolMat.dispose();
+    this.godRayMat.dispose();
+    (this.godRayGroup.children[0] as THREE.Mesh | undefined)?.geometry.dispose();
+    this.moteFieldMat.dispose();
+    this.moteField.geometry.dispose();
     this.plateCoralGeom.dispose();
     this.clusterCoralGeom.dispose();
     this.tubeSpongeGeom.dispose();
@@ -3849,6 +4582,12 @@ export class WebGL2DiverRenderer {
     this.sushiDecalMat.dispose();
     this.decalAtlas.texture.dispose();
     this.atlasTex.dispose();
+    this.postQuad.geometry.dispose();
+    this.postBrightMat.dispose();
+    this.postBlurMat.dispose();
+    this.postCompositeMat.dispose();
+    this.sceneRT.dispose();
+    for (const rt of this.bloomRTs) rt.dispose();
     this.rockTex.dispose();
     this.sandTex.dispose();
     this.woodTex.dispose();
