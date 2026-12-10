@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_CONTROLS_PROFILE,
   DEFAULT_RENDER_SETTINGS,
@@ -9,8 +9,10 @@ import {
 import { ASSET_MANIFEST } from "../assets/manifest.js";
 import { buildProceduralAtlas } from "../assets/proceduralPack.js";
 import { AxisBaselineCalibrator } from "../input/axisBaseline.js";
+import { InputDriver } from "../input/inputDriver.js";
+import { WebGL2DiverRenderer } from "../render/WebGL2DiverRenderer.js";
 import { SaveManager, hydrateSimStateFromSave, type StorageLike } from "./saveManager.js";
-import { finalizeSimState, stepSim } from "../sim/index.js";
+import { createDiveState, finalizeSimState, stepSim } from "../sim/index.js";
 
 function createMemoryStorage(): StorageLike & { store: Map<string, string> } {
   const store = new Map<string, string>();
@@ -129,6 +131,275 @@ describe("Built-In procedural pixel art atlas", () => {
         }
       }
       expect(opaqueCount, `blank sprite ${entry.key}`).toBeGreaterThan(0);
+    }
+  });
+});
+
+type Listener = (ev: unknown) => void;
+
+function createEventHub() {
+  const listeners = new Map<string, Set<Listener>>();
+  return {
+    addEventListener(type: string, fn: Listener) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: Listener) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type: string, event: unknown) {
+      for (const fn of listeners.get(type) ?? []) fn(event);
+    },
+  };
+}
+
+function createFakeDiveState() {
+  const base = createInitialSimState(42);
+  return finalizeSimState({
+    ...base,
+    phase: "dive",
+    dive: createDiveState(base.meta, 42, 1),
+  });
+}
+
+describe("InputDriver aimActive and dash gating", () => {
+  it("keeps aimActive false after pointer movement and during touch-stick swimming so dash stays usable", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const winHub = createEventHub();
+    (globalThis as { window: unknown }).window = {
+      addEventListener: winHub.addEventListener,
+      removeEventListener: winHub.removeEventListener,
+      devicePixelRatio: 1,
+    };
+
+    try {
+      const targetEl = {
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 1000 }),
+      } as unknown as HTMLElement;
+
+      const driver = new InputDriver(targetEl, {
+        getDiverNormalizedScreenX: () => 0.5,
+        getDiverNormalizedScreenY: () => 0.5,
+      });
+
+      const stickHub = createEventHub();
+      const dashHub = createEventHub();
+      const fireHub = createEventHub();
+      const stickZone = {
+        ...stickHub,
+        setPointerCapture: () => {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      };
+      const dashBtn = { ...dashHub };
+      const fireBtn = { ...fireHub };
+      const overlayEl = {
+        hidden: true,
+        style: { opacity: "0.36" },
+        querySelector: (sel: string) => {
+          if (sel === "[data-touch-stick]") return stickZone;
+          if (sel === "[data-touch-dash]") return dashBtn;
+          if (sel === "[data-touch-fire]") return fireBtn;
+          return null;
+        },
+      } as unknown as HTMLElement;
+      driver.attachTouchOverlay(overlayEl);
+
+      // Moving the mouse updates aim direction without locking aimActive on
+      winHub.dispatch("pointermove", { pointerType: "mouse", clientX: 900, clientY: 500 });
+      winHub.dispatch("keydown", { code: "KeyA", repeat: false, preventDefault: () => {} });
+      winHub.dispatch("keydown", { code: "ShiftLeft", repeat: false, preventDefault: () => {} });
+
+      const mouseSwimFrame = driver.sample(1);
+      expect(mouseSwimFrame.aimX).toBeCloseTo(1, 5);
+      expect(mouseSwimFrame.aimY).toBeCloseTo(0, 5);
+      expect(mouseSwimFrame.aimActive).toBe(false);
+      expect(driver.isAimActive()).toBe(false);
+
+      const diveAfterMouseDash = stepSim(createFakeDiveState(), mouseSwimFrame).state;
+      expect(diveAfterMouseDash.dive?.diver.dashActive).toBe(true);
+
+      // Engaging left mouse activates aim toward pointer, and releasing clears it again
+      winHub.dispatch("pointerdown", {
+        pointerType: "mouse",
+        target: targetEl,
+        button: 0,
+        clientX: 900,
+        clientY: 500,
+      });
+      const mouseAimFrame = driver.sample(2);
+      expect(mouseAimFrame.aimActive).toBe(true);
+      expect(driver.isAimActive()).toBe(true);
+
+      winHub.dispatch("pointerup", { pointerType: "mouse", button: 0 });
+      const mouseReleaseFrame = driver.sample(3);
+      expect(mouseReleaseFrame.aimActive).toBe(false);
+      expect(driver.isAimActive()).toBe(false);
+
+      winHub.dispatch("keyup", { code: "KeyA" });
+      winHub.dispatch("keyup", { code: "ShiftLeft" });
+
+      // Touch stick movement orients aim without blocking dash
+      stickHub.dispatch("pointerdown", {
+        pointerType: "touch",
+        pointerId: 7,
+        clientX: 90,
+        clientY: 50,
+        preventDefault: () => {},
+      });
+      dashHub.dispatch("pointerdown", {
+        pointerType: "touch",
+        pointerId: 8,
+        preventDefault: () => {},
+      });
+
+      const touchDashFrame = driver.sample(4);
+      expect(touchDashFrame.moveX).toBeGreaterThan(0.8);
+      expect(touchDashFrame.aimX).toBeCloseTo(1, 5);
+      expect(touchDashFrame.aimActive).toBe(false);
+      expect(touchDashFrame.dashHeld).toBe(true);
+
+      const diveAfterTouchDash = stepSim(createFakeDiveState(), touchDashFrame).state;
+      expect(diveAfterTouchDash.dive?.diver.dashActive).toBe(true);
+
+      // Holding touch fire activates aim, and releasing clears it while still swimming
+      fireHub.dispatch("pointerdown", {
+        pointerType: "touch",
+        pointerId: 9,
+        preventDefault: () => {},
+      });
+      expect(driver.sample(5).aimActive).toBe(true);
+
+      fireHub.dispatch("pointerup", { pointerType: "touch", pointerId: 9 });
+      expect(driver.sample(6).aimActive).toBe(false);
+
+      driver.dispose();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+});
+
+describe("WebGL2DiverRenderer zero-subarray batch upload", () => {
+  it("uploads sprite and primitive batches via WebGL2 srcOffset/length without subarray allocations", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = { devicePixelRatio: 1 };
+    const bufferSubDataCalls: unknown[][] = [];
+
+    const fakeGl = {
+      ARRAY_BUFFER: 0x8892,
+      ELEMENT_ARRAY_BUFFER: 0x8893,
+      STATIC_DRAW: 0x88e4,
+      DYNAMIC_DRAW: 0x88e8,
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      FLOAT: 0x1406,
+      UNSIGNED_SHORT: 0x1403,
+      TRIANGLES: 0x0004,
+      TEXTURE0: 0x84c0,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      NEAREST: 0x2600,
+      CLAMP_TO_EDGE: 0x812f,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      BLEND: 0x0be2,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      createShader: () => ({}),
+      shaderSource: () => {},
+      compileShader: () => {},
+      getShaderParameter: () => true,
+      deleteShader: () => {},
+      createProgram: () => ({}),
+      attachShader: () => {},
+      linkProgram: () => {},
+      getProgramParameter: () => true,
+      deleteProgram: () => {},
+      getUniformLocation: () => ({}),
+      createVertexArray: () => ({}),
+      bindVertexArray: () => {},
+      deleteVertexArray: () => {},
+      createBuffer: () => ({}),
+      bindBuffer: () => {},
+      bufferData: () => {},
+      bufferSubData: (...args: unknown[]) => {
+        bufferSubDataCalls.push(args);
+      },
+      deleteBuffer: () => {},
+      enableVertexAttribArray: () => {},
+      vertexAttribPointer: () => {},
+      enable: () => {},
+      blendFunc: () => {},
+      createTexture: () => ({}),
+      deleteTexture: () => {},
+      activeTexture: () => {},
+      bindTexture: () => {},
+      texParameteri: () => {},
+      pixelStorei: () => {},
+      texImage2D: () => {},
+      viewport: () => {},
+      isContextLost: () => false,
+      useProgram: () => {},
+      uniform1i: () => {},
+      uniform1f: () => {},
+      uniform3f: () => {},
+      uniform4f: () => {},
+      drawArrays: () => {},
+      drawElements: () => {},
+    } as unknown as WebGL2RenderingContext;
+
+    const canvasHub = createEventHub();
+    const canvas = {
+      width: 1280,
+      height: 720,
+      getContext: () => fakeGl,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+      addEventListener: canvasHub.addEventListener,
+      removeEventListener: canvasHub.removeEventListener,
+    } as unknown as HTMLCanvasElement;
+
+    const subarraySpy = vi.spyOn(Float32Array.prototype, "subarray");
+    try {
+      const renderer = new WebGL2DiverRenderer(canvas, buildProceduralAtlas());
+      const diveState = createFakeDiveState();
+      subarraySpy.mockClear();
+      bufferSubDataCalls.length = 0;
+
+      renderer.render(diveState, diveState, 1, 0.02, DEFAULT_RENDER_SETTINGS, [], true);
+
+      expect(subarraySpy).not.toHaveBeenCalled();
+      expect(bufferSubDataCalls.length).toBe(2);
+      for (const call of bufferSubDataCalls) {
+        expect(call).toHaveLength(5);
+        expect(call[1]).toBe(0);
+        expect(call[2]).toBeInstanceOf(Float32Array);
+        expect(call[3]).toBe(0);
+        expect(typeof call[4]).toBe("number");
+        expect(call[4] as number).toBeGreaterThan(0);
+        expect(call[4] as number).toBeLessThanOrEqual((call[2] as Float32Array).length);
+      }
+      renderer.dispose();
+    } finally {
+      subarraySpy.mockRestore();
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
     }
   });
 });

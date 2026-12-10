@@ -36,6 +36,7 @@ export class InputDriver {
   private mouseNormX = 0.7;
   private mouseNormY = 0.5;
   private mouseAimMoved = false;
+  private lastAimActive = false;
   private wheelSwapPending = false;
 
   // Edge tracking for gamepad buttons
@@ -82,7 +83,7 @@ export class InputDriver {
   }
 
   isAimActive(): boolean {
-    return this.mouseDownRight || this.mouseAimMoved;
+    return this.lastAimActive;
   }
 
   setProfile(profile: ControlsProfile): void {
@@ -248,10 +249,14 @@ export class InputDriver {
     this.keysDown.clear();
     this.keysPressed.clear();
     this.mouseDownLeft = false;
+    this.mousePressedLeft = false;
     this.mouseDownRight = false;
+    this.mousePressedRight = false;
     this.touchDashHeld = false;
     this.touchPrimaryHeld = false;
+    this.touchPrimaryPressed = false;
     this.touchInteractHeld = false;
+    this.lastAimActive = false;
   };
 
   private readonly onGamepadDisconnected = (e: GamepadEvent): void => {
@@ -298,8 +303,10 @@ export class InputDriver {
       if (len > 0.015) {
         aimX = dx / len;
         aimY = dy / len;
-        aimActive = true;
       }
+    }
+    if (this.mouseDownLeft || this.mouseDownRight || this.mousePressedLeft || this.mousePressedRight) {
+      aimActive = true;
     }
 
     let dashHeld = isDown(kb["dash"]) || isDown("ShiftRight") || this.touchDashHeld;
@@ -320,13 +327,16 @@ export class InputDriver {
     let qteLeftPressed = wasPressed(kb["moveLeft"]) || wasPressed("ArrowLeft");
     let qteRightPressed = wasPressed(kb["moveRight"]) || wasPressed("ArrowRight");
 
-    // Touch stick mixes seamlessly when active
+    // Touch stick mixes seamlessly when active (orients aim without locking out dash)
     if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
       moveX = this.touchMoveX;
       moveY = this.touchMoveY;
       const tLen = Math.hypot(moveX, moveY);
       aimX = moveX / tLen;
       aimY = moveY / tLen;
+      this.mouseAimMoved = false;
+    }
+    if (this.touchPrimaryHeld || this.touchPrimaryPressed) {
       aimActive = true;
     }
 
@@ -416,6 +426,7 @@ export class InputDriver {
 
     this.prevAimX = aimX;
     this.prevAimY = aimY;
+    this.lastAimActive = aimActive;
     const command = this.commandQueue.shift() ?? null;
 
     // Reset per-tick edge latches

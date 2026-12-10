@@ -1017,7 +1017,9 @@ export class WebGL2DiverRenderer {
       gl.bufferSubData(
         gl.ARRAY_BUFFER,
         0,
-        this.spriteVerts.subarray(0, this.spriteCount * 4 * SPRITE_STRIDE),
+        this.spriteVerts,
+        0,
+        this.spriteCount * 4 * SPRITE_STRIDE,
       );
       gl.drawElements(gl.TRIANGLES, this.spriteCount * 6, gl.UNSIGNED_SHORT, 0);
     }
@@ -1031,7 +1033,9 @@ export class WebGL2DiverRenderer {
       gl.bufferSubData(
         gl.ARRAY_BUFFER,
         0,
-        this.primVerts.subarray(0, this.primCount * 4 * PRIM_STRIDE),
+        this.primVerts,
+        0,
+        this.primCount * 4 * PRIM_STRIDE,
       );
       gl.drawElements(gl.TRIANGLES, this.primCount * 6, gl.UNSIGNED_SHORT, 0);
     }
