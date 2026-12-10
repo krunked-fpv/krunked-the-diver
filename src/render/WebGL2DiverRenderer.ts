@@ -15,7 +15,9 @@
  */
 import * as THREE from "three";
 import {
+  CAST_CHEF_ANIM_FRAMES,
   CAST_PATRON_KEYS,
+  CAST_SERVER_WALK_FRAMES,
   CAST_SHEET_FRAMES,
   CAST_SHEET_HEIGHT,
   CAST_SHEET_URL,
@@ -1071,6 +1073,7 @@ export class WebGL2DiverRenderer {
   private readonly castForeBatch: SpriteBatch3D;
   private castLoaded = false;
   private castImage: HTMLImageElement | null = null;
+  private serverWalkPhase = 0;
   private disposed = false;
 
   // Scratch vectors/colors (zero per-frame heap allocation)
@@ -1698,6 +1701,7 @@ export class WebGL2DiverRenderer {
   resetVfx(): void {
     this.vfx.reset();
     this.customerCastSlots.clear();
+    this.serverWalkPhase = 0;
   }
 
   // -------------------------------------------------------------------------
@@ -1877,17 +1881,17 @@ export class WebGL2DiverRenderer {
       const sx = -4.92 + (i + 0.5) * stripeW;
       const mat = i % 2 === 0 ? canopyRed : canopyGold;
       const panel = new THREE.Mesh(new THREE.BoxGeometry(stripeW + 0.01, 0.14, 2.68), mat);
-      panel.position.set(sx, 3.16, 0);
+      panel.position.set(sx, 3.74, 0);
       panel.rotation.z = 0.04;
       group.add(panel);
       const valance = new THREE.Mesh(new THREE.BoxGeometry(stripeW + 0.01, 0.28, 0.08), mat);
-      valance.position.set(sx, 2.98, 1.34);
+      valance.position.set(sx, 3.56, 1.34);
       group.add(valance);
     }
     for (const px of [-4.85, -2.75]) {
       for (const pz of [-1.20, 1.20]) {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 1.92, 6), steelMat);
-        post.position.set(px, 2.18, pz);
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 2.50, 6), steelMat);
+        post.position.set(px, 2.47, pz);
         group.add(post);
       }
     }
@@ -2105,7 +2109,7 @@ export class WebGL2DiverRenderer {
     // Golden canopy: crimson piping along both eaves + scalloped valance tabs
     for (const pz of [1.36, -1.36]) {
       const pipe = new THREE.Mesh(new THREE.BoxGeometry(canopySpan + 0.1, 0.05, 0.06), trimRed);
-      pipe.position.set(-4.92 + canopySpan * 0.5, 3.23, pz);
+      pipe.position.set(-4.92 + canopySpan * 0.5, 3.81, pz);
       pipe.rotation.z = 0.04;
       group.add(pipe);
     }
@@ -2113,7 +2117,7 @@ export class WebGL2DiverRenderer {
       const tab = new THREE.Mesh(new THREE.CylinderGeometry(stripeW * 0.24, stripeW * 0.24, 0.06, 10, 1, false, 0, Math.PI), i % 2 === 0 ? canopyGold : canopyRed);
       tab.rotation.x = Math.PI * 0.5;
       tab.rotation.y = Math.PI;
-      tab.position.set(-4.92 + (i + 0.5) * stripeW * 0.5, 2.84, 1.36);
+      tab.position.set(-4.92 + (i + 0.5) * stripeW * 0.5, 3.42, 1.36);
       group.add(tab);
     }
 
@@ -3348,6 +3352,7 @@ export class WebGL2DiverRenderer {
     prevSushi: SushiServiceState | null,
     sushi: SushiServiceState | null,
     alpha: number,
+    frameDt: number,
     t: number,
     reducedMotion: boolean,
   ): void {
@@ -3453,27 +3458,29 @@ export class WebGL2DiverRenderer {
     const useChefCast = this.canUseCast("sushi_chef_work");
 
     if (useChefCast) {
-      const chefRect = CAST_SHEET_FRAMES.chef;
-      const chefH = 4.56;
-      const chefW = chefH * (chefRect.w / chefRect.h);
-      const chefBaseY = counterTopY + chefH * 0.065;
+      // Matched pixel-to-world ratio with seated patrons (1/50), waist bottom locked cleanly behind the pass counter
+      const chefWorldPerPx = 1 / 50;
+      const chefBottomY = -1.42;
       if (sushi) {
         for (let i = 0; i < sushi.kitchenStaff.length; i++) {
           const ks = sushi.kitchenStaff[i]!;
           const ksCooking = ks.task === "cook";
-          const ksBob = ksCooking
-            ? Math.abs(Math.sin(t * 9.5 * animScale + i * 1.7)) * 0.05
-            : Math.sin(t * 2.3 * animScale + i * 1.7) * 0.02;
-          const ksTilt = ksCooking ? Math.sin(t * 9.5 * animScale + i * 1.7) * 0.024 : 0;
+          const ksFrameIdx = ksCooking ? 1 + (Math.floor(t * 5.6 * animScale + i) & 1) : 0;
+          const ksRect = CAST_CHEF_ANIM_FRAMES[ksFrameIdx]!;
+          const ksScale = 0.93;
+          const ksBreath = ksCooking ? 1 : 1 + Math.sin(t * 2.2 * animScale + i * 1.7) * 0.01;
+          const ksW = ksRect.w * chefWorldPerPx * ksScale;
+          const ksH = ksRect.h * chefWorldPerPx * ksScale * ksBreath;
+          const ksDrawX = ks.x + (0.5 - ksRect.anchorX) * ksW;
           this.castBackBatch.push(
-            ks.x,
-            chefBaseY - 0.14 + ksBob,
+            ksDrawX,
+            chefBottomY - 0.04 + ksH * 0.5,
             -1.48,
-            chefW * 0.92,
-            chefH * 0.92,
-            chefRect,
+            ksW,
+            ksH,
+            ksRect,
             false,
-            ksTilt,
+            0,
             0.70,
             0.69,
             0.71,
@@ -3483,20 +3490,22 @@ export class WebGL2DiverRenderer {
           );
         }
       }
-      const chefBob =
-        isCooking && !wasabiBlocked
-          ? Math.abs(Math.sin(t * 10 * animScale)) * 0.055
-          : Math.sin(t * 2.1 * animScale) * 0.02;
-      const chefTilt = isCooking && !wasabiBlocked ? Math.sin(t * 10 * animScale) * 0.028 : 0;
+      const chefActivelyCooking = isCooking && !wasabiBlocked;
+      const chefFrameIdx = chefActivelyCooking ? 1 + (Math.floor(t * 6.0 * animScale) & 1) : 0;
+      const chefRect = CAST_CHEF_ANIM_FRAMES[chefFrameIdx]!;
+      const chefBreath = chefActivelyCooking ? 1 : 1 + Math.sin(t * 2.1 * animScale) * 0.01;
+      const chefW = chefRect.w * chefWorldPerPx;
+      const chefH = chefRect.h * chefWorldPerPx * chefBreath;
+      const chefDrawX = passX + (0.5 - chefRect.anchorX) * chefW;
       this.castBackBatch.push(
-        passX,
-        chefBaseY + chefBob,
+        chefDrawX,
+        chefBottomY + chefH * 0.5,
         -1.36,
         chefW,
         chefH,
         chefRect,
         false,
-        chefTilt,
+        0,
         0.75,
         0.72,
         0.67,
@@ -3569,16 +3578,32 @@ export class WebGL2DiverRenderer {
           anyRasterPatron = true;
           const slot = this.resolvePatronCastSlot(c, sushi.customers);
           const pRect = CAST_SHEET_FRAMES[CAST_PATRON_KEYS[slot]!];
-          const pW = pRect.w * patronWorldPerPx;
-          const pH = pRect.h * patronWorldPerPx;
-          // Rest folded forearms cleanly along the top edge of the hinoki bar counter
-          const fingerDrape = (1 - pRect.anchorY) * pH;
+          const baseW = pRect.w * patronWorldPerPx;
+          const baseH = pRect.h * patronWorldPerPx;
+          // Rest folded forearms cleanly along the hinoki counter edge with gentle breathing/nodding & happy eating bounce
+          const fingerDrape = (1 - pRect.anchorY) * baseH;
+          const happy = eating || c.state === "leaving_happy";
+          const happyBounce = happy ? Math.abs(Math.sin(t * 6.8 * animScale + c.id * 1.3)) : 0;
+          const breath = Math.sin(t * 2.35 * animScale + c.id * 1.7);
+          const nod = Math.max(0, Math.sin(t * 1.4 * animScale + c.id * 2.3));
+          const scaleY = happy
+            ? 1 + happyBounce * 0.036
+            : walking
+              ? 1 + Math.sin(t * 10 * animScale + c.id) * 0.018
+              : 1 + breath * 0.016 - nod * 0.012;
+          const scaleX = happy ? 1 - happyBounce * 0.014 : 1 - breath * 0.005;
+          const pW = baseW * scaleX;
+          const pH = baseH * scaleY;
           const bobY = walking
-            ? Math.sin(t * 10 * animScale + c.id) * 0.025 - 0.025
-            : eating
-              ? Math.sin(t * 7.5 * animScale + c.id) * 0.02 - 0.015
-              : Math.sin(t * 1.9 * animScale + c.id) * 0.006 - 0.006;
-          const tilt = walking ? Math.sin(t * 10 * animScale + c.id) * 0.032 : 0;
+            ? Math.sin(t * 10 * animScale + c.id) * 0.024 - 0.024
+            : happy
+              ? happyBounce * 0.045 - 0.02
+              : -nod * 0.014;
+          const tilt = walking
+            ? Math.sin(t * 10 * animScale + c.id) * 0.032
+            : happy
+              ? Math.sin(t * 3.4 * animScale + c.id * 1.3) * 0.036
+              : Math.sin(t * 1.15 * animScale + c.id * 1.9) * 0.018;
           const bottomY = counterTopY - fingerDrape * 0.14 + bobY;
           this.castBackBatch.push(
             cx,
@@ -3707,6 +3732,9 @@ export class WebGL2DiverRenderer {
       }
 
       const sx = prevSushi ? lerp(prevSushi.server.x, sushi.server.x, alpha) : sushi.server.x;
+      const svx = sushi.server.vx;
+      const absVx = Math.abs(svx);
+      const isMoving = absVx >= 0.05;
       const mode = sushi.server.moveMode;
       const sKey =
         mode === "sprint"
@@ -3714,41 +3742,38 @@ export class WebGL2DiverRenderer {
           : mode === "walk" || mode === "exhausted"
             ? "sushi_server_walk"
             : "sushi_server_idle";
-      const flip = sushi.server.facing === -1;
+      const facingDir: 1 | -1 = svx < -0.05 ? -1 : svx > 0.05 ? 1 : sushi.server.facing;
+      const flip = facingDir === -1;
       const sFlash = mode === "exhausted" ? -(0.2 + 0.15 * Math.sin(t * 10)) : 0;
       const useServerCast = this.canUseCast(sKey);
       let sy = -1.94;
-      let handX = sx + sushi.server.facing * (mode === "sprint" ? 0.94 : 0.74);
+      let handX = sx + facingDir * (mode === "sprint" ? 0.94 : 0.74);
       let trayBaseY = sy + 0.18;
       let trayStepY = 0.56;
+      let trayZ = 1.56;
       if (useServerCast) {
-        const srvRect = CAST_SHEET_FRAMES.server;
-        const sH = 3.78;
-        const sW = sH * (srvRect.w / srvRect.h);
-        const cadence =
-          mode === "sprint" ? 14.5 : mode === "walk" ? 9.0 : mode === "exhausted" ? 4.4 : 2.8;
-        const bob =
-          mode === "sprint"
-            ? Math.abs(Math.sin(t * cadence * animScale)) * 0.17
-            : mode === "walk"
-              ? Math.abs(Math.sin(t * cadence * animScale)) * 0.11
-              : mode === "exhausted"
-                ? Math.abs(Math.sin(t * cadence * animScale)) * 0.06
-                : Math.sin(t * cadence * animScale) * 0.025;
-        const lean =
-          mode === "sprint"
-            ? sushi.server.facing * (0.11 + Math.sin(t * cadence * animScale) * 0.032)
-            : mode === "walk"
-              ? sushi.server.facing * (0.048 + Math.sin(t * cadence * animScale) * 0.024)
-              : mode === "exhausted"
-                ? sushi.server.facing * 0.075
-                : 0;
-        sy = -3.37 + sH * 0.5 + bob;
-        this.primBack.pushQuad(sx - sushi.server.facing * 0.16, -3.3, 1.30, 2.2, 0.42, 0, 0.02, 0.008, 0.004, 0.8, PARTICLE_ORB);
-        this.castForeBatch.push(sx, sy, 1.44, sW, sH, srvRect, flip, lean, 0.86, 0.82, 0.77, 1, sFlash, 0);
-        handX = sx + sushi.server.facing * (sW * 0.34);
-        trayBaseY = sy + sH * 0.28;
-        trayStepY = 0.44;
+        if (isMoving) {
+          this.serverWalkPhase = (this.serverWalkPhase + absVx * frameDt * 1.45 * animScale) % 4;
+        } else {
+          this.serverWalkPhase = 0;
+        }
+        const walkFrameIdx = isMoving ? Math.floor(this.serverWalkPhase) & 3 : 1;
+        const srvRect = CAST_SERVER_WALK_FRAMES[walkFrameIdx]!;
+        // Upright idle frame (196 px) reads at 5.05 world units in the foreground aisle so head/shoulders top the seated patrons
+        const serverWorldPerPx = 5.05 / 196;
+        const idleBreath = isMoving ? 1 : 1 + Math.sin(t * 2.4 * animScale) * 0.008;
+        const sW = srvRect.w * serverWorldPerPx;
+        const sH = srvRect.h * serverWorldPerPx * idleBreath;
+        const floorTopY = -3.37;
+        const drawX = sx + (flip ? srvRect.anchorX - 0.5 : 0.5 - srvRect.anchorX) * sW;
+        const lean = isMoving && mode === "sprint" ? facingDir * 0.045 : 0;
+        sy = floorTopY + sH * 0.5;
+        this.primBack.pushQuad(sx, -3.3, 1.50, 2.45, 0.44, 0, 0.02, 0.008, 0.004, 0.8, PARTICLE_ORB);
+        this.castForeBatch.push(drawX, sy, 1.65, sW, sH, srvRect, flip, lean, 0.86, 0.82, 0.77, 1, sFlash, 0);
+        handX = sx + facingDir * 1.08;
+        trayBaseY = floorTopY + 2.58;
+        trayStepY = 0.52;
+        trayZ = 1.78;
       } else {
         this.primBack.pushQuad(sx, -3.3, 1.30, 2.3, 0.42, 0, 0.02, 0.008, 0.004, 0.8, PARTICLE_ORB);
         const sW = mode === "sprint" ? 2.60 : 2.34;
@@ -3761,8 +3786,14 @@ export class WebGL2DiverRenderer {
       for (let i = 0; i < sushi.server.tray.length; i++) {
         const item = sushi.server.tray[i]!;
         const py = trayBaseY + i * trayStepY;
-        const desc = RECIPE_PLATE_MAP[item.recipeOrDrinkId] ?? DEFAULT_PLATE_DESC;
-        trayBatch.push(handX, py, 1.56, desc.w, desc.h, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
+        const desc =
+          item.kind === "drink"
+            ? item.recipeOrDrinkId === "draft_beer"
+              ? { key: "sushi_mug_beer", frame: 0, w: 0.68, h: 0.78 }
+              : { key: "sushi_cup_tea", frame: 0, w: 0.66, h: 0.76 }
+            : (RECIPE_PLATE_MAP[item.recipeOrDrinkId] ?? DEFAULT_PLATE_DESC);
+        const itemScale = useServerCast ? 1.14 : 1.0;
+        trayBatch.push(handX, py, trayZ, desc.w * itemScale, desc.h * itemScale, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
       }
 
       // ---- Diegetic station gauges & floating guest order speech bubbles ----
@@ -3772,7 +3803,7 @@ export class WebGL2DiverRenderer {
       const wb = wasabiRatio <= 0 ? 0.26 : wasabiRatio <= 0.25 ? 0.20 : 0.42;
       this.primFore.pushBar(wasabiX, 1.24, 0.55, 1.85, 0.22, Math.max(wasabiRatio > 0 ? 0.05 : 0, wasabiRatio), wr, wg, wb);
 
-      const cookBarBaseY = useChefCast ? 2.32 : 1.82;
+      const cookBarBaseY = useChefCast ? 2.34 : 1.82;
       const cookBarStepY = useChefCast ? 0.34 : 0.40;
       for (let i = 0; i < sushi.cookingSlots.length; i++) {
         const cs = sushi.cookingSlots[i]!;
@@ -3903,7 +3934,7 @@ export class WebGL2DiverRenderer {
         const deckhandRect = CAST_SHEET_FRAMES.deckhand;
         const aftX = -3.32;
         const aftZ = 0.94;
-        const dhH = 1.54;
+        const dhH = 2.12;
         const dhW = dhH * (deckhandRect.w / deckhandRect.h);
         const dhBob = Math.sin(t * 2.2) * (settings.reducedMotion ? 0.004 : 0.014);
         this.castForeBatch.push(
@@ -3946,7 +3977,7 @@ export class WebGL2DiverRenderer {
         const captainRect = CAST_SHEET_FRAMES.captain;
         const bowX = 4.22;
         const bowZ = 0.62;
-        const capH = 1.72;
+        const capH = 2.34;
         const capW = capH * (captainRect.w / captainRect.h);
         const capBob = Math.sin(t * 1.8 + 1.4) * (settings.reducedMotion ? 0.004 : 0.012);
         this.castForeBatch.push(
@@ -4855,7 +4886,7 @@ export class WebGL2DiverRenderer {
       this.spriteMat.uniforms["uAmbientLift"]!.value = 0.8;
       this.spriteMat.uniforms["uColorblind"]!.value = cbMode;
       this.primMat.uniforms["uColorblind"]!.value = cbMode;
-      this.populateSushiSprites(prevSushi, sushi, alpha, t, settings.reducedMotion);
+      this.populateSushiSprites(prevSushi, sushi, alpha, frameDt, t, settings.reducedMotion);
     } else {
       if (this.dynamicOverlay.parent !== this.oceanScene) {
         this.oceanScene.add(this.dynamicOverlay);
