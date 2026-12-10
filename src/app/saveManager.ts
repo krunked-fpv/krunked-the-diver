@@ -28,7 +28,7 @@ import {
   type WeatherKind,
 } from "../contracts/index.js";
 import { getMaxGearLevel, getMinGearLevel } from "../data/index.js";
-import { DEFAULT_RNG_SEED, finalizeSimState } from "../sim/index.js";
+import { DEFAULT_RNG_SEED, finalizeSimState, refundMenuStockToPantry } from "../sim/index.js";
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -77,6 +77,10 @@ export function buildSaveData(
   controlsProfile: ControlsProfile,
   savedAtIso = new Date().toISOString(),
 ): SaveData {
+  const meta =
+    state.phase === "sushi_prep" || state.phase === "sushi_service"
+      ? refundMenuStockToPantry(state.meta, state.sushi)
+      : state.meta;
   const payload: SaveDataPayload = {
     schemaVersion: SAVE_SCHEMA_VERSION,
     savedAtIso,
@@ -86,7 +90,7 @@ export function buildSaveData(
     weather: state.weather,
     forecast: [...state.forecast],
     nightDiveUsedToday: state.nightDiveUsedToday,
-    meta: state.meta,
+    meta,
     renderSettings,
     controlsProfile,
   };
@@ -393,6 +397,33 @@ export class SaveManager {
     const json = JSON.stringify(record);
     this.writeRaw(json);
     return json;
+  }
+
+  /** Update saved settings/controls on an existing valid checkpoint without overwriting meta mid-service. */
+  saveSettings(
+    renderSettings: RenderSettings,
+    controlsProfile: ControlsProfile,
+    savedAtIso = new Date().toISOString(),
+  ): boolean {
+    if (!this.storage) return false;
+    let raw: string | null = null;
+    try {
+      raw = this.storage.getItem(this.key);
+    } catch {
+      return false;
+    }
+    if (raw === null) return false;
+    const parsed = parseSaveJson(raw);
+    if (!parsed.ok) return false;
+    const { checksum: _omit, ...base } = parsed.data;
+    const payload: SaveDataPayload = {
+      ...base,
+      savedAtIso,
+      renderSettings,
+      controlsProfile,
+    };
+    this.writeRaw(JSON.stringify({ ...payload, checksum: computeSaveChecksum(payload) }));
+    return true;
   }
 
   importJson(rawJson: string): SaveData | null {

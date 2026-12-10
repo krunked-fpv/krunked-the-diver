@@ -42,6 +42,29 @@ import {
 import { HudOverlay } from "../ui/hudOverlay.js";
 import { SaveManager, hydrateSimStateFromSave } from "./saveManager.js";
 
+/**
+ * Determine whether a simulation step should overwrite the meta-only save slot.
+ * Active `dive` and `sushi_service` transitions are skipped because SaveDataPayload
+ * omits transient run/menu state; autosaving upon entering `sushi_service` would
+ * persist the pantry after menu servings were deducted.
+ */
+export function shouldAutoSave(prev: SimState, next: SimState, events: readonly SimEvent[]): boolean {
+  if (
+    prev.phase !== next.phase &&
+    (next.phase === "dive_summary" ||
+      next.phase === "boat" ||
+      next.phase === "sushi_prep" ||
+      next.phase === "night_summary")
+  ) {
+    return true;
+  }
+  for (let i = 0; i < events.length; i++) {
+    const t = events[i]?.type;
+    if (t === "upgrade_purchased" || t === "day_advanced" || t === "service_closed") return true;
+  }
+  return false;
+}
+
 export class GameApp {
   private readonly canvas: HTMLCanvasElement;
   private readonly packLoader = new AssetPackLoader();
@@ -178,24 +201,6 @@ export class GameApp {
     this.hud.setSaveStatus(true, null);
   }
 
-  private shouldAutoSave(prev: SimState, next: SimState, events: readonly SimEvent[]): boolean {
-    if (
-      prev.phase !== next.phase &&
-      (next.phase === "dive_summary" ||
-        next.phase === "boat" ||
-        next.phase === "sushi_prep" ||
-        next.phase === "sushi_service" ||
-        next.phase === "night_summary")
-    ) {
-      return true;
-    }
-    for (let i = 0; i < events.length; i++) {
-      const t = events[i]?.type;
-      if (t === "upgrade_purchased" || t === "day_advanced" || t === "service_closed") return true;
-    }
-    return false;
-  }
-
   private applyStep(input: InputFrame): StepResult {
     this.prevState = this.state;
     const res = stepSim(this.state, input);
@@ -219,7 +224,7 @@ export class GameApp {
       this.renderer.ingestEvents(this.state, res.events, this.renderSettings.reducedMotion);
       this.hud.ingestEvents(res.events);
       this.audio.playEvents(res.events, this.renderSettings);
-      if (this.shouldAutoSave(this.prevState, this.state, res.events)) {
+      if (shouldAutoSave(this.prevState, this.state, res.events)) {
         this.persist();
       }
     }
@@ -283,7 +288,11 @@ export class GameApp {
     if (partial.assetPack && partial.assetPack !== prevPack) {
       this.setAssetPackMode(partial.assetPack);
     }
-    this.persist();
+    if (this.state.phase === "sushi_prep" || this.state.phase === "sushi_service") {
+      this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+    } else {
+      this.persist();
+    }
     return { ...this.renderSettings };
   }
 

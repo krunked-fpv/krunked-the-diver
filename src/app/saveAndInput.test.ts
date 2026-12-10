@@ -11,7 +11,8 @@ import { buildProceduralAtlas } from "../assets/proceduralPack.js";
 import { AxisBaselineCalibrator } from "../input/axisBaseline.js";
 import { InputDriver } from "../input/inputDriver.js";
 import { WebGL2DiverRenderer } from "../render/WebGL2DiverRenderer.js";
-import { SaveManager, hydrateSimStateFromSave, type StorageLike } from "./saveManager.js";
+import { shouldAutoSave } from "./gameApp.js";
+import { SaveManager, buildSaveData, hydrateSimStateFromSave, type StorageLike } from "./saveManager.js";
 import { createDiveState, finalizeSimState, stepSim } from "../sim/index.js";
 
 function createMemoryStorage(): StorageLike & { store: Map<string, string> } {
@@ -87,6 +88,66 @@ describe("iDiver upgrade persistence and corruption recovery", () => {
       expect(loaded.data.meta.gold).toBe(0);
       expect(loaded.data.meta.gear.o2TankLevel).toBe(1);
     }
+  });
+
+  it("preserves evening pantry stock when entering sushi_service, toggling settings mid-service, or exporting mid-prep", () => {
+    const mem = createMemoryStorage();
+    const mgr = new SaveManager(mem);
+
+    // No-op when updating preferences before any checkpoint exists
+    expect(mgr.saveSettings({ ...DEFAULT_RENDER_SETTINGS, masterVolume: 0 }, DEFAULT_CONTROLS_PROFILE)).toBe(false);
+    expect(mem.store.has(SAVE_STORAGE_KEY)).toBe(false);
+
+    let s = createInitialSimState(9001);
+    s = stepSim(s, { ...createNeutralInputFrame(1), command: { type: "start_new_game", seed: 9001 } }).state;
+    s = finalizeSimState({
+      ...s,
+      meta: { ...s.meta, pantry: { cobalt_sardine: 5, coral_clown: 3 } },
+    });
+
+    const prepRes = stepSim(s, { ...createNeutralInputFrame(2), command: { type: "enter_sushi_prep" } });
+    expect(shouldAutoSave(s, prepRes.state, prepRes.events)).toBe(true);
+    mgr.save(prepRes.state, DEFAULT_RENDER_SETTINGS, DEFAULT_CONTROLS_PROFILE);
+    s = prepRes.state;
+
+    // Move servings from cold pantry onto tonight's menu
+    const stockRes = stepSim(s, {
+      ...createNeutralInputFrame(3),
+      command: { type: "set_menu_slot", slotIndex: 0, recipeId: "sushi_cobalt_sardine", servings: 4, autoSupply: false },
+    });
+    expect(stockRes.state.meta.pantry["cobalt_sardine"]).toBe(1);
+    expect(shouldAutoSave(s, stockRes.state, stockRes.events)).toBe(false);
+    s = stockRes.state;
+
+    // Opening sushi service must NOT autosave the menu-depleted pantry
+    const openRes = stepSim(s, { ...createNeutralInputFrame(4), command: { type: "open_sushi_service" } });
+    expect(openRes.state.phase).toBe("sushi_service");
+    expect(openRes.state.meta.pantry["cobalt_sardine"]).toBe(1);
+    expect(shouldAutoSave(s, openRes.state, openRes.events)).toBe(false);
+
+    // Adjusting audio/render settings mid-service preserves the pre-service checkpoint pantry
+    expect(mgr.saveSettings({ ...DEFAULT_RENDER_SETTINGS, masterVolume: 0 }, DEFAULT_CONTROLS_PROFILE)).toBe(true);
+    const reloadedMidService = mgr.load();
+    expect(reloadedMidService.ok).toBe(true);
+    expect(reloadedMidService.data.timeOfDay).toBe("evening");
+    expect(reloadedMidService.data.meta.pantry["cobalt_sardine"]).toBe(5);
+    expect(reloadedMidService.data.meta.pantry["coral_clown"]).toBe(3);
+    expect(reloadedMidService.data.renderSettings.masterVolume).toBe(0);
+
+    // Direct serialization during sushi_prep/sushi_service refunds unserved stocked servings without mutating live state
+    const directSnapshot = buildSaveData(openRes.state, DEFAULT_RENDER_SETTINGS, DEFAULT_CONTROLS_PROFILE);
+    expect(directSnapshot.meta.pantry["cobalt_sardine"]).toBe(5);
+    expect(openRes.state.meta.pantry["cobalt_sardine"]).toBe(1);
+
+    // Closing service into night_summary resumes autosaving with finalized pantry
+    const closeRes = stepSim(openRes.state, {
+      ...createNeutralInputFrame(5),
+      command: { type: "acknowledge_summary" },
+    });
+    expect(closeRes.state.phase).toBe("night_summary");
+    expect(shouldAutoSave(openRes.state, closeRes.state, closeRes.events)).toBe(true);
+    mgr.save(closeRes.state, DEFAULT_RENDER_SETTINGS, DEFAULT_CONTROLS_PROFILE);
+    expect(mgr.load().data.meta.pantry["cobalt_sardine"]).toBe(1);
   });
 });
 
