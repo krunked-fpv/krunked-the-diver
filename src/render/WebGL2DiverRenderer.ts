@@ -34,8 +34,14 @@ import {
 } from "./ParticlesAndVfx.js";
 import {
   appendBeveledPrism,
+  applyPixelDiorama,
   createCoralClusterGeometry,
+  createDecalAtlas,
+  createDecalMaterial,
+  createDecalQuadGeometry,
   createHeadlampConeMaterial,
+  type DecalAtlas,
+  SPRITE_MAX_LANTERNS,
   createKelpFrondGeometry,
   createKelpMaterial,
   createNightBayBackdropMaterial,
@@ -737,6 +743,144 @@ function sampleTerrainBand(depthMeters: number, jitter: number): TerrainColorBan
   };
 }
 
+/** One static pixel-art billboard decal placement (bottom-center anchored). */
+interface DecalItem {
+  readonly name: string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  /** world height (width follows the painted aspect) */
+  readonly h: number;
+  readonly flip?: boolean;
+  readonly r?: number;
+  readonly g?: number;
+  readonly b?: number;
+  /** 0..1 atmospheric haze toward the material haze color */
+  readonly haze?: number;
+  readonly sway?: number;
+}
+
+/** [decal name, min height, max height, sway amplitude] */
+type ReefSpec = readonly [string, number, number, number];
+
+const REEF_SHALLOW: readonly ReefSpec[] = [
+  ["fan_red", 1.5, 2.3, 0.05],
+  ["fan_violet", 1.3, 2.0, 0.05],
+  ["fan_ochre", 1.2, 1.8, 0.05],
+  ["anemone_teal", 0.75, 1.05, 0.1],
+  ["anemone_pink", 0.7, 0.95, 0.1],
+  ["grass_a", 1.0, 1.7, 0.16],
+  ["grass_b", 0.8, 1.2, 0.16],
+  ["plate_ochre", 0.95, 1.45, 0],
+  ["plate_teal", 0.85, 1.3, 0],
+  ["branch_teal", 1.0, 1.5, 0.02],
+  ["branch_red", 0.9, 1.4, 0.02],
+  ["sponge_ochre", 1.0, 1.5, 0],
+  ["brain", 0.55, 0.8, 0],
+];
+const REEF_MEDIUM: readonly ReefSpec[] = [
+  ["fan_violet", 1.5, 2.4, 0.04],
+  ["fan_red", 1.4, 2.1, 0.04],
+  ["plate_teal", 1.0, 1.5, 0],
+  ["plate_ochre", 0.9, 1.3, 0],
+  ["grass_b", 1.0, 1.5, 0.14],
+  ["sponge_violet", 1.3, 2.0, 0],
+  ["anemone_teal", 0.8, 1.1, 0.1],
+  ["branch_teal", 1.0, 1.5, 0.02],
+  ["boulder", 0.6, 0.95, 0],
+];
+const REEF_DEEP: readonly ReefSpec[] = [
+  ["sponge_violet", 1.1, 1.8, 0],
+  ["boulder", 0.6, 1.0, 0],
+  ["anemone_teal", 0.7, 1.0, 0.08],
+  ["boulder", 0.5, 0.8, 0],
+  ["grass_b", 0.6, 0.9, 0.1],
+  ["fan_violet", 1.1, 1.6, 0.03],
+];
+
+/**
+ * Crowd a shelf rim with pixel-art reef flora billboards in three receding rows
+ * (small front tufts, mid fans/plates, larger back silhouettes).
+ */
+function scatterReef(
+  out: DecalItem[],
+  set: readonly ReefSpec[],
+  x0: number,
+  x1: number,
+  y: number,
+  zFront: number,
+  zBackLimit: number,
+  seed: number,
+  r: number,
+  g: number,
+  b: number,
+  hScale = 1,
+  spacing = 1,
+): void {
+  let i = 0;
+  for (let x = x0; x < x1; i++) {
+    const hk = hashDet(seed, i, 7);
+    const spec = set[Math.floor(hk * set.length) % set.length]!;
+    const hv = hashDet(seed, i, 9);
+    const row = i % 3;
+    const rel = row === 0 ? -hv * 0.55 : row === 1 ? -0.75 - hv * 1.1 : -2.1 - hv * 2.6;
+    const z = Math.max(zBackLimit, zFront + rel);
+    const scale = row === 2 ? 1.3 : row === 1 ? 1.08 : 0.86;
+    out.push({
+      name: spec[0],
+      x: x + (hashDet(seed, i, 11) - 0.5) * 0.3,
+      y: y - 0.06,
+      z,
+      h: (spec[1] + (spec[2] - spec[1]) * hv) * scale * hScale,
+      flip: hashDet(seed, i, 13) > 0.5,
+      r,
+      g,
+      b,
+      sway: spec[3],
+    });
+    x += (0.42 + hashDet(seed, i, 17) * 0.5) * spacing;
+  }
+}
+
+/** Bake a list of decal placements into one static instanced billboard mesh (build-time only). */
+function buildDecalMesh(atlas: DecalAtlas, mat: THREE.ShaderMaterial, items: readonly DecalItem[], renderOrder = 0): THREE.InstancedMesh | null {
+  const valid = items.filter((it) => atlas.rects.has(it.name));
+  if (valid.length === 0) return null;
+  const n = valid.length;
+  const geom = createDecalQuadGeometry();
+  const rect = new Float32Array(n * 4);
+  const tint = new Float32Array(n * 4);
+  const sway = new Float32Array(n * 2);
+  const mesh = new THREE.InstancedMesh(geom, mat, n);
+  const m4 = new THREE.Matrix4();
+  for (let i = 0; i < n; i++) {
+    const it = valid[i]!;
+    const r = atlas.rects.get(it.name)!;
+    const w = it.h * r.aspect;
+    m4.makeScale(it.flip ? -w : w, it.h, 1);
+    m4.setPosition(it.x, it.y, it.z);
+    mesh.setMatrixAt(i, m4);
+    rect[i * 4] = r.u0;
+    rect[i * 4 + 1] = r.v0;
+    rect[i * 4 + 2] = r.u1;
+    rect[i * 4 + 3] = r.v1;
+    tint[i * 4] = it.r ?? 1;
+    tint[i * 4 + 1] = it.g ?? 1;
+    tint[i * 4 + 2] = it.b ?? 1;
+    tint[i * 4 + 3] = it.haze ?? 0;
+    sway[i * 2] = it.sway ?? 0;
+    sway[i * 2 + 1] = (it.x * 1.7 + it.y * 0.6) % 6.283;
+  }
+  geom.setAttribute("aRect", new THREE.InstancedBufferAttribute(rect, 4));
+  geom.setAttribute("aTint", new THREE.InstancedBufferAttribute(tint, 4));
+  geom.setAttribute("aSway", new THREE.InstancedBufferAttribute(sway, 2));
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = renderOrder;
+  mesh.userData["sharedMat"] = true;
+  return mesh;
+}
+
 function disposeObjectTree(group: THREE.Object3D): void {
   group.traverse((obj) => {
     if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Line) {
@@ -776,7 +920,6 @@ export class WebGL2DiverRenderer {
   private readonly tubeSpongeGeom: THREE.BufferGeometry;
   private readonly kelpGeom: THREE.BufferGeometry;
   private readonly rockColumnGeom: THREE.BufferGeometry;
-  private readonly rockArchGeom: THREE.BufferGeometry;
   private readonly pebbleGeom: THREE.BufferGeometry;
 
   private readonly topCapUniforms: TopCapCausticUniforms;
@@ -788,6 +931,13 @@ export class WebGL2DiverRenderer {
   private readonly reefCoralMat: THREE.MeshLambertMaterial;
   private readonly abyssSpongeMat: THREE.MeshBasicMaterial;
   private readonly kelpMat: THREE.ShaderMaterial;
+
+  // Pixel-art billboard decals: reef flora (fogged), surface skyline (sky haze), sushi bar props
+  private readonly decalAtlas: DecalAtlas;
+  private readonly reefDecalMat: THREE.ShaderMaterial;
+  private readonly skyDecalMat: THREE.ShaderMaterial;
+  private readonly sushiDecalMat: THREE.ShaderMaterial;
+  private readonly lanternUniform: THREE.Vector4[];
 
   // Dynamic backdrop, ocean surface, headlamp, and sprite/prim batches
   private readonly oceanBackdrop: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
@@ -817,7 +967,6 @@ export class WebGL2DiverRenderer {
   private readonly sushiStools: THREE.Group[] = [];
   private readonly sushiPassRunner: THREE.Mesh;
   private readonly sushiLeftHood: THREE.Group;
-  private readonly sushiRightHood: THREE.Group;
   private readonly sushiDisplayCase: THREE.Group;
   private readonly sushiTrashHamper: THREE.Group;
   private readonly sushiNeonAquaMat: THREE.MeshBasicMaterial;
@@ -890,7 +1039,6 @@ export class WebGL2DiverRenderer {
     this.tubeSpongeGeom = createTubeSpongeGeometry();
     this.kelpGeom = createKelpFrondGeometry();
     this.rockColumnGeom = createRockColumnGeometry();
-    this.rockArchGeom = createRockArchGeometry();
     this.pebbleGeom = createPebbleGeometry();
 
     this.topCapUniforms = {
@@ -906,6 +1054,16 @@ export class WebGL2DiverRenderer {
     this.reefCoralMat = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.abyssSpongeMat = new THREE.MeshBasicMaterial({ vertexColors: true, fog: true });
     this.kelpMat = createKelpMaterial();
+    // Hand-painted 16-bit diorama look: world-texel dithered, posterized, hue-shifted lighting
+    applyPixelDiorama(this.topCapMat, { texelsPerUnit: 9, levels: 7, strength: 0.8 });
+    applyPixelDiorama(this.sideRockMat, { texelsPerUnit: 9, levels: 6, strength: 0.9 });
+    applyPixelDiorama(this.botRockMat, { texelsPerUnit: 9, levels: 5, strength: 0.9 });
+    applyPixelDiorama(this.bgRockMat, { texelsPerUnit: 5, levels: 5, strength: 0.9 });
+
+    this.decalAtlas = createDecalAtlas();
+    this.reefDecalMat = createDecalMaterial(this.decalAtlas.texture);
+    this.skyDecalMat = createDecalMaterial(this.decalAtlas.texture);
+    this.sushiDecalMat = createDecalMaterial(this.decalAtlas.texture);
 
     // Crisp NEAREST pixel-art DataTexture (flipY = false matches top-down atlas UVs)
     this.atlasTex = new THREE.DataTexture(
@@ -927,6 +1085,7 @@ export class WebGL2DiverRenderer {
 
     this.sharedQuadIndex = buildSharedQuadIndexBuffer(2560);
     this.spriteMat = createSpriteBatchMaterial(this.atlasTex);
+    this.lanternUniform = this.spriteMat.uniforms["uLanterns"]!.value as THREE.Vector4[];
     this.primMat = createPrimBatchMaterial();
     this.primBack = new PrimBatch3D(1800, this.sharedQuadIndex, this.primMat, 10);
     this.spriteMain = new SpriteBatch3D(1200, this.sharedQuadIndex, this.spriteMat, 20);
@@ -1012,7 +1171,6 @@ export class WebGL2DiverRenderer {
     const builtSushi = this.buildSushiBarArchitecture();
     this.sushiPassRunner = builtSushi.passRunner;
     this.sushiLeftHood = builtSushi.leftHood;
-    this.sushiRightHood = builtSushi.rightHood;
     this.sushiDisplayCase = builtSushi.displayCase;
     this.sushiTrashHamper = builtSushi.trashHamper;
     this.sushiNeonAquaMat = builtSushi.neonAquaMat;
@@ -1052,6 +1210,7 @@ export class WebGL2DiverRenderer {
     this.rockTex.needsUpdate = true;
     this.sandTex.needsUpdate = true;
     this.woodTex.needsUpdate = true;
+    this.decalAtlas.texture.needsUpdate = true;
     this.resize();
   };
 
@@ -1092,6 +1251,7 @@ export class WebGL2DiverRenderer {
     this.atlasTex.minFilter = THREE.NearestFilter;
     this.atlasTex.magFilter = THREE.NearestFilter;
     this.atlasTex.needsUpdate = true;
+    (this.spriteMat.uniforms["uTexel"]!.value as THREE.Vector2).set(1 / Math.max(1, atlas.width), 1 / Math.max(1, atlas.height));
   }
 
   resize(): void {
@@ -1131,61 +1291,61 @@ export class WebGL2DiverRenderer {
   // 3D Surface Horizon Cliffs, Dive Trawler Boat & Framing Lagoon Ledges
   // -------------------------------------------------------------------------
 
+  /**
+   * Jagged layered karst limestone towers receding in misty atmospheric
+   * perspective (3 haze layers), pixel-art palm clusters on a near islet, and
+   * a sushi shack perched on stilts at the right - all crisp NearestFilter
+   * billboard decals painted in the same 16-bit ramp style as the sprites.
+   */
   private buildHorizonCliffs(): THREE.Group {
     const group = new THREE.Group();
-    const specs: ReadonlyArray<readonly [number, number, number, number, number, number, number]> = [
-      // [x, z, radiusTop, radiusBot, height, rockHex, capHex]
-      [-34, -29, 3.8, 8.8, 9.2, 0x507d89, 0x457962],
-      [-23.5, -25, 2.3, 5.6, 5.6, 0x4a7783, 0x4a7f66],
-      [-28.5, -27, 2.8, 6.4, 7.2, 0x44717d, 0x41745c],
-      [-15.6, -34, 1.8, 5.0, 4.4, 0x6c99a7, 0x5c8c7b],
-      [-46, -40, 7.2, 14.8, 11.6, 0x82abb8, 0x6f998e],
-      [14.8, -38, 2.6, 7.0, 4.8, 0x739fae, 0x619180],
-      [23.2, -27, 2.7, 6.2, 6.8, 0x497683, 0x487d64],
-      [29.8, -29, 3.5, 7.6, 8.6, 0x52808c, 0x4a7f66],
-      [37.2, -32, 4.8, 10.6, 10.4, 0x5f8c98, 0x54856f],
-      [49, -41, 8.0, 15.2, 12.2, 0x84adb9, 0x729b90],
+    const items: DecalItem[] = [];
+    // Far layer (heavy haze, cool desaturated)
+    const far: ReadonlyArray<readonly [string, number, number, boolean]> = [
+      ["karst_b", -46, 19, false],
+      ["karst_c", -30, 12, true],
+      ["karst_a", -14, 15, false],
+      ["karst_c", 8, 10, false],
+      ["karst_a", 28, 21, true],
+      ["karst_b", 46, 16, false],
     ];
-    for (let i = 0; i < specs.length; i++) {
-      const [x, z, rt, rb, h, rockHex, capHex] = specs[i]!;
-      const bodyG = new THREE.CylinderGeometry(rt, rb, h, 10, 3);
-      const pos = bodyG.getAttribute("position");
-      for (let v = 0; v < pos.count; v++) {
-        const vx = pos.getX(v);
-        const vy = pos.getY(v);
-        const vz = pos.getZ(v);
-        const ang = Math.atan2(vz, vx);
-        const ridge = 1 + Math.sin(ang * 3 + i * 1.7) * 0.20 + Math.cos(vy * 0.65 + ang * 2) * 0.10;
-        const slopeTilt = vy > 0 ? Math.sin(i * 2.1) * rt * 0.22 : 0;
-        pos.setXYZ(v, vx * ridge + slopeTilt, vy, vz * ridge * 0.54);
-      }
-      const flatBody = bodyG.toNonIndexed();
-      bodyG.dispose();
-      flatBody.computeVertexNormals();
-      const rockMat = new THREE.MeshLambertMaterial({ color: rockHex, fog: false });
-      const body = new THREE.Mesh(flatBody, rockMat);
-      body.position.set(x, h * 0.42 - 0.55, z);
-      group.add(body);
-
-      const capG = new THREE.SphereGeometry(rt * 1.18, 9, 5, 0, Math.PI * 2, 0, Math.PI * 0.56);
-      capG.scale(1.12, 0.36, 0.58);
-      const flatCap = capG.toNonIndexed();
-      capG.dispose();
-      flatCap.computeVertexNormals();
-      const capMat = new THREE.MeshLambertMaterial({ color: capHex, fog: false });
-      const cap = new THREE.Mesh(flatCap, capMat);
-      cap.position.set(x + Math.sin(i * 2.1) * rt * 0.22, h * 0.88 - 0.60, z);
-      group.add(cap);
-    }
+    for (const [name, x, h, flip] of far) items.push({ name, x, y: -1.2, z: -48, h, flip, r: 0.86, g: 0.94, b: 1.0, haze: 0.62 });
+    const mid: ReadonlyArray<readonly [string, number, number, boolean]> = [
+      ["karst_a", -36, 16, false],
+      ["karst_c", -22, 9.5, false],
+      ["karst_b", 22, 13, true],
+      ["karst_c", 37, 11, true],
+    ];
+    for (const [name, x, h, flip] of mid) items.push({ name, x, y: -1.0, z: -38, h, flip, r: 0.92, g: 0.98, b: 1.0, haze: 0.36 });
+    const near: ReadonlyArray<readonly [string, number, number, boolean]> = [
+      ["karst_b", -29, 12.5, false],
+      ["karst_a", 31, 13.5, true],
+    ];
+    for (const [name, x, h, flip] of near) items.push({ name, x, y: -1.0, z: -29, h, flip, haze: 0.14 });
+    // Low limestone islet with a palm cluster (left) and palms behind the stilt shack (right)
+    items.push({ name: "karst_c", x: -16.5, y: -1.4, z: -24, h: 3.2, haze: 0.06 });
+    const palms: ReadonlyArray<readonly [string, number, number, number, boolean]> = [
+      ["palm_a", -18.6, 1.2, 6.2, false],
+      ["palm_b", -16.4, 1.4, 5.2, true],
+      ["palm_a", -14.6, 1.0, 5.6, true],
+      ["palm_b", -20.2, 0.8, 4.6, false],
+      ["palm_a", 23.8, -0.4, 6.4, true],
+      ["palm_b", 26.0, -0.6, 5.4, false],
+    ];
+    for (const [name, x, y, h, flip] of palms) items.push({ name, x, y, z: -23.4, h, flip, haze: 0.05, sway: 0.08 });
+    items.push({ name: "shack", x: 18.2, y: -1.5, z: -22.6, h: 8.2, haze: 0.04 });
+    const mesh = buildDecalMesh(this.decalAtlas, this.skyDecalMat, items, -10);
+    if (mesh) group.add(mesh);
     return group;
   }
 
   private buildDiveBoat(): { readonly group: THREE.Group; readonly pennant: THREE.Mesh } {
     const group = new THREE.Group();
 
-    const hullCream = new THREE.MeshLambertMaterial({ color: 0xf0ece0, fog: false });
-    const hullKeel = new THREE.MeshLambertMaterial({ color: 0xa63a31, fog: false });
-    const hullStripe = new THREE.MeshLambertMaterial({ color: 0x1a637c, fog: false });
+    // Teal / white / crimson trawler livery with weathered pixel-dithered diorama shading
+    const hullCream = new THREE.MeshLambertMaterial({ color: 0xf2efe4, fog: false });
+    const hullKeel = new THREE.MeshLambertMaterial({ color: 0xb3243a, fog: false });
+    const hullStripe = new THREE.MeshLambertMaterial({ color: 0x1c8c8a, fog: false });
     const navyTrim = new THREE.MeshLambertMaterial({ color: 0x153547, fog: false });
     const teakMat = new THREE.MeshLambertMaterial({ color: 0xab7d52, map: this.woodTex, fog: false });
     const glassMat = new THREE.MeshStandardMaterial({
@@ -1196,9 +1356,13 @@ export class WebGL2DiverRenderer {
       fog: false,
     });
     const steelMat = new THREE.MeshStandardMaterial({ color: 0xcbd5df, roughness: 0.34, metalness: 0.72, fog: false });
-    const canopyRed = new THREE.MeshLambertMaterial({ color: 0xc9483b, fog: false });
+    const canopyRed = new THREE.MeshLambertMaterial({ color: 0xf0b02a, fog: false });
+    const canopyGold = new THREE.MeshLambertMaterial({ color: 0xffd257, fog: false });
     const canopyCream = new THREE.MeshLambertMaterial({ color: 0xf5f1e6, fog: false });
-    const buoyOrange = new THREE.MeshLambertMaterial({ color: 0xe95a2c, fog: false });
+    const buoyOrange = new THREE.MeshLambertMaterial({ color: 0xd8243a, fog: false });
+    for (const m of [hullCream, hullKeel, hullStripe, navyTrim, teakMat, canopyRed, canopyGold, canopyCream, buoyOrange]) {
+      applyPixelDiorama(m, { texelsPerUnit: 16, levels: 10, strength: 0.45 });
+    }
     const tankYellow = new THREE.MeshLambertMaterial({ color: 0xf2c138, fog: false });
     const crateWood = new THREE.MeshLambertMaterial({ color: 0x8f6239, fog: false });
     const glowAmber = new THREE.MeshBasicMaterial({ color: 0xffd97d, fog: false });
@@ -1298,7 +1462,7 @@ export class WebGL2DiverRenderer {
     const stripeW = canopySpan / canopyStripes;
     for (let i = 0; i < canopyStripes; i++) {
       const sx = -4.92 + (i + 0.5) * stripeW;
-      const mat = i % 2 === 0 ? canopyRed : canopyCream;
+      const mat = i % 2 === 0 ? canopyRed : canopyGold;
       const panel = new THREE.Mesh(new THREE.BoxGeometry(stripeW + 0.01, 0.14, 2.68), mat);
       panel.position.set(sx, 3.16, 0);
       panel.rotation.z = 0.04;
@@ -1405,6 +1569,54 @@ export class WebGL2DiverRenderer {
       group.add(st);
     }
 
+    // Full-length aft deck railings (top rail, mid rail & stanchions) along both gunwales
+    for (const rz of [1.36, -1.36]) {
+      for (const [ry, rr] of [[2.12, 0.04], [1.7, 0.028]] as const) {
+        const rail = new THREE.Mesh(new THREE.CylinderGeometry(rr, rr, 5.6, 6), steelMat);
+        rail.rotation.z = Math.PI * 0.5;
+        rail.position.set(-2.62, ry, rz);
+        group.add(rail);
+      }
+      for (let sx = -5.35; sx <= 0.2; sx += 0.62) {
+        const st = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.9, 5), steelMat);
+        st.position.set(sx, 1.72, rz);
+        group.add(st);
+      }
+    }
+
+    // Scuba tank rack: row of yellow & teal cylinders strapped to a steel rack
+    const tankTeal = new THREE.MeshLambertMaterial({ color: 0x2aa6a0, fog: false });
+    applyPixelDiorama(tankTeal, { texelsPerUnit: 16, levels: 10, strength: 0.45 });
+    applyPixelDiorama(tankYellow, { texelsPerUnit: 16, levels: 10, strength: 0.45 });
+    for (let k = 0; k < 4; k++) {
+      const tx = -1.2 - k * 0.36;
+      const tank = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 0.86, 10), k % 2 === 0 ? tankYellow : tankTeal);
+      tank.position.set(tx, 1.74, -0.9);
+      group.add(tank);
+      const valve = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.14, 6), steelMat);
+      valve.position.set(tx, 2.23, -0.9);
+      group.add(valve);
+    }
+    const rackBar = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.08, 0.36), steelMat);
+    rackBar.position.set(-1.74, 1.9, -0.9);
+    group.add(rackBar);
+
+    // Weathering: rust weeps under scuppers & a salt-stained waterline scum band
+    const rustMat = new THREE.MeshBasicMaterial({ color: 0x8a4a2a, transparent: true, opacity: 0.55, fog: false, depthWrite: false });
+    for (let k = 0; k < 6; k++) {
+      const rx = -4.6 + k * 1.72 + hashDet(k, 3, 211) * 0.5;
+      const len = 0.28 + hashDet(k, 5, 211) * 0.42;
+      const weep = new THREE.Mesh(new THREE.PlaneGeometry(0.07, len), rustMat);
+      weep.position.set(rx, 1.06 - len * 0.5, 1.67);
+      group.add(weep);
+    }
+    const scum = new THREE.Mesh(
+      new THREE.BoxGeometry(11.4, 0.09, 3.08),
+      new THREE.MeshBasicMaterial({ color: 0x5c7a5a, transparent: true, opacity: 0.6, fog: false, depthWrite: false }),
+    );
+    scum.position.set(0.1, 0.1, 0);
+    group.add(scum);
+
     return { group, pennant };
   }
 
@@ -1421,41 +1633,17 @@ export class WebGL2DiverRenderer {
     rockMesh.userData["sharedMat"] = true;
     group.add(rockMesh);
 
-    // Distant underwater karst sinkhole arch glimmering faintly beneath the boat
-    const archMat = new THREE.MeshLambertMaterial({ color: 0x164959 });
-    const arch = new THREE.Mesh(this.rockArchGeom, archMat);
-    arch.userData["sharedGeom"] = true;
-    arch.scale.set(28, 17, 16);
-    arch.position.set(0, -11.5, -18.5);
-    group.add(arch);
+    // Dense pixel-art reef crowding the sunlit lagoon shelf rims (fans, anemones, grass, plates)
+    const reef: DecalItem[] = [];
+    scatterReef(reef, REEF_SHALLOW, -15.2, -8.4, -4.4, -0.35, -4.8, 41, 1, 1, 1);
+    scatterReef(reef, REEF_SHALLOW, -22.5, -12.8, -3.1, -5.6, -12.6, 43, 0.92, 0.98, 1);
+    scatterReef(reef, REEF_SHALLOW, 8.4, 15.4, -4.5, -0.35, -4.8, 47, 1, 1, 1);
+    scatterReef(reef, REEF_SHALLOW, 12.8, 22.5, -3.2, -5.6, -12.6, 53, 0.92, 0.98, 1);
+    const reefMesh = buildDecalMesh(this.decalAtlas, this.reefDecalMat, reef);
+    if (reefMesh) group.add(reefMesh);
 
     const dummy = new THREE.Object3D();
     const cTmp = new THREE.Color();
-    const platePts: ReadonlyArray<readonly [number, number, number, number, number]> = [
-      [-9.6, -4.4, -0.4, 1.05, 0],
-      [-11.8, -4.4, -2.4, 1.28, 2],
-      [-14.2, -4.4, -1.2, 0.96, 4],
-      [-13.4, -3.1, -7.2, 1.35, 1],
-      [9.5, -4.5, -0.5, 1.12, 4],
-      [11.9, -4.5, -2.2, 1.26, 0],
-      [14.4, -4.5, -1.0, 0.98, 3],
-      [13.6, -3.2, -7.0, 1.32, 2],
-    ];
-    const plates = new THREE.InstancedMesh(this.plateCoralGeom, this.reefCoralMat, platePts.length);
-    plates.userData["sharedGeom"] = true;
-    plates.userData["sharedMat"] = true;
-    for (let i = 0; i < platePts.length; i++) {
-      const [px, py, pz, s, ci] = platePts[i]!;
-      dummy.position.set(px, py, pz);
-      dummy.rotation.set(0, i * 1.1, 0);
-      dummy.scale.setScalar(s);
-      dummy.updateMatrix();
-      plates.setMatrixAt(i, dummy.matrix);
-      plates.setColorAt(i, cTmp.setHex(PLATE_CORAL_HEX[ci % PLATE_CORAL_HEX.length]!));
-    }
-    plates.instanceMatrix.needsUpdate = true;
-    if (plates.instanceColor) plates.instanceColor.needsUpdate = true;
-    group.add(plates);
 
     const kelpPts: ReadonlyArray<readonly [number, number, number, number]> = [
       [-8.9, -4.42, -1.8, 3.6],
@@ -1504,11 +1692,8 @@ export class WebGL2DiverRenderer {
 
     const rockBuf: MergedRockBuffers = { pos: [], norm: [], uv: [], col: [], topIdx: [], sideIdx: [], botIdx: [] };
 
-    const plateTransforms: Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number; s: number; hex: number }> = [];
-    const clusterTransforms: Array<{ x: number; y: number; z: number; ry: number; rz: number; s: number; hex: number }> = [];
+    const reefDecals: DecalItem[] = [];
     const kelpTransforms: Array<{ x: number; y: number; z: number; ry: number; w: number; h: number; hex: number }> = [];
-    const pebbleTransforms: Array<{ x: number; y: number; z: number; ry: number; sx: number; sy: number; sz: number; hex: number }> = [];
-    const spongeTransforms: Array<{ x: number; y: number; z: number; ry: number; s: number; hex: number }> = [];
 
     const outerMargin = 32;
     const sampleStep = 0.75;
@@ -1616,71 +1801,20 @@ export class WebGL2DiverRenderer {
         );
 
         const capSurfaceY = yTop + capH * 0.44;
+        // Dense pixel-art billboard reef crowding the whole exposed rim (muted coral-red, violet, ochre, teal)
+        if (isDeep) {
+          scatterReef(reefDecals, REEF_DEEP, rx0 + 0.3, rx1 - 0.3, capSurfaceY, -0.35, -prismDepth * 0.6, ob.id * 7 + ri + layoutSeed, 0.4, 0.46, 0.62, 1.2, 1.1);
+        } else if (isMed) {
+          scatterReef(reefDecals, REEF_MEDIUM, rx0 + 0.2, rx1 - 0.2, capSurfaceY, -0.35, -prismDepth * 0.6, ob.id * 7 + ri + layoutSeed, 0.8, 0.9, 0.96, 1.35, 0.78);
+        } else {
+          scatterReef(reefDecals, REEF_SHALLOW, rx0 + 0.2, rx1 - 0.2, capSurfaceY, -0.35, -prismDepth * 0.6, ob.id * 7 + ri + layoutSeed, 1, 1, 1, 1.35, 0.72);
+        }
         const slots = Math.max(1, Math.floor(runW / 2.35));
         for (let s = 0; s < slots; s++) {
           const frac = (s + 0.25 + hashDet(ob.id, s, 41) * 0.5) / slots;
           const fx = rx0 + 0.35 + frac * Math.max(0.2, runW - 0.7);
-          const roll = hashDet(ob.id, s, 67 + layoutSeed);
-          const fz = -0.35 - hashDet(ob.id, s, 73) * (prismDepth * 0.62);
 
-          if (isDeep) {
-            if (roll < 0.46) {
-              spongeTransforms.push({
-                x: fx,
-                y: capSurfaceY - 0.04,
-                z: fz * 0.55,
-                ry: hashDet(ob.id, s, 81) * Math.PI * 2,
-                s: 0.72 + hashDet(ob.id, s, 83) * 0.62,
-                hex: ABYSS_SPONGE_HEX[Math.floor(hashDet(ob.id, s, 89) * ABYSS_SPONGE_HEX.length)]!,
-              });
-            } else if (roll < 0.72) {
-              pebbleTransforms.push({
-                x: fx,
-                y: capSurfaceY,
-                z: fz,
-                ry: roll * 6.28,
-                sx: 0.55 + roll * 0.45,
-                sy: 0.38 + roll * 0.25,
-                sz: 0.52 + roll * 0.4,
-                hex: 0x263848,
-              });
-            }
-          } else {
-            // Tiered 3D mushroom plate corals on shelf ledges (teal / crimson / ochre)
-            if (roll < 0.46) {
-              plateTransforms.push({
-                x: fx,
-                y: capSurfaceY - 0.04,
-                z: fz,
-                rx: (hashDet(ob.id, s, 91) - 0.5) * 0.14,
-                ry: hashDet(ob.id, s, 97) * Math.PI * 2,
-                rz: (hashDet(ob.id, s, 101) - 0.5) * 0.14,
-                s: (isMed ? 0.92 : 0.80) + hashDet(ob.id, s, 103) * 0.58,
-                hex: PLATE_CORAL_HEX[Math.floor(hashDet(ob.id, s, 107) * PLATE_CORAL_HEX.length)]!,
-              });
-            } else if (roll < 0.76) {
-              clusterTransforms.push({
-                x: fx,
-                y: capSurfaceY - 0.05,
-                z: fz,
-                ry: hashDet(ob.id, s, 109) * Math.PI * 2,
-                rz: (hashDet(ob.id, s, 113) - 0.5) * 0.2,
-                s: 0.74 + hashDet(ob.id, s, 127) * 0.56,
-                hex: CLUSTER_CORAL_HEX[Math.floor(hashDet(ob.id, s, 131) * CLUSTER_CORAL_HEX.length)]!,
-              });
-            } else {
-              pebbleTransforms.push({
-                x: fx,
-                y: capSurfaceY,
-                z: fz,
-                ry: roll * 6.28,
-                sx: 0.52 + hashDet(ob.id, s, 137) * 0.52,
-                sy: 0.34 + hashDet(ob.id, s, 139) * 0.24,
-                sz: 0.48 + hashDet(ob.id, s, 149) * 0.42,
-                hex: isMed ? 0x456e75 : 0x9b9f88,
-              });
-            }
-
+          if (!isDeep) {
             // Extra lush swaying 3D kelp stalks clustered on ledges across varying Z depth
             if ((ob.hasKelp || hashDet(ob.id, s, 151) < (isMed ? 0.42 : 0.36)) && !isPointBlocked(fx, ob.y - 2.6, ob.id, obstacles)) {
               const palette = isMed ? KELP_MEDIUM_HEX : KELP_SHALLOW_HEX;
@@ -1734,12 +1868,17 @@ export class WebGL2DiverRenderer {
         const mountY = yBot + 1.1 + hashDet(ob.id, 193, layoutSeed) * (ob.height - 2.0);
         const mountZ = -0.3 - hashDet(ob.id, 197, layoutSeed) * 3.4;
         const scale = (isMed ? 1.05 : 0.88) + hashDet(ob.id, 199, layoutSeed) * 0.58;
-        const hex = PLATE_CORAL_HEX[Math.floor(hashDet(ob.id, 211, layoutSeed) * PLATE_CORAL_HEX.length)]!;
+        // Wall-clinging fans & branching coral sprouting from the open cliff faces
+        const name = hashDet(ob.id, 211, layoutSeed) < 0.5 ? "fan_red" : "fan_violet";
+        const alt = hashDet(ob.id, 213, layoutSeed) < 0.5 ? "branch_teal" : "anemone_pink";
+        const tint = isMed ? 0.84 : 1;
         if (openRight) {
-          plateTransforms.push({ x: ob.x + ob.width + 0.22, y: mountY, z: mountZ, rx: 0.08, ry: 0.2, rz: -0.22, s: scale, hex });
+          reefDecals.push({ name, x: ob.x + ob.width + 0.25, y: mountY - 0.7, z: mountZ, h: 1.4 * scale, r: tint, g: tint, b: 1, sway: 0.04 });
+          reefDecals.push({ name: alt, x: ob.x + ob.width + 0.2, y: mountY - 2.3, z: mountZ - 0.5, h: 0.9 * scale, r: tint, g: tint, b: 1 });
         }
         if (openLeft) {
-          plateTransforms.push({ x: ob.x - 0.22, y: mountY, z: mountZ, rx: 0.08, ry: Math.PI - 0.2, rz: 0.22, s: scale, hex });
+          reefDecals.push({ name, x: ob.x - 0.25, y: mountY - 0.7, z: mountZ, h: 1.4 * scale, flip: true, r: tint, g: tint, b: 1, sway: 0.04 });
+          reefDecals.push({ name: alt, x: ob.x - 0.2, y: mountY - 2.3, z: mountZ - 0.5, h: 0.9 * scale, flip: true, r: tint, g: tint, b: 1 });
         }
       }
     }
@@ -1836,84 +1975,9 @@ export class WebGL2DiverRenderer {
       this.diveTerrainGroup.add(colMesh);
     }
 
-    // Distant sculpted natural 3D rock arches spanning across the sinkhole chasm (z = -14..-25)
-    const archDepths = [18, 36, 56, 75, 96, 118, 140, 166, 194, 222, 246];
-    const archMesh = new THREE.InstancedMesh(this.rockArchGeom, this.bgArchMat, archDepths.length);
-    archMesh.userData["sharedGeom"] = true;
-    archMesh.userData["sharedMat"] = true;
-    for (let i = 0; i < archDepths.length; i++) {
-      const d = archDepths[i]!;
-      const r = hashDet(i, 101, layoutSeed);
-      const span = 26 + r * 14;
-      const archH = 14 + hashDet(i, 103, layoutSeed) * 8;
-      const z = -14.5 - (i % 2) * 5.8 - r * 3.8;
-      const shiftX = (r - 0.5) * 9.0;
-      dummy.position.set(shiftX, -d - 2.5, z);
-      dummy.rotation.set(0, (r - 0.5) * 0.28, (hashDet(i, 107, layoutSeed) - 0.5) * 0.14);
-      dummy.scale.set(span, archH, 16);
-      dummy.updateMatrix();
-      archMesh.setMatrixAt(i, dummy.matrix);
-      const hex = d >= 130 ? 0x0d1e2e : d >= 50 ? 0x164151 : 0x1d5464;
-      archMesh.setColorAt(i, colTmp.setHex(hex));
-    }
-    archMesh.instanceMatrix.needsUpdate = true;
-    if (archMesh.instanceColor) archMesh.instanceColor.needsUpdate = true;
-    this.diveTerrainGroup.add(archMesh);
-
-    // ---- Instanced 3D Reef Dressing (plate corals, coral clusters, pebbles, kelp, abyss sponges) ----
-    if (plateTransforms.length > 0) {
-      const m = new THREE.InstancedMesh(this.plateCoralGeom, this.reefCoralMat, plateTransforms.length);
-      m.userData["sharedGeom"] = true;
-      m.userData["sharedMat"] = true;
-      for (let i = 0; i < plateTransforms.length; i++) {
-        const it = plateTransforms[i]!;
-        dummy.position.set(it.x, it.y, it.z);
-        dummy.rotation.set(it.rx, it.ry, it.rz);
-        dummy.scale.setScalar(it.s);
-        dummy.updateMatrix();
-        m.setMatrixAt(i, dummy.matrix);
-        m.setColorAt(i, colTmp.setHex(it.hex));
-      }
-      m.instanceMatrix.needsUpdate = true;
-      if (m.instanceColor) m.instanceColor.needsUpdate = true;
-      this.diveTerrainGroup.add(m);
-    }
-
-    if (clusterTransforms.length > 0) {
-      const m = new THREE.InstancedMesh(this.clusterCoralGeom, this.reefCoralMat, clusterTransforms.length);
-      m.userData["sharedGeom"] = true;
-      m.userData["sharedMat"] = true;
-      for (let i = 0; i < clusterTransforms.length; i++) {
-        const it = clusterTransforms[i]!;
-        dummy.position.set(it.x, it.y, it.z);
-        dummy.rotation.set(0, it.ry, it.rz);
-        dummy.scale.setScalar(it.s);
-        dummy.updateMatrix();
-        m.setMatrixAt(i, dummy.matrix);
-        m.setColorAt(i, colTmp.setHex(it.hex));
-      }
-      m.instanceMatrix.needsUpdate = true;
-      if (m.instanceColor) m.instanceColor.needsUpdate = true;
-      this.diveTerrainGroup.add(m);
-    }
-
-    if (pebbleTransforms.length > 0) {
-      const m = new THREE.InstancedMesh(this.pebbleGeom, this.reefCoralMat, pebbleTransforms.length);
-      m.userData["sharedGeom"] = true;
-      m.userData["sharedMat"] = true;
-      for (let i = 0; i < pebbleTransforms.length; i++) {
-        const it = pebbleTransforms[i]!;
-        dummy.position.set(it.x, it.y, it.z);
-        dummy.rotation.set(0, it.ry, 0);
-        dummy.scale.set(it.sx, it.sy, it.sz);
-        dummy.updateMatrix();
-        m.setMatrixAt(i, dummy.matrix);
-        m.setColorAt(i, colTmp.setHex(it.hex));
-      }
-      m.instanceMatrix.needsUpdate = true;
-      if (m.instanceColor) m.instanceColor.needsUpdate = true;
-      this.diveTerrainGroup.add(m);
-    }
+    // ---- Dense pixel-art billboard reef (coral fans, anemones, sea-grass, tiered plates, sponges) ----
+    const reefMesh = buildDecalMesh(this.decalAtlas, this.reefDecalMat, reefDecals);
+    if (reefMesh) this.diveTerrainGroup.add(reefMesh);
 
     if (kelpTransforms.length > 0) {
       const m = new THREE.InstancedMesh(this.kelpGeom, this.kelpMat, kelpTransforms.length);
@@ -1932,24 +1996,6 @@ export class WebGL2DiverRenderer {
       if (m.instanceColor) m.instanceColor.needsUpdate = true;
       this.diveTerrainGroup.add(m);
     }
-
-    if (spongeTransforms.length > 0) {
-      const m = new THREE.InstancedMesh(this.tubeSpongeGeom, this.abyssSpongeMat, spongeTransforms.length);
-      m.userData["sharedGeom"] = true;
-      m.userData["sharedMat"] = true;
-      for (let i = 0; i < spongeTransforms.length; i++) {
-        const it = spongeTransforms[i]!;
-        dummy.position.set(it.x, it.y, it.z);
-        dummy.rotation.set(0, it.ry, 0);
-        dummy.scale.setScalar(it.s);
-        dummy.updateMatrix();
-        m.setMatrixAt(i, dummy.matrix);
-        m.setColorAt(i, colTmp.setHex(it.hex));
-      }
-      m.instanceMatrix.needsUpdate = true;
-      if (m.instanceColor) m.instanceColor.needsUpdate = true;
-      this.diveTerrainGroup.add(m);
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -1959,7 +2005,6 @@ export class WebGL2DiverRenderer {
   private buildSushiBarArchitecture(): {
     readonly passRunner: THREE.Mesh;
     readonly leftHood: THREE.Group;
-    readonly rightHood: THREE.Group;
     readonly displayCase: THREE.Group;
     readonly trashHamper: THREE.Group;
     readonly neonAquaMat: THREE.MeshBasicMaterial;
@@ -1979,31 +2024,64 @@ export class WebGL2DiverRenderer {
     scene.add(frontWarm);
 
     // Distant dark silhouettes of coastal bay headlands & tiny twinkling harbor lights
-    const ridgeMat = new THREE.MeshBasicMaterial({ color: 0x091627 });
-    const ridges: ReadonlyArray<readonly [number, number, number, number]> = [
-      [-24, -36, 18, 4.2],
-      [-11, -39, 13, 2.5],
-      [15, -37, 15, 3.6],
-      [27, -34, 19, 5.1],
-    ];
-    for (const [rx, rz, rw, rh] of ridges) {
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(rw * 0.58, rh, 6), ridgeMat);
-      cone.scale.set(1.4, 1, 0.28);
-      cone.position.set(rx, rh * 0.36 - 0.55, rz);
-      scene.add(cone);
-    }
-    const harborMat = new THREE.MeshBasicMaterial({ color: 0xffcf77 });
-    for (const hx of [-21.5, -19.8, -17.9, -15.4, 12.6, 14.9, 16.4, 19.2, 22.1]) {
-      const dot = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 0.14), harborMat);
-      dot.position.set(hx, -0.18 + hashDet(Math.round(hx * 10), 3) * 0.35, -33.5);
+    // Jagged layered karst headland silhouettes (stepped pixel-ish skyline, far layer lighter in moon haze)
+    const headland = (x0: number, x1: number, peak: number, z: number, hex: number, seed: number): void => {
+      const shape = new THREE.Shape();
+      shape.moveTo(x0, -0.6);
+      const steps = Math.max(8, Math.round((x1 - x0) * 1.6));
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const env = Math.sin(t * Math.PI) ** 0.7;
+        const jag = (hashDet(seed, i, 5) - 0.5) * peak * 0.34;
+        const h = Math.max(0.2, peak * env + jag);
+        const sx = x0 + (x1 - x0) * t;
+        // stepped profile: hold height then jump (karst ledges)
+        shape.lineTo(sx, Math.round(h * 4) / 4);
+        shape.lineTo(sx + (x1 - x0) / steps, Math.round(h * 4) / 4);
+      }
+      shape.lineTo(x1, -0.6);
+      shape.closePath();
+      const m = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color: hex, fog: false }));
+      m.position.set(0, -0.55, z);
+      scene.add(m);
+    };
+    headland(-44, -14, 7.2, -40, 0x1a2c4c, 11);
+    headland(10, 46, 8.4, -40.5, 0x1a2c4c, 13);
+    headland(-34, -8, 4.6, -36, 0x0f1d36, 17);
+    headland(14, 38, 5.6, -36.5, 0x0f1d36, 19);
+    // Twinkling harbor lights strung along the far shore, each with a shimmering reflection streak
+    const harborMat = new THREE.MeshBasicMaterial({ color: 0xffcf77, fog: false });
+    const harborRed = new THREE.MeshBasicMaterial({ color: 0xff6a5a, fog: false });
+    const reflMat = new THREE.MeshBasicMaterial({
+      color: 0xffb860,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    const harborXs = [-27.5, -25.2, -22.8, -21.5, -19.8, -17.9, -16.6, -15.4, 12.6, 13.8, 14.9, 16.4, 18.1, 19.2, 20.6, 22.1, 24.4];
+    for (let i = 0; i < harborXs.length; i++) {
+      const hx = harborXs[i]!;
+      const hy = -0.3 + hashDet(Math.round(hx * 10), 3) * 0.55;
+      const dot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.13, 0.1), i % 5 === 2 ? harborRed : harborMat);
+      dot.position.set(hx, hy, -33.5);
       scene.add(dot);
+      // Reflection streak laid flat on the bay surface, stretching toward the viewer
+      const len = 4.5 + hashDet(i, 9) * 4.0;
+      const reflGeom = new THREE.PlaneGeometry(0.16, len);
+      reflGeom.rotateX(-Math.PI * 0.5);
+      const refl = new THREE.Mesh(reflGeom, reflMat);
+      refl.position.set(hx, -0.53, -33.4 + len * 0.5);
+      refl.renderOrder = 2;
+      scene.add(refl);
     }
 
     const darkCedar = new THREE.MeshLambertMaterial({ color: 0x2f1b10 });
     const warmCedar = new THREE.MeshLambertMaterial({ color: 0x56321b, map: this.woodTex });
     const hinokiTop = new THREE.MeshStandardMaterial({ color: 0xe3b87a, map: this.woodTex, roughness: 0.42, metalness: 0.04 });
-    const slatDark = new THREE.MeshLambertMaterial({ color: 0x3b2112 });
-    const slatWarm = new THREE.MeshLambertMaterial({ color: 0x6c3e22 });
+    const slatDark = new THREE.MeshLambertMaterial({ color: 0x3b2112, map: this.woodTex });
+    const slatWarm = new THREE.MeshLambertMaterial({ color: 0x7a4626, map: this.woodTex });
     const floorTex = this.woodTex.clone();
     floorTex.repeat.set(6, 4.2);
     floorTex.needsUpdate = true;
@@ -2012,6 +2090,10 @@ export class WebGL2DiverRenderer {
     const ironMat = new THREE.MeshStandardMaterial({ color: 0x22262d, roughness: 0.55, metalness: 0.65 });
     const stainlessMat = new THREE.MeshStandardMaterial({ color: 0xc2ccd6, roughness: 0.30, metalness: 0.74 });
     const norenMat = new THREE.MeshLambertMaterial({ color: 0x172d4a, side: THREE.DoubleSide });
+    // Pixel wood-grain diorama shading on all timber (texel-matched dither + warm/cool ramp shift)
+    for (const m of [darkCedar, warmCedar, hinokiTop, slatDark, slatWarm, floorMat]) {
+      applyPixelDiorama(m, { texelsPerUnit: 12, levels: 7, strength: 0.7 });
+    }
 
     // Planked warm veranda deck floor extending cleanly to the bottom edge of the camera frustum
     const floor = new THREE.Mesh(new THREE.BoxGeometry(36, 0.36, 17.5), floorMat);
@@ -2165,64 +2247,109 @@ export class WebGL2DiverRenderer {
     buildBottleShelf(UPPER_BOTTLES_LEFT, -1.92, -11.48, -5.94);
     buildBottleShelf(UPPER_BOTTLES_RIGHT, -3.12, 5.36, 7.66);
 
-    // 3D glowing neon OPEN sign positioned clearly between Chef Kuro's hood and the dining bay
+    // Warm red/pink pixel LED dot-matrix OPEN sign (5x7 glyphs) between Chef Kuro's hood and the dining bay
     const neonGroup = new THREE.Group();
     neonGroup.position.set(-4.95, 2.52, -2.18);
-    neonGroup.scale.setScalar(0.84);
     const neonBack = new THREE.Mesh(
-      new THREE.BoxGeometry(2.54, 0.92, 0.10),
-      new THREE.MeshBasicMaterial({ color: 0x091020, transparent: true, opacity: 0.82 }),
+      new THREE.BoxGeometry(2.62, 1.02, 0.1),
+      new THREE.MeshBasicMaterial({ color: 0x140810 }),
     );
     neonGroup.add(neonBack);
-    const neonAquaMat = new THREE.MeshBasicMaterial({ color: 0x5ff4ff });
-    const neonCoralMat = new THREE.MeshBasicMaterial({ color: 0xff8c66 });
-    const addTube = (x0: number, y0: number, x1: number, y1: number, r: number, mat: THREE.Material) => {
-      const dx = x1 - x0;
-      const dy = y1 - y0;
-      const len = Math.hypot(dx, dy);
-      const m = new THREE.Mesh(new THREE.BoxGeometry(len + r, r, r), mat);
-      m.position.set((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0.07);
-      m.rotation.z = Math.atan2(dy, dx);
-      neonGroup.add(m);
-    };
-    const hw = 1.18;
-    const hh = 0.39;
-    addTube(-hw, hh, hw, hh, 0.06, neonAquaMat);
-    addTube(-hw, -hh, hw, -hh, 0.06, neonAquaMat);
-    addTube(-hw, -hh, -hw, hh, 0.06, neonAquaMat);
-    addTube(hw, -hh, hw, hh, 0.06, neonAquaMat);
-    const lt = 0.22;
-    const lb = -0.22;
-    // O
-    addTube(-0.96, lt, -0.64, lt, 0.065, neonCoralMat);
-    addTube(-0.96, lb, -0.64, lb, 0.065, neonCoralMat);
-    addTube(-0.96, lb, -0.96, lt, 0.065, neonCoralMat);
-    addTube(-0.64, lb, -0.64, lt, 0.065, neonCoralMat);
-    // P
-    addTube(-0.42, lb, -0.42, lt, 0.065, neonCoralMat);
-    addTube(-0.42, lt, -0.12, lt, 0.065, neonCoralMat);
-    addTube(-0.12, 0.0, -0.12, lt, 0.065, neonCoralMat);
-    addTube(-0.42, 0.0, -0.12, 0.0, 0.065, neonCoralMat);
-    // E
-    addTube(0.12, lb, 0.12, lt, 0.065, neonCoralMat);
-    addTube(0.12, lt, 0.42, lt, 0.065, neonCoralMat);
-    addTube(0.12, 0.0, 0.36, 0.0, 0.065, neonCoralMat);
-    addTube(0.12, lb, 0.42, lb, 0.065, neonCoralMat);
-    // N
-    addTube(0.64, lb, 0.64, lt, 0.065, neonCoralMat);
-    addTube(0.64, lt, 0.96, lb, 0.065, neonCoralMat);
-    addTube(0.96, lb, 0.96, lt, 0.065, neonCoralMat);
-    for (const wx of [-0.85, 0.85]) {
-      const wire = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 1.95, 4), ironMat);
-      wire.position.set(wx, 1.38, 0);
+    const neonCase = new THREE.Mesh(new THREE.BoxGeometry(2.74, 1.14, 0.06), ironMat);
+    neonCase.position.set(0, 0, -0.04);
+    neonGroup.add(neonCase);
+    const neonAquaMat = new THREE.MeshBasicMaterial({ color: 0xff6aa0 }); // pink chaser frame
+    const neonCoralMat = new THREE.MeshBasicMaterial({ color: 0xff3048 }); // red glyph LEDs
+    const GLYPHS: readonly (readonly string[])[] = [
+      [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+      ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
+      ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
+      ["#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"],
+    ];
+    const pitch = 0.088;
+    const glyphW = 5 * pitch;
+    const gap = pitch * 1.4;
+    const totalW = GLYPHS.length * glyphW + (GLYPHS.length - 1) * gap;
+    const ledPts: Array<readonly [number, number]> = [];
+    for (let gi = 0; gi < GLYPHS.length; gi++) {
+      const rows = GLYPHS[gi]!;
+      const gx0 = -totalW * 0.5 + gi * (glyphW + gap);
+      for (let ry = 0; ry < rows.length; ry++) {
+        const row = rows[ry]!;
+        for (let cx = 0; cx < row.length; cx++) {
+          if (row[cx] === "#") ledPts.push([gx0 + (cx + 0.5) * pitch, (3 - ry) * pitch]);
+        }
+      }
+    }
+    const ledGeom = new THREE.BoxGeometry(pitch * 0.72, pitch * 0.72, 0.04);
+    const leds = new THREE.InstancedMesh(ledGeom, neonCoralMat, ledPts.length);
+    const ledM = new THREE.Matrix4();
+    for (let i = 0; i < ledPts.length; i++) {
+      ledM.makeTranslation(ledPts[i]![0], ledPts[i]![1], 0.07);
+      leds.setMatrixAt(i, ledM);
+    }
+    leds.instanceMatrix.needsUpdate = true;
+    neonGroup.add(leds);
+    const framePts: Array<readonly [number, number]> = [];
+    const fw = 1.22;
+    const fh = 0.43;
+    for (let x = -fw; x <= fw + 0.001; x += 0.122) {
+      framePts.push([x, fh], [x, -fh]);
+    }
+    for (let y = -fh + 0.122; y < fh - 0.06; y += 0.122) {
+      framePts.push([-fw, y], [fw, y]);
+    }
+    const frameLeds = new THREE.InstancedMesh(new THREE.BoxGeometry(0.05, 0.05, 0.04), neonAquaMat, framePts.length);
+    for (let i = 0; i < framePts.length; i++) {
+      ledM.makeTranslation(framePts[i]![0], framePts[i]![1], 0.07);
+      frameLeds.setMatrixAt(i, ledM);
+    }
+    frameLeds.instanceMatrix.needsUpdate = true;
+    neonGroup.add(frameLeds);
+    for (const wx of [-0.95, 0.95]) {
+      const wire = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 1.8, 4), ironMat);
+      wire.position.set(wx, 1.4, 0);
       neonGroup.add(wire);
     }
     scene.add(neonGroup);
-    const neonLight = new THREE.PointLight(0xff7755, 4.5, 7.5, 1.6);
-    neonLight.position.set(-4.35, 2.28, -1.2);
+    const neonLight = new THREE.PointLight(0xff4060, 4.5, 7.5, 1.6);
+    neonLight.position.set(-4.95, 2.4, -1.2);
     scene.add(neonLight);
 
-    // Twin 3D brushed-stainless exhaust hoods
+    // Upper sake beam: a shelf of isshobin bottles with hanging wooden oshinagaki menu plaques below
+    const sakeBeam = new THREE.Mesh(new THREE.BoxGeometry(8.6, 0.14, 0.42), warmCedar);
+    sakeBeam.position.set(0.15, 3.93, -3.02);
+    scene.add(sakeBeam);
+    const beamBracket = new THREE.Mesh(new THREE.BoxGeometry(8.6, 0.2, 0.1), darkCedar);
+    beamBracket.position.set(0.15, 3.82, -3.2);
+    scene.add(beamBracket);
+    const sakeHex = [0x2f6a3a, 0x6a3a1a, 0xb8cfc4, 0x1f3f6a, 0x2f6a3a, 0x8a2a2a, 0x6a3a1a];
+    const labelMat = new THREE.MeshLambertMaterial({ color: 0xf2e6c8 });
+    const sakeMats = sakeHex.map((hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.2, metalness: 0.15 }));
+    let bi = 0;
+    for (let bx = -3.95; bx <= 4.2; bx += 0.36, bi++) {
+      const tall = 0.42 + hashDet(bi, 3, 601) * 0.14;
+      const mat = sakeMats[bi % sakeMats.length]!;
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.08, tall * 0.68, 8), mat);
+      body.position.set(bx, 4.0 + tall * 0.34, -2.98);
+      scene.add(body);
+      const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.05, tall * 0.3, 6), mat);
+      neck.position.set(bx, 4.0 + tall * 0.83, -2.98);
+      scene.add(neck);
+      const label = new THREE.Mesh(new THREE.BoxGeometry(0.1, tall * 0.3, 0.02), labelMat);
+      label.position.set(bx, 4.0 + tall * 0.3, -2.9);
+      scene.add(label);
+    }
+    const plaques: DecalItem[] = [];
+    for (let k = 0; k < 9; k++) {
+      const px = -3.55 + k * 0.9;
+      const h = 0.86 + hashDet(k, 5, 607) * 0.1;
+      plaques.push({ name: k % 2 === 0 ? "plaque_a" : "plaque_b", x: px, y: 3.78 - h, z: -3.0, h });
+    }
+    const plaqueMesh = buildDecalMesh(this.decalAtlas, this.sushiDecalMat, plaques);
+    if (plaqueMesh) scene.add(plaqueMesh);
+
+    // ONE brushed-stainless exhaust hood above Chef Kuro's prep station
     const buildHood = (topW: number, botW: number, height: number): THREE.Group => {
       const g = new THREE.Group();
       const flue = new THREE.Mesh(new THREE.BoxGeometry(topW * 0.52, 0.9, 1.15), stainlessMat);
@@ -2243,9 +2370,6 @@ export class WebGL2DiverRenderer {
     const leftHood = buildHood(2.1, 3.25, 1.05);
     leftHood.position.set(-8.1, 3.05, -1.15);
     scene.add(leftHood);
-    const rightHood = buildHood(2.0, 3.15, 1.08);
-    rightHood.position.set(9.65, 3.02, -1.15);
-    scene.add(rightHood);
 
     // Hero continuous 3D varnished hinoki cypress bar counter with wood-slat vertical ribbing
     const counterBase = new THREE.Mesh(new THREE.BoxGeometry(27.0, 2.74, 1.48), slatDark);
@@ -2296,13 +2420,25 @@ export class WebGL2DiverRenderer {
     const cedarTray = new THREE.Mesh(new THREE.BoxGeometry(caseW - 0.16, 0.08, 0.72), hinokiTop);
     cedarTray.position.set(0, 0.28, 0);
     displayCase.add(cedarTray);
-    for (const [dx, nw, nh, hex] of NETA_CUTS) {
-      const cut = new THREE.Mesh(
-        new THREE.BoxGeometry(nw, nh, 0.42),
-        new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.22, roughness: 0.28 }),
+    // Warm backlit interior (pixel nigiri sprites are drawn inside the case each frame)
+    const backGlow = new THREE.Mesh(new THREE.PlaneGeometry(caseW - 0.2, 0.46), new THREE.MeshBasicMaterial({ color: 0xffe2a8 }));
+    backGlow.position.set(0, 0.54, -0.37);
+    displayCase.add(backGlow);
+    const iceBed = new THREE.Mesh(new THREE.BoxGeometry(caseW - 0.22, 0.05, 0.62), new THREE.MeshBasicMaterial({ color: 0xd8f2ff }));
+    iceBed.position.set(0, 0.335, 0.02);
+    displayCase.add(iceBed);
+    const caseLight = new THREE.PointLight(0xffe8c0, 2.4, 3.4, 1.6);
+    caseLight.position.set(0, 0.72, 0.35);
+    displayCase.add(caseLight);
+    for (const [gx, gr] of [[-0.78, 0.5], [-0.58, 0.32], [0.62, 0.42]] as const) {
+      const glint = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.05, gr),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5, depthWrite: false }),
       );
-      cut.position.set(dx, 0.32 + nh * 0.5, 0.04);
-      displayCase.add(cut);
+      glint.rotation.z = 0.55;
+      glint.position.set(gx, 0.52, 0.47);
+      glint.renderOrder = 25;
+      displayCase.add(glint);
     }
     for (const side of [-1, 1] as const) {
       const cap = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.74, 0.92), stainlessMat);
@@ -2318,11 +2454,13 @@ export class WebGL2DiverRenderer {
     const glassBox = new THREE.Mesh(
       new THREE.BoxGeometry(caseW - 0.06, 0.58, 0.88),
       new THREE.MeshStandardMaterial({
-        color: 0xdff6ff,
+        color: 0xd6f4ff,
+        emissive: 0x5fb8d8,
+        emissiveIntensity: 0.22,
         transparent: true,
-        opacity: 0.24,
-        roughness: 0.08,
-        metalness: 0.22,
+        opacity: 0.2,
+        roughness: 0.06,
+        metalness: 0.2,
         depthWrite: false,
       }),
     );
@@ -2372,7 +2510,6 @@ export class WebGL2DiverRenderer {
     return {
       passRunner,
       leftHood,
-      rightHood,
       displayCase,
       trashHamper,
       neonAquaMat,
@@ -2445,18 +2582,24 @@ export class WebGL2DiverRenderer {
     const drinkX = sushi ? sushi.drinkStationX : -5.6;
     const trashX = sushi ? sushi.trashBinX : 10.4;
     const animScale = reducedMotion ? 0.35 : 1.0;
-    const rightHoodX = Math.max(9.5, trashX - 0.6);
     const displayX = Math.max(9.2, trashX - 0.9);
 
     this.sushiPassRunner.position.x = passX;
     this.sushiLeftHood.position.x = passX;
-    this.sushiRightHood.position.x = rightHoodX;
     this.sushiDisplayCase.position.x = displayX;
     this.sushiTrashHamper.position.x = trashX + 0.35;
 
-    // Gentle ocean-breeze lantern sway & warm flicker
+    // Gentle ocean-breeze lantern sway & warm flicker; feed the sprite shader's amber point-light falloff
+    const lanternCount = Math.min(this.sushiLanterns.length, SPRITE_MAX_LANTERNS);
     for (let i = 0; i < this.sushiLanterns.length; i++) {
-      this.sushiLanterns[i]!.rotation.z = Math.sin(t * 1.45 * animScale + i * 1.15) * (reducedMotion ? 0.01 : 0.045);
+      const lantern = this.sushiLanterns[i]!;
+      const sway = Math.sin(t * 1.45 * animScale + i * 1.15) * (reducedMotion ? 0.01 : 0.045);
+      lantern.rotation.z = sway;
+      if (i < lanternCount) {
+        const glow = 0.62 + 0.05 * Math.sin(t * 4.2 + i * 2.1);
+        // Paper body hangs 1.32 below the pivot; sway swings it sideways
+        this.lanternUniform[i]!.set(lantern.position.x + Math.sin(sway) * 1.32, lantern.position.y - 1.32, lantern.position.z, glow);
+      }
     }
     for (let i = 0; i < this.sushiLanternLights.length; i++) {
       this.sushiLanternLights[i]!.intensity = 15.5 + Math.sin(t * 4.2 + i * 2.1) * 1.1;
@@ -2464,9 +2607,19 @@ export class WebGL2DiverRenderer {
 
     const isOpen = sushi ? sushi.isOpen : true;
     const flicker = isOpen ? 0.93 + 0.07 * Math.sin(t * 7.3) * Math.sin(t * 17.1 + 0.8) : 0.42;
-    this.sushiNeonAquaMat.color.setRGB(0.32 * flicker, 0.96 * flicker, 1.0 * flicker);
-    this.sushiNeonCoralMat.color.setRGB(1.0 * flicker, 0.54 * flicker, 0.38 * flicker);
+    // Pink chaser frame pulses gently; red OPEN glyph LEDs hold steady with a faint mains flicker
+    const chase = isOpen ? 0.78 + 0.22 * Math.sin(t * 5.5) : 0.35;
+    this.sushiNeonAquaMat.color.setRGB(1.0 * chase, 0.42 * chase, 0.64 * chase);
+    this.sushiNeonCoralMat.color.setRGB(1.0 * flicker, 0.19 * flicker, 0.26 * flicker);
     this.sushiNeonLight.intensity = 4.6 * flicker;
+    this.sushiDecalMat.uniforms["uTime"]!.value = t;
+    this.primBack.pushQuad(-4.95, 2.52, -2.3, 3.6, 1.9, 0, 1.0, 0.25, 0.35, 0.22 * flicker, PARTICLE_ORB);
+
+    // Glowing glass display case: pixel nigiri lined up on the ice bed behind the glass
+    for (let k = 0; k < 4; k++) {
+      this.spriteMain.push(displayX - 0.84 + k * 0.56, 0.05, -0.06, 0.5, 0.34, this.getFrame("sushi_plate_nigiri", k), false, 0, 1, 1, 1, 1, 0.06, 0);
+    }
+    this.primBack.pushQuad(displayX, 0.1, -0.5, 3.0, 1.2, 0, 0.75, 0.92, 1.0, 0.2, PARTICLE_ORB);
 
     // Sync 3D yellow bar stools to sim seat X positions behind the counter
     const seatCount = sushi ? Math.min(this.sushiStools.length, sushi.seats.length) : 6;
@@ -2484,7 +2637,11 @@ export class WebGL2DiverRenderer {
     // Soft additive warm glow pools around hanging lanterns & Chef Kuro pass
     for (let i = 0; i < this.sushiLanterns.length; i++) {
       const lx = this.sushiLanterns[i]!.position.x;
+      const pulse = 0.92 + 0.08 * Math.sin(t * 4.2 + i * 2.1);
       this.primBack.pushQuad(lx, 3.02, -1.1, 2.8, 2.8, 0, 1.0, 0.68, 0.24, 0.16, PARTICLE_ORB);
+      // Warm amber light pools spilling onto the hinoki counter top and the veranda floor below
+      this.primBack.pushQuad(lx, -0.36, 0.05, 3.6, 0.42, 0, 1.0, 0.7, 0.3, 0.2 * pulse, PARTICLE_ORB);
+      this.primBack.pushQuad(lx, -3.3, 2.2, 5.2, 0.9, 0, 1.0, 0.62, 0.26, 0.16 * pulse, PARTICLE_ORB);
     }
     this.primBack.pushQuad(passX, 0.45, -1.55, 3.8, 3.0, 0, 1.0, 0.76, 0.36, 0.18, PARTICLE_ORB);
 
@@ -2783,6 +2940,47 @@ export class WebGL2DiverRenderer {
       this.spriteMain.push(s2x, -(3.85 + Math.cos(t * 1.8) * 0.35), -2.1, 1.85, 1.28, this.getFrame("fish_amber_snapper", ff + 2), true, 0, 1, 1, 1, 0.94, 0, 0.18);
       this.spriteMain.push(s3x, -(5.15 + Math.sin(t * 2.5) * 0.26), -3.2, 1.05, 0.66, this.getFrame("fish_cobalt_sardine", ff), false, 0, 1, 1, 1, 0.90, 0, 0.24);
       this.spriteMain.push(s3x - 1.25, -(4.85 + Math.sin(t * 2.5 + 1.0) * 0.26), -3.2, 1.05, 0.66, this.getFrame("fish_cobalt_sardine", ff + 1), false, 0, 1, 1, 1, 0.90, 0, 0.24);
+
+      // Pixel crew working the trawler deck (boat-local -> world via the fixed 0.17 rad yaw)
+      const deckY = 1.43 + boatBob;
+      const yawC = 0.98558; // cos(0.17)
+      const yawS = 0.16918; // sin(0.17)
+      const aftX = -3.15;
+      const aftZ = 0.78;
+      this.spriteMain.push(
+        yawC * aftX + yawS * aftZ,
+        deckY + 0.86,
+        -yawS * aftX + yawC * aftZ - 0.35,
+        1.3,
+        1.76,
+        this.getFrame("sushi_staff_hall", Math.floor(t * 2.4)),
+        false,
+        0,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+      );
+      const bowX = 4.25;
+      const bowZ = 0.55;
+      this.spriteMain.push(
+        yawC * bowX + yawS * bowZ,
+        deckY + 0.8,
+        -yawS * bowX + yawC * bowZ - 0.35,
+        1.4,
+        1.6,
+        this.getFrame("sushi_chef_work", Math.floor(t * 1.8) + 1),
+        true,
+        0,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+      );
       return;
     }
 
@@ -3390,6 +3588,33 @@ export class WebGL2DiverRenderer {
     this.kelpMat.uniforms["uLightScale"]!.value = lerp(lerp(1.06, 0.88, tMed), 0.45, tDeep) * nightDim;
     this.kelpMat.uniforms["uColorblind"]!.value = cbMode;
 
+    // Pixel-art reef decals share the water column's fog, depth light falloff and Shallows sun rim
+    const reefU = this.reefDecalMat.uniforms;
+    reefU["uTime"]!.value = animT;
+    (reefU["uFogColor"]!.value as THREE.Color).copy(this.tmpFogCol);
+    reefU["uFogDensity"]!.value = fogDensity;
+    const reefLight = lerp(lerp(1.0, 0.8, tMed), 0.48, tDeep) * (isNightDive ? 0.55 : 1.0);
+    (reefU["uLight"]!.value as THREE.Color).setRGB(reefLight * 0.97, reefLight, reefLight);
+    reefU["uSunRim"]!.value = (1 - smoothstep(6, 60, depth)) * sunStrength * 0.38;
+    (reefU["uRimColor"]!.value as THREE.Color).copy(uSunCol);
+    reefU["uColorblind"]!.value = cbMode;
+
+    // Surface skyline decals: misty atmospheric perspective toward the horizon sky color
+    const skyU = this.skyDecalMat.uniforms;
+    skyU["uTime"]!.value = animT;
+    skyU["uFogDensity"]!.value = 0;
+    (skyU["uHazeColor"]!.value as THREE.Color).copy(uSkyHor).lerp(uSkyMid, 0.25);
+    (skyU["uRimColor"]!.value as THREE.Color).copy(uSunCol);
+    skyU["uSunRim"]!.value = 0.3 * sunStrength;
+    if (curr.timeOfDay === "evening" || isNightDive) {
+      (skyU["uLight"]!.value as THREE.Color).setRGB(1.0, 0.8, 0.72);
+    } else if (sunStrength < 0.5) {
+      (skyU["uLight"]!.value as THREE.Color).setRGB(0.78, 0.83, 0.87);
+    } else {
+      (skyU["uLight"]!.value as THREE.Color).setRGB(1.0, 1.0, 0.97);
+    }
+    skyU["uColorblind"]!.value = cbMode;
+
     // Real 3D SpotLight + feathered Fresnel volumetric headlamp cone below 130m (or night dive)
     const lampWY = -lampY;
     const lampDirWY = -lampDy;
@@ -3414,10 +3639,18 @@ export class WebGL2DiverRenderer {
     // Sprite batch atmospheric tinting
     (this.spriteMat.uniforms["uFogSrgb"]!.value as THREE.Color).copy(this.tmpFogCol);
     (this.spriteMat.uniforms["uRimColor"]!.value as THREE.Color).copy(COL_RIM_SHALLOW).lerp(COL_RIM_DEEP, tDeep);
+    this.spriteMat.uniforms["uScene"]!.value = 0;
     this.spriteMat.uniforms["uRimStrength"]!.value = 0.24;
+    // Top-down sun rim on silhouettes is strongest in the sunlit Shallows and fades with depth
+    this.spriteMat.uniforms["uSunRim"]!.value = (1 - smoothstep(8, 70, depth)) * sunStrength * 0.62 + (1 - tDeep) * 0.08;
+    // Teal-slate distance haze/desaturation deepens through the water column
+    this.spriteMat.uniforms["uDepthHaze"]!.value = tMed * 0.07 + tDeep * 0.1 + (isNightDive ? 0.06 : 0);
     (this.spriteMat.uniforms["uLampPos"]!.value as THREE.Vector2).set(lampX, lampWY);
     (this.spriteMat.uniforms["uLampDir"]!.value as THREE.Vector3).set(lampDx, lampDirWY, lampIntensity);
-    this.spriteMat.uniforms["uAmbientLift"]!.value = lerp(1.0, 0.72, tDeep) * (isNightDive ? 0.78 : 1.0);
+    (reefU["uLampPos"]!.value as THREE.Vector2).set(lampX, lampWY);
+    (reefU["uLampDir"]!.value as THREE.Vector3).set(lampDx, lampDirWY, lampIntensity);
+    this.spriteMat.uniforms["uAmbientLift"]!.value =
+      lerp(1.0, 0.66, tDeep) * (isNightDive ? 0.74 : 1.0) * (1 - Math.min(1, lampIntensity) * 0.1);
     this.spriteMat.uniforms["uColorblind"]!.value = cbMode;
     this.primMat.uniforms["uColorblind"]!.value = cbMode;
   }
@@ -3549,9 +3782,12 @@ export class WebGL2DiverRenderer {
       this.nightBayWaterMat.uniforms["uColorblind"]!.value = cbMode;
       (this.spriteMat.uniforms["uFogSrgb"]!.value as THREE.Color).copy(COL_SUSHI_BG);
       (this.spriteMat.uniforms["uRimColor"]!.value as THREE.Color).copy(COL_RIM_SUSHI);
+      this.spriteMat.uniforms["uScene"]!.value = 1;
       this.spriteMat.uniforms["uRimStrength"]!.value = 0.28;
+      this.spriteMat.uniforms["uMoonRim"]!.value = 0.2;
+      this.spriteMat.uniforms["uDepthHaze"]!.value = 0;
       (this.spriteMat.uniforms["uLampDir"]!.value as THREE.Vector3).set(1, 0, 0);
-      this.spriteMat.uniforms["uAmbientLift"]!.value = 1.0;
+      this.spriteMat.uniforms["uAmbientLift"]!.value = 0.8;
       this.spriteMat.uniforms["uColorblind"]!.value = cbMode;
       this.primMat.uniforms["uColorblind"]!.value = cbMode;
       this.populateSushiSprites(prevSushi, sushi, alpha, t, settings.reducedMotion);
@@ -3607,8 +3843,11 @@ export class WebGL2DiverRenderer {
     this.tubeSpongeGeom.dispose();
     this.kelpGeom.dispose();
     this.rockColumnGeom.dispose();
-    this.rockArchGeom.dispose();
     this.pebbleGeom.dispose();
+    this.reefDecalMat.dispose();
+    this.skyDecalMat.dispose();
+    this.sushiDecalMat.dispose();
+    this.decalAtlas.texture.dispose();
     this.atlasTex.dispose();
     this.rockTex.dispose();
     this.sandTex.dispose();
