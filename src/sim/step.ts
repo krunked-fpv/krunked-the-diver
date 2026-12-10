@@ -1,0 +1,399 @@
+/**
+ * Canonical fixed-timestep 50 Hz simulation transition kernel:
+ *   stepSim(state: SimState, input: InputFrame) -> StepResult
+ *
+ * Strictly pure, DOM-free, zero Math.random(). Night Sushi Bar phases are
+ * cleanly stubbed for Slice 2B with a single transition to the next morning.
+ */
+import {
+  createInitialSimState,
+  type InputFrame,
+  type MenuCommand,
+  type SimEvent,
+  type SimState,
+  type StepResult,
+} from "../contracts/index.js";
+import { stepDive } from "./dive.js";
+import { advanceToNextDay, applyBuyGearUpgrade } from "./meta.js";
+import { DeterministicRng, finalizeSimState } from "./prng.js";
+import { createDiveState } from "./worldGen.js";
+
+function handleMenuCommand(
+  state: SimState,
+  command: MenuCommand,
+  nextTick: number,
+  events: SimEvent[],
+): Omit<SimState, "stateHash"> | null {
+  switch (command.type) {
+    case "start_new_game": {
+      const fresh = createInitialSimState(command.seed ?? state.seed);
+      const { stateHash: _ignored, ...rest } = fresh;
+      events.push({ type: "phase_changed", tick: 0, from: state.phase, to: "boat" });
+      events.push({ type: "sfx_cue", tick: 0, key: "sfx_ui_confirm" });
+      return {
+        ...rest,
+        phase: "boat",
+        previousPhase: "title",
+        dive: null,
+        sushi: null,
+      };
+    }
+
+    case "continue_game": {
+      if (state.phase !== "title") return null;
+      events.push({ type: "phase_changed", tick: nextTick, from: "title", to: "boat" });
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm" });
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: "boat",
+        previousPhase: "title",
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: false,
+        hitstopTicks: 0,
+        dive: null,
+        sushi: null,
+        meta: state.meta,
+      };
+    }
+
+    case "launch_dive": {
+      if (state.phase !== "boat") return null;
+      if (state.timeOfDay === "evening") {
+        // Slice 2A: redirect evening boat launch cleanly into the Night Sushi stub
+        events.push({ type: "phase_changed", tick: nextTick, from: "boat", to: "sushi_prep" });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm" });
+        return {
+          schemaVersion: state.schemaVersion,
+          tick: nextTick,
+          seed: state.seed,
+          rngState: state.rngState,
+          phase: "sushi_prep",
+          previousPhase: "boat",
+          day: state.day,
+          timeOfDay: state.timeOfDay,
+          weather: state.weather,
+          forecast: state.forecast,
+          nightDiveUsedToday: state.nightDiveUsedToday,
+          paused: false,
+          hitstopTicks: 0,
+          dive: null,
+          sushi: null,
+          meta: state.meta,
+        };
+      }
+      const rng = new DeterministicRng(state.rngState);
+      const layoutSeed = rng.nextUint32();
+      const dive = createDiveState(state.meta, layoutSeed, state.day);
+      events.push({ type: "phase_changed", tick: nextTick, from: "boat", to: "dive" });
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_splash_enter" });
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: rng.getState(),
+        phase: "dive",
+        previousPhase: "boat",
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: false,
+        hitstopTicks: 0,
+        dive,
+        sushi: null,
+        meta: state.meta,
+      };
+    }
+
+    case "skip_to_evening":
+    case "enter_sushi_prep": {
+      if (state.phase !== "boat" && state.phase !== "dive_summary") return null;
+      events.push({ type: "phase_changed", tick: nextTick, from: state.phase, to: "sushi_prep" });
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm" });
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: "sushi_prep",
+        previousPhase: state.phase,
+        day: state.day,
+        timeOfDay: "evening",
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: false,
+        hitstopTicks: 0,
+        dive: null,
+        sushi: null,
+        meta: state.meta,
+      };
+    }
+
+    case "open_sushi_service": {
+      // Slice 2A placeholder: Night Sushi service advances cleanly into next morning
+      if (state.phase !== "sushi_prep") return null;
+      return advanceToNextDay(state, nextTick, events);
+    }
+
+    case "acknowledge_summary": {
+      if (state.phase === "dive_summary") {
+        const dest = state.timeOfDay === "evening" ? "sushi_prep" : "boat";
+        events.push({ type: "phase_changed", tick: nextTick, from: "dive_summary", to: dest });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm" });
+        return {
+          schemaVersion: state.schemaVersion,
+          tick: nextTick,
+          seed: state.seed,
+          rngState: state.rngState,
+          phase: dest,
+          previousPhase: "dive_summary",
+          day: state.day,
+          timeOfDay: state.timeOfDay,
+          weather: state.weather,
+          forecast: state.forecast,
+          nightDiveUsedToday: state.nightDiveUsedToday,
+          paused: false,
+          hitstopTicks: 0,
+          dive: null,
+          sushi: null,
+          meta: state.meta,
+        };
+      }
+      if (state.phase === "sushi_prep" || state.phase === "sushi_service" || state.phase === "night_summary") {
+        return advanceToNextDay(state, nextTick, events);
+      }
+      if (state.phase === "gameover") {
+        events.push({ type: "phase_changed", tick: nextTick, from: "gameover", to: "boat" });
+        return {
+          schemaVersion: state.schemaVersion,
+          tick: nextTick,
+          seed: state.seed,
+          rngState: state.rngState,
+          phase: "boat",
+          previousPhase: "gameover",
+          day: state.day,
+          timeOfDay: "morning",
+          weather: state.weather,
+          forecast: state.forecast,
+          nightDiveUsedToday: false,
+          paused: false,
+          hitstopTicks: 0,
+          dive: null,
+          sushi: null,
+          meta: state.meta,
+        };
+      }
+      return null;
+    }
+
+    case "buy_gear_upgrade": {
+      if (state.phase !== "boat") return null;
+      const nextMeta = applyBuyGearUpgrade(state, command.key, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: state.dive,
+        sushi: null,
+        meta: nextMeta,
+      };
+    }
+
+    case "equip_firearm": {
+      if (state.phase !== "boat") return null;
+      if (command.weaponId !== null && !state.meta.gear.ownedFirearmIds.includes(command.weaponId)) {
+        return null;
+      }
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: null,
+        meta: {
+          ...state.meta,
+          gear: { ...state.meta.gear, equippedFirearmId: command.weaponId },
+        },
+      };
+    }
+
+    case "select_rescue_item": {
+      if (state.phase !== "dive" || !state.dive) return null;
+      const nextBag = state.dive.bag.map((item) => ({
+        ...item,
+        keptOnRescue: item.uid === command.uid,
+      }));
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: { ...state.dive, bag: nextBag },
+        sushi: null,
+        meta: state.meta,
+      };
+    }
+
+    // Slice 2B sushi commands are cleanly ignored as deterministic no-ops in Slice 2A
+    case "set_menu_slot":
+    case "enhance_recipe":
+    case "research_recipe":
+    case "recruit_staff":
+    case "hire_staff":
+    case "train_staff":
+    case "assign_staff":
+    case "claim_rank_up":
+      return null;
+  }
+}
+
+export function stepSim(state: SimState, input: InputFrame): StepResult {
+  const events: SimEvent[] = [];
+  const nextTick = state.tick + 1;
+
+  if (input.command !== null) {
+    const handled = handleMenuCommand(state, input.command, nextTick, events);
+    if (handled !== null) {
+      return { state: finalizeSimState(handled), events };
+    }
+  }
+
+  if (input.pausePressed && state.phase === "dive") {
+    const nextPaused = !state.paused;
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.5 });
+    return {
+      state: finalizeSimState({
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: nextPaused,
+        hitstopTicks: state.hitstopTicks,
+        dive: state.dive,
+        sushi: null,
+        meta: state.meta,
+      }),
+      events,
+    };
+  }
+
+  if (state.paused) {
+    return {
+      state: finalizeSimState({
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: true,
+        hitstopTicks: state.hitstopTicks,
+        dive: state.dive,
+        sushi: null,
+        meta: state.meta,
+      }),
+      events,
+    };
+  }
+
+  if (state.hitstopTicks > 0) {
+    return {
+      state: finalizeSimState({
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: false,
+        hitstopTicks: state.hitstopTicks - 1,
+        dive: state.dive,
+        sushi: null,
+        meta: state.meta,
+      }),
+      events,
+    };
+  }
+
+  if (state.phase === "dive" && state.dive) {
+    const nextBase = stepDive(state, state.dive, input, nextTick, events);
+    return { state: finalizeSimState(nextBase), events };
+  }
+
+  return {
+    state: finalizeSimState({
+      schemaVersion: state.schemaVersion,
+      tick: nextTick,
+      seed: state.seed,
+      rngState: state.rngState,
+      phase: state.phase,
+      previousPhase: state.previousPhase,
+      day: state.day,
+      timeOfDay: state.timeOfDay,
+      weather: state.weather,
+      forecast: state.forecast,
+      nightDiveUsedToday: state.nightDiveUsedToday,
+      paused: false,
+      hitstopTicks: 0,
+      dive: null,
+      sushi: null,
+      meta: state.meta,
+    }),
+    events,
+  };
+}

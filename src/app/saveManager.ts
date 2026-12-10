@@ -1,0 +1,385 @@
+/**
+ * Schema-validated localStorage persistence (`krunked_the_diver_save_v1`)
+ * with FNV-1a integrity checksum and automatic non-throwing corruption recovery.
+ */
+import {
+  DEFAULT_CONTROLS_PROFILE,
+  DEFAULT_RENDER_SETTINGS,
+  SAVE_SCHEMA_VERSION,
+  SAVE_STORAGE_KEY,
+  createInitialMetaState,
+  fnv1a32Hex,
+  type AssetPackMode,
+  type CatchQualityStar,
+  type ColorblindPalette,
+  type ControlsProfile,
+  type GearUpgradeKey,
+  type MetaState,
+  type PixelScaleOption,
+  type RenderSettings,
+  type SaveData,
+  type SaveDataPayload,
+  type SimState,
+  type SpeciesDiscoveryRecord,
+  type TargetFps,
+  type TimeOfDay,
+  type WeatherKind,
+} from "../contracts/index.js";
+import { getMaxGearLevel, getMinGearLevel } from "../data/index.js";
+import { DEFAULT_RNG_SEED, finalizeSimState } from "../sim/index.js";
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+export interface SaveLoadResult {
+  readonly ok: boolean;
+  readonly hasExistingSave: boolean;
+  readonly recovered: boolean;
+  readonly reason: string | null;
+  readonly data: SaveData;
+}
+
+const VALID_TIME_OF_DAY = new Set<TimeOfDay>(["morning", "afternoon", "evening"]);
+const VALID_WEATHER = new Set<WeatherKind>(["sunny", "rain", "heavy_rain", "fog"]);
+const VALID_FPS = new Set<TargetFps>([30, 60, 120]);
+const VALID_PALETTE = new Set<ColorblindPalette>(["none", "deuteranopia", "protanopia", "tritanopia"]);
+const VALID_PIXEL_SCALE = new Set<PixelScaleOption>(["auto", 1, 2, 3, 4]);
+const VALID_PACK = new Set<AssetPackMode>(["builtin", "custom"]);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function finiteNumber(v: unknown, fallback: number, min: number, max: number): number {
+  if (typeof v !== "number" || !Number.isFinite(v)) return fallback;
+  return v < min ? min : v > max ? max : v;
+}
+
+function clampGear(key: GearUpgradeKey, raw: unknown): number {
+  const min = getMinGearLevel(key);
+  const max = getMaxGearLevel(key);
+  return Math.round(finiteNumber(raw, min, min, max));
+}
+
+export function computeSaveChecksum(payload: SaveDataPayload): string {
+  return fnv1a32Hex(JSON.stringify(payload));
+}
+
+export function buildSaveData(
+  state: SimState,
+  renderSettings: RenderSettings,
+  controlsProfile: ControlsProfile,
+  savedAtIso = new Date().toISOString(),
+): SaveData {
+  const payload: SaveDataPayload = {
+    schemaVersion: SAVE_SCHEMA_VERSION,
+    savedAtIso,
+    seed: state.seed >>> 0 || DEFAULT_RNG_SEED,
+    day: Math.max(1, Math.floor(state.day)),
+    timeOfDay: state.timeOfDay,
+    weather: state.weather,
+    forecast: [...state.forecast],
+    nightDiveUsedToday: state.nightDiveUsedToday,
+    meta: state.meta,
+    renderSettings,
+    controlsProfile,
+  };
+  return {
+    ...payload,
+    checksum: computeSaveChecksum(payload),
+  };
+}
+
+export function createDefaultSaveData(seed = DEFAULT_RNG_SEED): SaveData {
+  const payload: SaveDataPayload = {
+    schemaVersion: SAVE_SCHEMA_VERSION,
+    savedAtIso: "1970-01-01T00:00:00.000Z",
+    seed: seed >>> 0 || DEFAULT_RNG_SEED,
+    day: 1,
+    timeOfDay: "morning",
+    weather: "sunny",
+    forecast: ["sunny", "sunny"],
+    nightDiveUsedToday: false,
+    meta: createInitialMetaState(),
+    renderSettings: { ...DEFAULT_RENDER_SETTINGS },
+    controlsProfile: {
+      ...DEFAULT_CONTROLS_PROFILE,
+      keyboardBindings: { ...DEFAULT_CONTROLS_PROFILE.keyboardBindings },
+    },
+  };
+  return {
+    ...payload,
+    checksum: computeSaveChecksum(payload),
+  };
+}
+
+function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData } | { ok: false; reason: string } {
+  if (!isRecord(raw)) return { ok: false, reason: "root is not an object" };
+  if (raw["schemaVersion"] !== SAVE_SCHEMA_VERSION) {
+    return { ok: false, reason: `unsupported schemaVersion: ${String(raw["schemaVersion"])}` };
+  }
+  const checksum = raw["checksum"];
+  if (typeof checksum !== "string" || !/^[0-9a-f]{8}$/.test(checksum)) {
+    return { ok: false, reason: "invalid checksum format" };
+  }
+
+  const { checksum: _omit, ...payloadCandidate } = raw;
+  const expected = fnv1a32Hex(JSON.stringify(payloadCandidate));
+  if (checksum !== expected) {
+    return { ok: false, reason: "checksum mismatch" };
+  }
+
+  const metaRaw = raw["meta"];
+  if (!isRecord(metaRaw) || !isRecord(metaRaw["gear"]) || !isRecord(metaRaw["lifetime"])) {
+    return { ok: false, reason: "missing required meta blocks" };
+  }
+  if (typeof metaRaw["gold"] !== "number" || !Number.isFinite(metaRaw["gold"]) || metaRaw["gold"] < 0) {
+    return { ok: false, reason: "invalid meta.gold" };
+  }
+  if (!VALID_TIME_OF_DAY.has(raw["timeOfDay"] as TimeOfDay)) {
+    return { ok: false, reason: "invalid timeOfDay" };
+  }
+  if (!VALID_WEATHER.has(raw["weather"] as WeatherKind)) {
+    return { ok: false, reason: "invalid weather" };
+  }
+
+  const baseMeta = createInitialMetaState();
+  const gearRaw = metaRaw["gear"];
+  const pantry: Record<string, number> = {};
+  if (isRecord(metaRaw["pantry"])) {
+    for (const [k, v] of Object.entries(metaRaw["pantry"])) {
+      if (typeof k === "string" && k.length > 0 && typeof v === "number" && Number.isFinite(v) && v > 0) {
+        pantry[k] = Math.floor(v);
+      }
+    }
+  }
+
+  const discoveredSpecies: Record<string, SpeciesDiscoveryRecord> = {};
+  if (isRecord(metaRaw["discoveredSpecies"])) {
+    for (const [k, v] of Object.entries(metaRaw["discoveredSpecies"])) {
+      if (!isRecord(v)) continue;
+      const starRaw = Math.round(finiteNumber(v["bestStar"], 1, 1, 3));
+      const bestStar: CatchQualityStar = starRaw === 3 ? 3 : starRaw === 2 ? 2 : 1;
+      discoveredSpecies[k] = {
+        caughtCount: Math.max(0, Math.floor(finiteNumber(v["caughtCount"], 0, 0, 1_000_000))),
+        bestStar,
+        heaviestKg: finiteNumber(v["heaviestKg"], 0, 0, 10_000),
+      };
+    }
+  }
+
+  const ownedFirearmIds = Array.isArray(gearRaw["ownedFirearmIds"])
+    ? gearRaw["ownedFirearmIds"].filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  const equippedFirearmId =
+    typeof gearRaw["equippedFirearmId"] === "string" && ownedFirearmIds.includes(gearRaw["equippedFirearmId"])
+      ? gearRaw["equippedFirearmId"]
+      : null;
+
+  const lifeRaw = metaRaw["lifetime"];
+  const meta: MetaState = {
+    ...baseMeta,
+    gold: Math.floor(finiteNumber(metaRaw["gold"], 0, 0, 100_000_000)),
+    pearlTokens: Math.floor(finiteNumber(metaRaw["pearlTokens"], 0, 0, 1_000_000)),
+    pantry,
+    gear: {
+      o2TankLevel: clampGear("o2TankLevel", gearRaw["o2TankLevel"]),
+      divingSuitLevel: clampGear("divingSuitLevel", gearRaw["divingSuitLevel"]),
+      cargoBoxLevel: clampGear("cargoBoxLevel", gearRaw["cargoBoxLevel"]),
+      harpoonLevel: clampGear("harpoonLevel", gearRaw["harpoonLevel"]),
+      knifeLevel: clampGear("knifeLevel", gearRaw["knifeLevel"]),
+      salvageDroneLevel: clampGear("salvageDroneLevel", gearRaw["salvageDroneLevel"]),
+      ownedFirearmIds,
+      equippedFirearmId,
+      weaponBlueprints: {},
+    },
+    discoveredSpecies,
+    lifetime: {
+      totalDives: Math.floor(finiteNumber(lifeRaw["totalDives"], 0, 0, 1_000_000)),
+      failedDives: Math.floor(finiteNumber(lifeRaw["failedDives"], 0, 0, 1_000_000)),
+      totalNightsServed: Math.floor(finiteNumber(lifeRaw["totalNightsServed"], 0, 0, 1_000_000)),
+      totalFishCaught: Math.floor(finiteNumber(lifeRaw["totalFishCaught"], 0, 0, 1_000_000)),
+      totalDishesServed: Math.floor(finiteNumber(lifeRaw["totalDishesServed"], 0, 0, 1_000_000)),
+      totalGoldEarned: Math.floor(finiteNumber(lifeRaw["totalGoldEarned"], 0, 0, 1_000_000_000)),
+      deepestMeters: finiteNumber(lifeRaw["deepestMeters"], 0, 0, 1000),
+    },
+    lastDiveSummary: null,
+    lastNightSummary: null,
+  };
+
+  const rsRaw = isRecord(raw["renderSettings"]) ? raw["renderSettings"] : {};
+  const renderSettings: RenderSettings = {
+    targetFps: VALID_FPS.has(rsRaw["targetFps"] as TargetFps)
+      ? (rsRaw["targetFps"] as TargetFps)
+      : DEFAULT_RENDER_SETTINGS.targetFps,
+    classicTickSnap:
+      typeof rsRaw["classicTickSnap"] === "boolean"
+        ? rsRaw["classicTickSnap"]
+        : DEFAULT_RENDER_SETTINGS.classicTickSnap,
+    pixelScale: VALID_PIXEL_SCALE.has(rsRaw["pixelScale"] as PixelScaleOption)
+      ? (rsRaw["pixelScale"] as PixelScaleOption)
+      : DEFAULT_RENDER_SETTINGS.pixelScale,
+    reducedMotion:
+      typeof rsRaw["reducedMotion"] === "boolean"
+        ? rsRaw["reducedMotion"]
+        : DEFAULT_RENDER_SETTINGS.reducedMotion,
+    screenShakeScale: finiteNumber(rsRaw["screenShakeScale"], DEFAULT_RENDER_SETTINGS.screenShakeScale, 0, 1.5),
+    colorblindPalette: VALID_PALETTE.has(rsRaw["colorblindPalette"] as ColorblindPalette)
+      ? (rsRaw["colorblindPalette"] as ColorblindPalette)
+      : DEFAULT_RENDER_SETTINGS.colorblindPalette,
+    showFpsOverlay:
+      typeof rsRaw["showFpsOverlay"] === "boolean"
+        ? rsRaw["showFpsOverlay"]
+        : DEFAULT_RENDER_SETTINGS.showFpsOverlay,
+    showDepthGuide:
+      typeof rsRaw["showDepthGuide"] === "boolean"
+        ? rsRaw["showDepthGuide"]
+        : DEFAULT_RENDER_SETTINGS.showDepthGuide,
+    masterVolume: finiteNumber(rsRaw["masterVolume"], DEFAULT_RENDER_SETTINGS.masterVolume, 0, 1),
+    musicVolume: finiteNumber(rsRaw["musicVolume"], DEFAULT_RENDER_SETTINGS.musicVolume, 0, 1),
+    sfxVolume: finiteNumber(rsRaw["sfxVolume"], DEFAULT_RENDER_SETTINGS.sfxVolume, 0, 1),
+    assetPack: VALID_PACK.has(rsRaw["assetPack"] as AssetPackMode)
+      ? (rsRaw["assetPack"] as AssetPackMode)
+      : DEFAULT_RENDER_SETTINGS.assetPack,
+  };
+
+  const cpRaw = isRecord(raw["controlsProfile"]) ? raw["controlsProfile"] : {};
+  const controlsProfile: ControlsProfile = {
+    keyboardBindings: { ...DEFAULT_CONTROLS_PROFILE.keyboardBindings },
+    gamepadDeadzone: finiteNumber(cpRaw["gamepadDeadzone"], DEFAULT_CONTROLS_PROFILE.gamepadDeadzone, 0.05, 0.45),
+    touchOverlayOpacity: finiteNumber(cpRaw["touchOverlayOpacity"], DEFAULT_CONTROLS_PROFILE.touchOverlayOpacity, 0.12, 0.85),
+    touchOverlayScale: finiteNumber(cpRaw["touchOverlayScale"], DEFAULT_CONTROLS_PROFILE.touchOverlayScale, 0.75, 1.4),
+  };
+
+  const rawForecast = Array.isArray(raw["forecast"])
+    ? raw["forecast"].filter((w): w is WeatherKind => VALID_WEATHER.has(w as WeatherKind))
+    : [];
+  const forecast: WeatherKind[] =
+    rawForecast.length >= 2 ? [rawForecast[0]!, rawForecast[1]!] : ["sunny", "sunny"];
+
+  const normalizedPayload: SaveDataPayload = {
+    schemaVersion: SAVE_SCHEMA_VERSION,
+    savedAtIso: typeof raw["savedAtIso"] === "string" ? raw["savedAtIso"] : "1970-01-01T00:00:00.000Z",
+    seed: (typeof raw["seed"] === "number" ? raw["seed"] >>> 0 : DEFAULT_RNG_SEED) || DEFAULT_RNG_SEED,
+    day: Math.max(1, Math.floor(finiteNumber(raw["day"], 1, 1, 99999))),
+    timeOfDay: raw["timeOfDay"] as TimeOfDay,
+    weather: raw["weather"] as WeatherKind,
+    forecast,
+    nightDiveUsedToday: Boolean(raw["nightDiveUsedToday"]),
+    meta,
+    renderSettings,
+    controlsProfile,
+  };
+
+  return {
+    ok: true,
+    data: {
+      ...normalizedPayload,
+      checksum: computeSaveChecksum(normalizedPayload),
+    },
+  };
+}
+
+export function parseSaveJson(rawJson: string): { ok: true; data: SaveData } | { ok: false; reason: string } {
+  if (typeof rawJson !== "string" || rawJson.length === 0 || rawJson.length > 512_000) {
+    return { ok: false, reason: "empty or oversized save payload" };
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    return validateAndNormalizePayload(parsed);
+  } catch {
+    return { ok: false, reason: "malformed JSON" };
+  }
+}
+
+export function hydrateSimStateFromSave(save: SaveData, phase: SimState["phase"] = "title"): SimState {
+  const seed = save.seed >>> 0 || DEFAULT_RNG_SEED;
+  return finalizeSimState({
+    schemaVersion: 1,
+    tick: 0,
+    seed,
+    rngState: (seed ^ Math.imul(save.day, 0x9e3779b1)) >>> 0 || DEFAULT_RNG_SEED,
+    phase,
+    previousPhase: null,
+    day: save.day,
+    timeOfDay: save.timeOfDay,
+    weather: save.weather,
+    forecast: [...save.forecast],
+    nightDiveUsedToday: save.nightDiveUsedToday,
+    paused: false,
+    hitstopTicks: 0,
+    dive: null,
+    sushi: null,
+    meta: save.meta,
+  });
+}
+
+function defaultBrowserStorage(): StorageLike | null {
+  try {
+    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export class SaveManager {
+  private readonly storage: StorageLike | null;
+  private readonly key: string;
+
+  constructor(storage: StorageLike | null = defaultBrowserStorage(), key = SAVE_STORAGE_KEY) {
+    this.storage = storage;
+    this.key = key;
+  }
+
+  load(): SaveLoadResult {
+    if (!this.storage) {
+      return { ok: true, hasExistingSave: false, recovered: false, reason: null, data: createDefaultSaveData() };
+    }
+    let raw: string | null = null;
+    try {
+      raw = this.storage.getItem(this.key);
+    } catch {
+      return { ok: false, hasExistingSave: false, recovered: true, reason: "storage read failed", data: createDefaultSaveData() };
+    }
+    if (raw === null) {
+      return { ok: true, hasExistingSave: false, recovered: false, reason: null, data: createDefaultSaveData() };
+    }
+    const parsed = parseSaveJson(raw);
+    if (!parsed.ok) {
+      // Recover cleanly without throwing and heal corrupt slot with fresh valid payload
+      const fresh = createDefaultSaveData();
+      this.writeRaw(JSON.stringify(fresh));
+      return { ok: false, hasExistingSave: false, recovered: true, reason: parsed.reason, data: fresh };
+    }
+    return { ok: true, hasExistingSave: true, recovered: false, reason: null, data: parsed.data };
+  }
+
+  save(state: SimState, renderSettings: RenderSettings, controlsProfile: ControlsProfile): string {
+    const record = buildSaveData(state, renderSettings, controlsProfile);
+    const json = JSON.stringify(record);
+    this.writeRaw(json);
+    return json;
+  }
+
+  importJson(rawJson: string): SaveData | null {
+    const parsed = parseSaveJson(rawJson);
+    if (!parsed.ok) return null;
+    this.writeRaw(JSON.stringify(parsed.data));
+    return parsed.data;
+  }
+
+  private writeRaw(json: string): void {
+    if (!this.storage) return;
+    try {
+      this.storage.setItem(this.key, json);
+    } catch {
+      // Ignore quota / private-browsing storage rejections safely
+    }
+  }
+}

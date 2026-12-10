@@ -1,0 +1,432 @@
+/**
+ * Top-level client application loop binding the pure 50 Hz simulation kernel,
+ * batched WebGL2 pixel-art renderer, unified calibrated input driver,
+ * dual-pack atlas loader, schema-validated SaveManager, synth Web Audio,
+ * HUD overlay, dev-only F9 Playtest Drawer, and `globalThis.__KRUNKED_DEBUG__`.
+ */
+import { AssetPackLoader, type PackLoadReport } from "../assets/packLoader.js";
+import { SynthAudioEngine } from "../audio/synthAudio.js";
+import {
+  CONTRACT_VERSION,
+  DEBUG_BRIDGE_GLOBAL_KEY,
+  DEFAULT_CONTROLS_PROFILE,
+  DEFAULT_RENDER_SETTINGS,
+  SIM_FIXED_DT,
+  SIM_MAX_FRAME_DT,
+  createInitialSimState,
+  createNeutralInputFrame,
+  type AssetPackMode,
+  type ControlsProfile,
+  type DebugBridge,
+  type DebugBridgeHost,
+  type GamePhase,
+  type InputFrame,
+  type RenderSettings,
+  type SimEvent,
+  type SimState,
+  type StepResult,
+} from "../contracts/index.js";
+import { InputDriver } from "../input/inputDriver.js";
+import { WebGL2DiverRenderer, type RenderObstacleBox } from "../render/WebGL2DiverRenderer.js";
+import {
+  DEFAULT_RNG_SEED,
+  createDiveState,
+  finalizeSimState,
+  getShallowsObstacles,
+  quantize,
+  stepSim,
+} from "../sim/index.js";
+import { HudOverlay } from "../ui/hudOverlay.js";
+import { SaveManager, hydrateSimStateFromSave } from "./saveManager.js";
+
+export class GameApp {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly packLoader = new AssetPackLoader();
+  private readonly renderer: WebGL2DiverRenderer;
+  private readonly input: InputDriver;
+  private readonly audio = new SynthAudioEngine();
+  private readonly saveManager = new SaveManager();
+  private readonly hud: HudOverlay;
+
+  private prevState: SimState;
+  private state: SimState;
+  private renderSettings: RenderSettings;
+  private controlsProfile: ControlsProfile;
+  private packReport: PackLoadReport;
+
+  private cachedObstacleSeed = -1;
+  private cachedObstacles: readonly RenderObstacleBox[] = [];
+  private godModeO2 = false;
+  private accumulator = 0;
+  private lastRafMs = 0;
+  private lastDrawMs = 0;
+  private fpsWindowStart = 0;
+  private fpsFrames = 0;
+  private measuredFps = 60;
+  private rafId = 0;
+
+  constructor(mountEl: HTMLElement, devMode: boolean) {
+    const loaded = this.saveManager.load();
+    this.renderSettings = { ...loaded.data.renderSettings };
+    this.controlsProfile = {
+      ...loaded.data.controlsProfile,
+      keyboardBindings: { ...DEFAULT_CONTROLS_PROFILE.keyboardBindings },
+    };
+    this.state = loaded.hasExistingSave
+      ? hydrateSimStateFromSave(loaded.data, "title")
+      : createInitialSimState(loaded.data.seed);
+    this.prevState = this.state;
+    this.packReport = this.packLoader.getReport();
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "kd-root";
+    this.canvas = document.createElement("canvas");
+    this.canvas.className = "kd-canvas";
+    wrapper.appendChild(this.canvas);
+    mountEl.replaceChildren(wrapper);
+
+    this.renderer = new WebGL2DiverRenderer(this.canvas, this.packLoader.getAtlas());
+    this.input = new InputDriver(this.canvas, this.renderer, this.controlsProfile);
+    this.hud = new HudOverlay(
+      wrapper,
+      {
+        onCommand: (cmd) => {
+          this.audio.unlock();
+          this.input.enqueueCommand(cmd);
+        },
+        onUpdateSettings: (partial) => this.updateRenderSettings(partial),
+        onSelectAssetPack: (mode) => this.setAssetPackMode(mode),
+        onTogglePause: () => {
+          this.applyStep({ ...createNeutralInputFrame(this.state.tick + 1), pausePressed: true });
+          this.renderNow(1, SIM_FIXED_DT);
+        },
+        onReturnToTitle: () => this.jumpToPhase("title"),
+        onDebugWarp: (phase) => this.jumpToPhase(phase),
+        onDebugToggleGodO2: (enabled) => {
+          this.godModeO2 = enabled;
+          if (enabled && this.state.dive) {
+            this.setDiveOxygen(this.state.dive.diver.maxOxygen);
+          }
+        },
+        onDebugAddGold: (amount) => this.grantGold(amount),
+        onDebugAddFish: () => {
+          this.grantIngredient("sunburst_tang", 2);
+          this.grantIngredient("amber_snapper", 1);
+        },
+        onDebugStepTicks: (count) => {
+          this.stepTicks(count);
+        },
+        onDebugReset: (seed) => {
+          this.reset(seed);
+        },
+      },
+      devMode,
+    );
+    this.input.attachTouchOverlay(this.hud.getTouchOverlayElement());
+    this.hud.setSaveStatus(
+      loaded.hasExistingSave,
+      loaded.recovered ? `Corrupt save recovered cleanly (${loaded.reason ?? "invalid data"}).` : null,
+    );
+
+    if (this.renderSettings.assetPack === "custom") {
+      this.setAssetPackMode("custom");
+    }
+
+    if (devMode) {
+      window.addEventListener("keydown", this.onDevKeyDown);
+    }
+    window.addEventListener("pointerdown", this.onUnlockAudio, { once: true });
+    window.addEventListener("keydown", this.onUnlockAudio, { once: true });
+    window.addEventListener("resize", this.onResize);
+
+    this.exposeDebugBridge();
+    this.lastRafMs = performance.now();
+    this.fpsWindowStart = this.lastRafMs;
+    this.renderNow(1, SIM_FIXED_DT);
+    this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  private readonly onUnlockAudio = (): void => {
+    this.audio.unlock();
+  };
+
+  private readonly onResize = (): void => {
+    this.renderer.resize();
+  };
+
+  private readonly onDevKeyDown = (e: KeyboardEvent): void => {
+    if (e.code === "F9") {
+      e.preventDefault();
+      this.hud.toggleDebug();
+    }
+  };
+
+  private getObstaclesForState(state: SimState): readonly RenderObstacleBox[] {
+    const seed = state.dive?.layoutSeed ?? -1;
+    if (seed !== this.cachedObstacleSeed) {
+      this.cachedObstacleSeed = seed;
+      this.cachedObstacles = seed === -1 ? [] : getShallowsObstacles(seed);
+    }
+    return this.cachedObstacles;
+  }
+
+  private persist(): void {
+    this.saveManager.save(this.state, this.renderSettings, this.controlsProfile);
+    this.hud.setSaveStatus(true, null);
+  }
+
+  private shouldAutoSave(prev: SimState, next: SimState, events: readonly SimEvent[]): boolean {
+    if (prev.phase !== next.phase && (next.phase === "dive_summary" || next.phase === "boat" || next.phase === "sushi_prep")) {
+      return true;
+    }
+    for (let i = 0; i < events.length; i++) {
+      const t = events[i]?.type;
+      if (t === "upgrade_purchased" || t === "day_advanced") return true;
+    }
+    return false;
+  }
+
+  private applyStep(input: InputFrame): StepResult {
+    this.prevState = this.state;
+    const res = stepSim(this.state, input);
+    let nextState = res.state;
+    if (this.godModeO2 && nextState.dive) {
+      const maxO2 = nextState.dive.diver.maxOxygen;
+      nextState = finalizeSimState({
+        ...nextState,
+        dive: {
+          ...nextState.dive,
+          diver: {
+            ...nextState.dive.diver,
+            oxygen: maxO2,
+            warningLevel: "none",
+          },
+        },
+      });
+    }
+    this.state = nextState;
+    if (res.events.length > 0) {
+      this.renderer.ingestEvents(this.state, res.events, this.renderSettings.reducedMotion);
+      this.hud.ingestEvents(res.events);
+      this.audio.playEvents(res.events, this.renderSettings);
+      if (this.shouldAutoSave(this.prevState, this.state, res.events)) {
+        this.persist();
+      }
+    }
+    if (this.prevState.phase !== this.state.phase && this.state.phase === "dive") {
+      this.renderer.resetVfx();
+    }
+    return { state: this.state, events: res.events };
+  }
+
+  private renderNow(alpha: number, frameDt: number): void {
+    this.renderer.render(
+      this.prevState,
+      this.state,
+      alpha,
+      frameDt,
+      this.renderSettings,
+      this.getObstaclesForState(this.state),
+      this.input.isAimActive(),
+    );
+    this.hud.render(this.state, this.renderSettings, this.packReport, this.measuredFps);
+  }
+
+  private readonly loop = (nowMs: number): void => {
+    this.rafId = requestAnimationFrame(this.loop);
+    const rawDt = Math.max(0, (nowMs - this.lastRafMs) / 1000);
+    this.lastRafMs = nowMs;
+    const clampedDt = Math.min(SIM_MAX_FRAME_DT, rawDt);
+    this.accumulator += clampedDt;
+
+    while (this.accumulator >= SIM_FIXED_DT) {
+      const frame = this.input.sample(this.state.tick + 1);
+      this.applyStep(frame);
+      this.accumulator -= SIM_FIXED_DT;
+    }
+
+    const minFrameMs = this.renderSettings.targetFps >= 120 ? 0 : 1000 / this.renderSettings.targetFps - 0.5;
+    if (minFrameMs > 0 && nowMs - this.lastDrawMs < minFrameMs) {
+      return;
+    }
+    const drawDt = this.lastDrawMs > 0 ? Math.min(SIM_MAX_FRAME_DT, (nowMs - this.lastDrawMs) / 1000) : clampedDt;
+    this.lastDrawMs = nowMs;
+
+    this.fpsFrames += 1;
+    if (nowMs - this.fpsWindowStart >= 500) {
+      this.measuredFps = Math.max(1, Math.round((this.fpsFrames * 1000) / (nowMs - this.fpsWindowStart)));
+      this.fpsFrames = 0;
+      this.fpsWindowStart = nowMs;
+    }
+
+    const alpha = this.accumulator / SIM_FIXED_DT;
+    this.renderNow(alpha, drawDt);
+  };
+
+  private updateRenderSettings(partial: Partial<RenderSettings>): RenderSettings {
+    const prevPack = this.renderSettings.assetPack;
+    this.renderSettings = { ...this.renderSettings, ...partial };
+    if (partial.assetPack && partial.assetPack !== prevPack) {
+      this.setAssetPackMode(partial.assetPack);
+    }
+    this.persist();
+    return { ...this.renderSettings };
+  }
+
+  private setAssetPackMode(mode: AssetPackMode): void {
+    this.renderSettings = { ...this.renderSettings, assetPack: mode };
+    void this.packLoader.setMode(mode).then((report) => {
+      this.packReport = report;
+      this.renderer.uploadAtlas(this.packLoader.getAtlas());
+    });
+  }
+
+  private stepTicks(count: number, partialInput?: Partial<InputFrame>): StepResult {
+    const safeCount = Math.max(0, Math.min(5000, Math.floor(count)));
+    const allEvents: SimEvent[] = [];
+    for (let i = 0; i < safeCount; i++) {
+      const base = createNeutralInputFrame(this.state.tick + 1);
+      const frame: InputFrame = partialInput ? { ...base, ...partialInput, tick: this.state.tick + 1 } : base;
+      const res = this.applyStep(frame);
+      for (const ev of res.events) allEvents.push(ev);
+    }
+    this.renderNow(1, SIM_FIXED_DT);
+    return { state: this.state, events: allEvents };
+  }
+
+  private reset(seed = DEFAULT_RNG_SEED): SimState {
+    this.state = createInitialSimState(seed);
+    this.prevState = this.state;
+    this.accumulator = 0;
+    this.renderer.resetVfx();
+    this.renderNow(1, SIM_FIXED_DT);
+    return this.state;
+  }
+
+  private jumpToPhase(phase: GamePhase): SimState {
+    const dive =
+      phase === "dive"
+        ? createDiveState(this.state.meta, (this.state.rngState ^ 0x2468ace1) >>> 0, this.state.day)
+        : null;
+    this.prevState = this.state;
+    this.state = finalizeSimState({
+      ...this.state,
+      phase,
+      previousPhase: this.state.phase,
+      paused: false,
+      hitstopTicks: 0,
+      dive,
+      sushi: null,
+    });
+    if (phase === "dive") this.renderer.resetVfx();
+    this.renderNow(1, SIM_FIXED_DT);
+    return this.state;
+  }
+
+  private grantGold(delta: number): number {
+    const nextGold = Math.max(0, Math.floor(this.state.meta.gold + delta));
+    this.state = finalizeSimState({
+      ...this.state,
+      meta: {
+        ...this.state.meta,
+        gold: nextGold,
+        lifetime: {
+          ...this.state.meta.lifetime,
+          totalGoldEarned: this.state.meta.lifetime.totalGoldEarned + Math.max(0, Math.floor(delta)),
+        },
+      },
+    });
+    this.prevState = this.state;
+    this.persist();
+    this.renderNow(1, SIM_FIXED_DT);
+    return this.state.meta.gold;
+  }
+
+  private grantIngredient(ingredientId: string, quantity: number): number {
+    const cur = this.state.meta.pantry[ingredientId] ?? 0;
+    const next = Math.max(0, Math.floor(cur + quantity));
+    this.state = finalizeSimState({
+      ...this.state,
+      meta: {
+        ...this.state.meta,
+        pantry: { ...this.state.meta.pantry, [ingredientId]: next },
+      },
+    });
+    this.prevState = this.state;
+    this.persist();
+    return next;
+  }
+
+  private setDiveOxygen(oxygen: number): number {
+    if (!this.state.dive) return 0;
+    const clamped = quantize(Math.max(0, Math.min(this.state.dive.diver.maxOxygen, oxygen)));
+    this.state = finalizeSimState({
+      ...this.state,
+      dive: {
+        ...this.state.dive,
+        diver: { ...this.state.dive.diver, oxygen: clamped },
+      },
+    });
+    this.prevState = this.state;
+    return clamped;
+  }
+
+  private setDiveDepth(depthMeters: number): number {
+    if (!this.state.dive) return 0;
+    const clamped = quantize(Math.max(0.25, Math.min(this.state.dive.worldMaxDepthMeters, depthMeters)));
+    this.state = finalizeSimState({
+      ...this.state,
+      dive: {
+        ...this.state.dive,
+        depthMeters: clamped,
+        maxDepthReachedMeters: Math.max(this.state.dive.maxDepthReachedMeters, clamped),
+        diver: { ...this.state.dive.diver, y: clamped },
+      },
+    });
+    this.prevState = this.state;
+    return clamped;
+  }
+
+  private exposeDebugBridge(): void {
+    const bridge: DebugBridge = {
+      version: CONTRACT_VERSION,
+      getState: () => this.state,
+      getStateHash: () => this.state.stateHash,
+      getTick: () => this.state.tick,
+      getPhase: () => this.state.phase,
+      getRenderSettings: () => ({ ...this.renderSettings }),
+      setRenderSettings: (partial) => this.updateRenderSettings(partial),
+      getAssetPackMode: () => this.renderSettings.assetPack,
+      setAssetPackMode: (mode) => this.setAssetPackMode(mode),
+      stepTicks: (count, input) => this.stepTicks(count, input),
+      reset: (seed) => this.reset(seed),
+      jumpToPhase: (phase) => this.jumpToPhase(phase),
+      grantGold: (delta) => this.grantGold(delta),
+      grantIngredient: (id, qty) => this.grantIngredient(id, qty),
+      setDiveOxygen: (oxygen) => this.setDiveOxygen(oxygen),
+      setDiveDepth: (depth) => this.setDiveDepth(depth),
+      exportSave: () => this.saveManager.save(this.state, this.renderSettings, this.controlsProfile),
+      importSave: (rawJson) => {
+        const imported = this.saveManager.importJson(rawJson);
+        if (!imported) return false;
+        this.renderSettings = { ...DEFAULT_RENDER_SETTINGS, ...imported.renderSettings };
+        this.controlsProfile = imported.controlsProfile;
+        this.state = hydrateSimStateFromSave(imported, "boat");
+        this.prevState = this.state;
+        this.hud.setSaveStatus(true, null);
+        this.renderNow(1, SIM_FIXED_DT);
+        return true;
+      },
+    };
+    (globalThis as unknown as DebugBridgeHost)[DEBUG_BRIDGE_GLOBAL_KEY] = bridge;
+  }
+
+  dispose(): void {
+    cancelAnimationFrame(this.rafId);
+    window.removeEventListener("keydown", this.onDevKeyDown);
+    window.removeEventListener("resize", this.onResize);
+    this.hud.dispose();
+    this.input.dispose();
+    this.renderer.dispose();
+  }
+}
