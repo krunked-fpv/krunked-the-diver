@@ -667,7 +667,7 @@ export class ParticlesAndVfx {
     }
 
     this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.05);
-    this.damagePulse = Math.max(0, this.damagePulse - dt * 1.9);
+    this.damagePulse = Math.max(0, this.damagePulse - dt * 2.4);
     if (settings.reducedMotion || this.shakeTrauma <= 0.001) {
       this.shakeX = 0;
       this.shakeY = 0;

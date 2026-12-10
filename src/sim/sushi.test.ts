@@ -662,6 +662,7 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
         useProgram: () => {},
         uniform1i: () => {},
         uniform1f: () => {},
+        uniform2f: () => {},
         uniform3f: () => {},
         uniform4f: () => {},
         drawArrays: () => {},

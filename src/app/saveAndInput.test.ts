@@ -464,6 +464,7 @@ describe("WebGL2DiverRenderer zero-subarray batch upload", () => {
       useProgram: () => {},
       uniform1i: () => {},
       uniform1f: () => {},
+      uniform2f: () => {},
       uniform3f: () => {},
       uniform4f: () => {},
       drawArrays: () => {},
