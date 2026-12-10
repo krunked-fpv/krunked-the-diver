@@ -1,4 +1,30 @@
 export { createInitialSimState, createNeutralInputFrame } from "../contracts/index.js";
+export {
+  BOSS_BY_ID,
+  BOSS_DEFINITIONS,
+  BOSS_PHASE_THREE_RATIO,
+  BOSS_PHASE_TWO_RATIO,
+  computeBossDamage,
+  encodeBossMeta,
+  getActiveBossHud,
+  getBossAttackCycle,
+  getBossAttackKind,
+  getBossAttackLabel,
+  getBossDefinition,
+  getBossPhase,
+  getBossRecordedPhase,
+  getBossTrophyDefinition,
+  getBossWeakPoint,
+  isBossSpecies,
+  stepBossCreature,
+  type BossAttackKind,
+  type BossDamageResult,
+  type BossDefinition,
+  type BossHudSnapshot,
+  type BossId,
+  type BossPhase,
+  type BossWeakPoint,
+} from "./boss.js";
 export { getDiveCarriedGold, stepDive } from "./dive.js";
 export {
   advanceToNextDay,
@@ -13,6 +39,9 @@ export {
   applyTrainStaff,
   applyUpgradeWeapon,
   applyWorkshopFirearmCommand,
+  countPantryFillets,
+  getStoredBossTrophies,
+  getStoredMaterials,
   settleDiveExtraction,
 } from "./meta.js";
 export { DEFAULT_RNG_SEED, DeterministicRng, finalizeSimState, hashSimState, quantize } from "./prng.js";
@@ -43,9 +72,18 @@ export {
   applyWorkshopLoadoutToDive,
 } from "./weapons.js";
 export {
+  CAVE_POCKETS,
   createDiveState,
+  getBlueHoleObstacles,
+  getShaftCenterX,
   getShallowsObstacles,
   pointHitsObstacle,
+  resolveCircleObstacles,
+  verifyBlueHoleReachability,
   verifyShallowsReachability,
+  type CavePocketSpec,
+  type CircleBody,
+  type ObstacleKind,
+  type ReachabilityReport,
   type ReefObstacle,
 } from "./worldGen.js";

@@ -1,3 +1,4 @@
+export * from "./biomes.js";
 export {
   FIREARMS,
   GEAR_TRACK_BY_KEY,

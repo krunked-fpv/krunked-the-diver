@@ -85,11 +85,18 @@ const IZAKAYA_BASS_HZ: readonly number[] = [
 /** Pure deterministic music-layer classifier driven strictly from `SimState`. */
 export function selectMusicLayer(state: SimState): MusicLayerId {
   if (state.phase === "dive" && state.dive) {
+    const diver = state.dive.diver;
     const bossActive = state.dive.creatures.some(
       (c) =>
         c.aiState !== "dead" &&
         c.aiState !== "carvable" &&
-        (c.behavior === "boss" ||
+        ((c.behavior === "boss" &&
+          (c.aggroTargetActive ||
+            c.hp < c.maxHp ||
+            c.aiState === "telegraph" ||
+            c.aiState === "charge" ||
+            c.aiState === "stunned" ||
+            Math.hypot(diver.x - c.x, diver.y - c.y) <= 21.5)) ||
           (c.speciesId === "crimson_saw_shark" &&
             (c.aggroTargetActive || c.aiState === "telegraph" || c.aiState === "charge"))),
     );

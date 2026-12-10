@@ -975,3 +975,307 @@ body,
   overflow-y: auto;
   padding-right: 2px;
 }
+
+/* Wave 3A: Scaled 1080p/1440p Active Dive HUD, Depth Zone Banner & Boss HP Bar */
+.kd-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.kd-dive-tl {
+  top: clamp(16px, 1.8vh, 28px);
+  left: clamp(18px, 1.8vw, 32px);
+  gap: 10px;
+}
+
+.kd-dive-tr {
+  top: clamp(16px, 1.8vh, 28px);
+  right: clamp(18px, 1.8vw, 32px);
+  gap: 10px;
+}
+
+.kd-dive-meter {
+  min-width: clamp(296px, 21vw, 400px);
+  padding: clamp(12px, 1.15vh, 18px) clamp(16px, 1.3vw, 24px);
+  border-width: 2px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(6, 24, 44, 0.90), rgba(3, 14, 28, 0.94));
+  box-shadow: 0 12px 30px rgba(2, 8, 18, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.kd-dive-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.kd-dive-label {
+  font-size: clamp(14px, 1.0vw, 18px);
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #e0f2fe;
+}
+
+.kd-dive-value {
+  font-size: clamp(21px, 1.55vw, 30px);
+  font-weight: 900;
+  line-height: 1;
+  color: #ffffff;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+}
+
+.kd-dive-value small {
+  font-size: 0.6em;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+.kd-dive-bar {
+  height: clamp(16px, 1.25vh, 22px);
+  border-radius: 9px;
+  border-width: 1.5px;
+}
+
+.kd-dive-depth-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.kd-dive-depth {
+  font-size: clamp(19px, 1.4vw, 26px);
+  font-weight: 900;
+  color: #7dd3fc;
+  line-height: 1;
+}
+
+.kd-pressure-pill {
+  font-size: clamp(11px, 0.78vw, 14px);
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  background: rgba(8, 47, 73, 0.78);
+  color: #bae6fd;
+}
+
+.kd-pressure-pill.warn {
+  border-color: #fbbf24;
+  background: rgba(120, 53, 15, 0.85);
+  color: #fef08a;
+}
+
+.kd-pressure-pill.danger,
+.kd-pressure-pill.limit {
+  border-color: #fb7185;
+  background: rgba(136, 19, 55, 0.92);
+  color: #ffe4e6;
+}
+
+.kd-lamp-badge {
+  margin-top: 8px;
+  font-size: clamp(11px, 0.76vw, 13px);
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #fef08a;
+  background: rgba(161, 98, 7, 0.28);
+  border: 1px solid rgba(250, 204, 21, 0.55);
+  border-radius: 8px;
+  padding: 4px 10px;
+  text-align: center;
+}
+
+.kd-dive-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  font-size: clamp(14px, 0.96vw, 18px);
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.kd-dive-slots {
+  gap: 8px;
+}
+
+.kd-dive-slot {
+  padding: clamp(8px, 0.75vh, 12px) clamp(12px, 1.0vw, 18px);
+  font-size: clamp(13px, 0.9vw, 16px);
+  font-weight: 800;
+  border-width: 2px;
+  border-radius: 10px;
+  background: rgba(4, 18, 34, 0.88);
+  box-shadow: 0 6px 16px rgba(2, 8, 18, 0.45);
+}
+
+.kd-dive-slot.active {
+  box-shadow: 0 0 18px rgba(250, 204, 21, 0.35);
+}
+
+.kd-hud-tc {
+  position: absolute;
+  top: clamp(16px, 1.8vh, 28px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: min(560px, 44vw);
+  pointer-events: none;
+}
+
+.kd-zone-banner {
+  --zone-accent: #38bdf8;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: clamp(7px, 0.65vh, 11px) clamp(16px, 1.5vw, 24px);
+  border-radius: 999px;
+  background: rgba(4, 17, 32, 0.88);
+  border: 2px solid var(--zone-accent);
+  box-shadow: 0 8px 22px rgba(2, 8, 18, 0.52);
+  transition: transform 180ms ease, box-shadow 180ms ease;
+}
+
+.kd-zone-banner.flash {
+  transform: scale(1.08);
+  box-shadow: 0 0 28px var(--zone-accent);
+}
+
+.kd-zone-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--zone-accent);
+  box-shadow: 0 0 10px var(--zone-accent);
+}
+
+.kd-zone-name {
+  font-size: clamp(14px, 1.05vw, 19px);
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #f8fafc;
+}
+
+.kd-zone-range {
+  font-size: clamp(12px, 0.85vw, 15px);
+  font-weight: 800;
+  color: var(--zone-accent);
+}
+
+.kd-boss-hud {
+  width: 100%;
+  padding: clamp(10px, 1vh, 14px) clamp(14px, 1.25vw, 20px);
+  border-radius: 13px;
+  background: linear-gradient(180deg, rgba(28, 9, 24, 0.94), rgba(12, 6, 18, 0.96));
+  border: 2px solid rgba(244, 63, 94, 0.82);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.7), 0 0 22px rgba(225, 29, 72, 0.3);
+}
+
+.kd-boss-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+  flex-wrap: wrap;
+}
+
+.kd-boss-name {
+  font-size: clamp(16px, 1.2vw, 22px);
+  font-weight: 900;
+  letter-spacing: 0.07em;
+  color: #ffe4e6;
+}
+
+.kd-boss-title {
+  margin-left: 8px;
+  font-size: clamp(11px, 0.8vw, 14px);
+  font-weight: 600;
+  color: #fda4af;
+}
+
+.kd-boss-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.kd-boss-phase {
+  font-size: clamp(11px, 0.78vw, 13px);
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(190, 18, 60, 0.85);
+  border: 1px solid #fda4af;
+  color: #ffffff;
+}
+
+.kd-boss-tag {
+  font-size: clamp(10px, 0.72vw, 12px);
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.kd-boss-tag.alert {
+  background: #dc2626;
+  color: #fef08a;
+}
+
+.kd-boss-tag.vuln {
+  background: #15803d;
+  color: #dcfce7;
+}
+
+.kd-boss-tag.armor {
+  background: #334155;
+  color: #cbd5e1;
+}
+
+.kd-boss-track {
+  position: relative;
+  height: clamp(15px, 1.15vh, 21px);
+  border-radius: 9px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1.5px solid rgba(251, 113, 133, 0.55);
+}
+
+.kd-boss-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #9f1239, #f43f5e, #fb923c);
+  transition: width 70ms linear;
+}
+
+.kd-boss-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.kd-boss-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: clamp(11px, 0.76vw, 13px);
+  font-weight: 700;
+  color: #fecdd3;
+}
+
+.kd-toast-stack {
+  top: clamp(72px, 7.2vh, 102px);
+}

@@ -13,7 +13,8 @@ export const TUNING = Object.freeze({
   world: Object.freeze({
     widthUnits: 64,
     halfWidthUnits: 32,
-    maxDepthMeters: 50,
+    maxDepthMeters: 260,
+    headlampDepthMeters: 130,
     surfaceExtractDepthMeters: 2.0,
     surfaceAutoUpDepthMeters: 0.65,
     surfaceReturnHoldSec: 1.0,
@@ -50,6 +51,7 @@ export const TUNING = Object.freeze({
     warningDepthDamage: 2.5,
     dangerDepthDamage: 6.0,
     limitDepthDamage: 12.0,
+    depthsLimitDepthDamage: 18.0,
   }),
 
   overweight: Object.freeze({

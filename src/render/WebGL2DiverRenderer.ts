@@ -40,17 +40,23 @@ export interface RenderObstacleBox {
   readonly width: number;
   readonly height: number;
   readonly hasKelp: boolean;
+  readonly kind?: "wall" | "overhang" | "shelf" | "pillar" | "floor";
+  readonly zoneId?: string;
 }
 
 interface SpeciesRenderDesc {
   readonly key: string;
   readonly w: number;
   readonly h: number;
+  readonly r?: number;
+  readonly g?: number;
+  readonly b?: number;
 }
 
 const DEFAULT_SPECIES_DESC: SpeciesRenderDesc = { key: "fish_sunburst_tang", w: 1.5, h: 1.12 };
 
 const SPECIES_RENDER_MAP: Readonly<Record<string, SpeciesRenderDesc>> = {
+  // Shallows (0–50m)
   sunburst_tang: { key: "fish_sunburst_tang", w: 1.55, h: 1.16 },
   coral_clown: { key: "fish_coral_clown", w: 1.32, h: 1.05 },
   cobalt_sardine: { key: "fish_cobalt_sardine", w: 1.18, h: 0.74 },
@@ -62,6 +68,29 @@ const SPECIES_RENDER_MAP: Readonly<Record<string, SpeciesRenderDesc>> = {
   razor_barracuda: { key: "fish_razor_barracuda", w: 3.1, h: 1.12 },
   ember_moray: { key: "fish_ember_eel", w: 3.2, h: 1.12 },
   crimson_saw_shark: { key: "fish_crimson_shark", w: 5.7, h: 2.62 },
+  // Medium Depth (50–130m)
+  twilight_chromis: { key: "fish_cobalt_sardine", w: 1.36, h: 0.86, r: 0.68, g: 0.84, b: 1.0 },
+  kelp_parrotfish: { key: "fish_sunburst_tang", w: 2.05, h: 1.52, r: 0.56, g: 1.0, b: 0.82 },
+  lantern_gurnard: { key: "fish_amber_snapper", w: 2.35, h: 1.62, r: 1.0, g: 0.68, b: 0.62 },
+  sea_nettle_jelly: { key: "fish_glass_jelly", w: 1.82, h: 2.32, r: 1.0, g: 0.74, b: 0.96 },
+  great_barracuda: { key: "fish_razor_barracuda", w: 3.65, h: 1.32, r: 0.82, g: 0.96, b: 1.0 },
+  jade_cave_moray: { key: "fish_ember_eel", w: 3.6, h: 1.24, r: 0.58, g: 0.98, b: 0.74 },
+  bluefin_tuna: { key: "fish_kelp_tuna", w: 4.15, h: 2.08, r: 0.76, g: 0.92, b: 1.0 },
+  thresher_shark: { key: "fish_crimson_shark", w: 6.2, h: 2.75, r: 0.64, g: 0.82, b: 1.0 },
+  gilded_opah: { key: "fish_coral_clown", w: 2.85, h: 2.28, r: 1.0, g: 0.92, b: 0.54 },
+  // Blue Hole Depths (130–260m)
+  lantern_angler: { key: "fish_lantern_angler", w: 3.1, h: 2.38, r: 0.96, g: 0.88, b: 1.0 },
+  comb_jelly_swarm: { key: "fish_glass_jelly", w: 1.92, h: 2.46, r: 0.62, g: 0.98, b: 1.0 },
+  pale_grenadier: { key: "fish_frost_cod", w: 2.65, h: 1.58, r: 0.78, g: 0.84, b: 1.0 },
+  obsidian_scorpionfish: { key: "fish_reef_lionfish", w: 2.6, h: 2.16, r: 0.86, g: 0.62, b: 0.98 },
+  viper_moray: { key: "fish_ember_eel", w: 3.9, h: 1.35, r: 0.98, g: 0.54, b: 0.72 },
+  dread_barracuda: { key: "fish_razor_barracuda", w: 3.9, h: 1.42, r: 0.94, g: 0.68, b: 0.96 },
+  abyssal_ridge_shark: { key: "fish_crimson_shark", w: 6.5, h: 2.95, r: 0.88, g: 0.56, b: 0.78 },
+  royal_coelacanth: { key: "fish_kelp_tuna", w: 4.45, h: 2.24, r: 0.74, g: 0.86, b: 1.0 },
+  // Deep Cavern Flagship Bosses
+  boss_giant_squid: { key: "fish_glass_jelly", w: 6.8, h: 8.1, r: 0.96, g: 0.44, b: 0.68 },
+  boss_wolf_eel: { key: "fish_ember_eel", w: 8.6, h: 3.6, r: 0.68, g: 0.92, b: 0.78 },
+  boss_mantis_shrimp: { key: "fish_lantern_angler", w: 7.4, h: 5.5, r: 0.46, g: 0.96, b: 0.92 },
 };
 
 const DEFAULT_PLATE_DESC: { readonly key: string; readonly frame: number; readonly w: number; readonly h: number } = {
@@ -85,9 +114,9 @@ const RECIPE_PLATE_MAP: Readonly<Record<string, { readonly key: string; readonly
   sushi_crimson_saw_shark: { key: "sushi_plate_special", frame: 3, w: 1.28, h: 0.84 },
 };
 
-const MAX_SPRITES = 768;
+const MAX_SPRITES = 1024;
 const SPRITE_STRIDE = 10; // x, y, u, v, r, g, b, a, flash, fog
-const MAX_PRIMS = 1536;
+const MAX_PRIMS = 2048;
 const PRIM_STRIDE = 9; // x, y, lx, ly, r, g, b, a, mode
 
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
@@ -979,40 +1008,52 @@ export class WebGL2DiverRenderer {
       for (let row = rowStart; row <= rowEnd; row++) {
         const ty = row * tileSize + tileSize * 0.5;
         if (ty > maxDepth + 4) continue;
-        const fog = Math.min(0.42, (ty / maxDepth) * 0.36);
-        this.pushSprite(-worldHalf - tileSize * 0.5, ty, tileSize, tileSize, this.getFrame("tile_reef_rock", row), false, 0, 0.84, 0.9, 0.94, 1, 0, fog);
-        this.pushSprite(-worldHalf - tileSize * 1.5, ty, tileSize, tileSize, this.getFrame("tile_reef_rock", row + 1), true, 0, 0.62, 0.72, 0.78, 1, 0, fog);
-        this.pushSprite(worldHalf + tileSize * 0.5, ty, tileSize, tileSize, this.getFrame("tile_reef_rock", row + 2), true, 0, 0.84, 0.9, 0.94, 1, 0, fog);
-        this.pushSprite(worldHalf + tileSize * 1.5, ty, tileSize, tileSize, this.getFrame("tile_reef_rock", row + 3), false, 0, 0.62, 0.72, 0.78, 1, 0, fog);
+        const fog = Math.min(0.46, (ty / maxDepth) * 0.42);
+        const wallKey = ty >= 130 ? "tile_abyss_basalt" : ty >= 50 ? "tile_kelp_rock" : "tile_reef_rock";
+        this.pushSprite(-worldHalf - tileSize * 0.5, ty, tileSize, tileSize, this.getFrame(wallKey, row), false, 0, 0.82, 0.88, 0.94, 1, 0, fog);
+        this.pushSprite(-worldHalf - tileSize * 1.5, ty, tileSize, tileSize, this.getFrame(wallKey, row + 1), true, 0, 0.58, 0.68, 0.76, 1, 0, fog);
+        this.pushSprite(worldHalf + tileSize * 0.5, ty, tileSize, tileSize, this.getFrame(wallKey, row + 2), true, 0, 0.82, 0.88, 0.94, 1, 0, fog);
+        this.pushSprite(worldHalf + tileSize * 1.5, ty, tileSize, tileSize, this.getFrame(wallKey, row + 3), false, 0, 0.58, 0.68, 0.76, 1, 0, fog);
       }
 
-      // Tiled reef shelf rock obstacles + lush waving kelp fronds
+      // Sculpted cavern walls, limestone overhangs, karst pillars & waving kelp fronds
       for (let i = 0; i < obstacles.length; i++) {
         const ob = obstacles[i]!;
-        if (ob.y + ob.height < drawCamY - this.halfH - 4 || ob.y > drawCamY + this.halfH + 2) continue;
-        const fog = Math.min(0.38, (ob.y / maxDepth) * 0.32);
-        if (ob.hasKelp) {
-          this.pushSprite(ob.x + ob.width * 0.32, ob.y - 1.55, 1.35, 3.5, this.getFrame("prop_kelp_frond", kelpFrame + ob.id), false, 0, 1, 1, 1, 0.94, 0, fog);
-          this.pushSprite(ob.x + ob.width * 0.68, ob.y - 1.25, 1.15, 2.9, this.getFrame("prop_kelp_frond", kelpFrame + ob.id + 2), true, 0, 0.9, 1, 0.94, 0.88, 0, fog + 0.05);
+        if (
+          ob.y + ob.height < drawCamY - this.halfH - 4 ||
+          ob.y > drawCamY + this.halfH + 2 ||
+          ob.x + ob.width < drawCamX - this.halfW - 2 ||
+          ob.x > drawCamX + this.halfW + 2
+        ) {
+          continue;
         }
-        const cols = Math.max(1, Math.round(ob.width / 1.8));
-        const rows = Math.max(1, Math.round(ob.height / 1.8));
+        const fog = Math.min(0.42, (ob.y / maxDepth) * 0.36);
+        const obKey = ob.y >= 130 ? "tile_abyss_basalt" : ob.y >= 50 ? "tile_kelp_rock" : "tile_reef_rock";
+        const kindTint = ob.kind === "overhang" ? 0.9 : ob.kind === "pillar" ? 0.82 : 1.0;
+        if (ob.hasKelp) {
+          this.pushSprite(ob.x + ob.width * 0.35, ob.y - 1.5, 1.35, 3.4, this.getFrame("prop_kelp_frond", kelpFrame + ob.id), false, 0, 0.95, 1, 0.94, 0.92, 0, fog);
+          this.pushSprite(ob.x + ob.width * 0.72, ob.y - 1.2, 1.15, 2.8, this.getFrame("prop_kelp_frond", kelpFrame + ob.id + 2), true, 0, 0.86, 1, 0.92, 0.85, 0, fog + 0.05);
+        }
+        const cols = Math.max(1, Math.round(ob.width / 2.2));
+        const rows = Math.max(1, Math.round(ob.height / 2.1));
         const cw = ob.width / cols;
         const ch = ob.height / rows;
         for (let r = 0; r < rows; r++) {
           for (let c = 0; c < cols; c++) {
-            const shade = r === 0 ? 1.0 : 0.78;
+            const tileX = ob.x + (c + 0.5) * cw;
+            if (tileX < drawCamX - this.halfW - cw || tileX > drawCamX + this.halfW + cw) continue;
+            const shade = (r === 0 ? 1.0 : 0.78) * kindTint;
             this.pushSprite(
-              ob.x + (c + 0.5) * cw,
+              tileX,
               ob.y + (r + 0.5) * ch,
-              cw + 0.04,
-              ch + 0.04,
-              this.getFrame("tile_reef_rock", ob.id + c * 3 + r),
+              cw + 0.05,
+              ch + 0.05,
+              this.getFrame(obKey, ob.id + c * 3 + r),
               (c + r) % 2 === 1,
               0,
               shade,
               shade * 1.02,
-              shade * 1.04,
+              shade * 1.05,
               1,
               0,
               fog,
@@ -1081,6 +1122,14 @@ export class WebGL2DiverRenderer {
           gr = 0.26;
           gg = 0.96;
           gb = 1.0;
+        } else if (p.kind === "material") {
+          spriteKey = "pickup_fillet_pack";
+          pw = 1.48;
+          ph = 1.24;
+          const isCrystal = p.itemId.includes("amethyst");
+          gr = isCrystal ? 0.82 : 0.96;
+          gg = isCrystal ? 0.52 : 0.78;
+          gb = isCrystal ? 1.0 : 0.42;
         } else if (p.kind === "gold_cache") {
           spriteKey = "ui_gold_coin";
           pw = 1.15;
@@ -1111,7 +1160,17 @@ export class WebGL2DiverRenderer {
         if (Math.abs(cx - drawCamX) > this.halfW + 4.5 || Math.abs(cy - drawCamY) > this.halfH + 4.5) continue;
 
         const desc = SPECIES_RENDER_MAP[c.speciesId] ?? DEFAULT_SPECIES_DESC;
-        const isShark = c.speciesId === "crimson_saw_shark";
+        const isBoss = c.behavior === "boss";
+        const isShark =
+          isBoss ||
+          c.speciesId === "crimson_saw_shark" ||
+          c.speciesId === "thresher_shark" ||
+          c.speciesId === "abyssal_ridge_shark";
+        const isJelly =
+          c.speciesId === "glass_jelly" ||
+          c.speciesId === "sea_nettle_jelly" ||
+          c.speciesId === "comb_jelly_swarm" ||
+          c.speciesId === "boss_giant_squid";
         const rate = c.aiState === "charge" || c.aiState === "flee" ? 13 : 6.5;
         const frame = Math.floor(t * rate + c.id * 1.7);
         const fog = Math.min(0.32, (cy / maxDepth) * 0.25);
@@ -1124,32 +1183,37 @@ export class WebGL2DiverRenderer {
         if (c.aiState === "telegraph") {
           const pulse = 0.5 + 0.5 * Math.sin(t * 28.0);
           flash = -(0.35 + pulse * 0.55);
-          const shake = isShark ? 0.14 : 0.08;
+          const shake = isBoss ? 0.22 : isShark ? 0.14 : 0.08;
           jitterX = Math.sin(t * 62.0 + c.id) * shake;
           jitterY = Math.cos(t * 54.0 + c.id) * shake;
           const vLen = Math.hypot(c.vx, c.vy);
           const lx = vLen > 0.0001 ? c.vx / vLen : c.facing;
           const ly = vLen > 0.0001 ? c.vy / vLen : 0;
-          const laneLen = isShark ? 10.5 : 5.4;
-          const laneH = isShark ? 1.55 : 0.72;
+          const laneLen = isBoss ? 14.5 : isShark ? 10.5 : 5.4;
+          const laneH = isBoss ? 2.4 : isShark ? 1.55 : 0.72;
           const laneAngle = Math.atan2(ly, lx);
-          this.pushPrimQuad(cx + lx * laneLen * 0.5, cy + ly * laneLen * 0.5, laneLen, laneH, laneAngle, 1.0, 0.16, 0.22, 0.16 + pulse * 0.18, PARTICLE_SOLID);
-          this.pushSegment(cx, cy, cx + lx * laneLen, cy + ly * laneLen, isShark ? 0.14 : 0.09, 1.0, 0.36, 0.34, 0.85);
-          this.pushPrimQuad(cx, cy - desc.h * 0.68, 0.65, 0.65, 0, 1.0, 0.22, 0.24, 0.9, PARTICLE_ORB);
+          this.pushPrimQuad(cx + lx * laneLen * 0.5, cy + ly * laneLen * 0.5, laneLen, laneH, laneAngle, 1.0, 0.16, 0.22, 0.18 + pulse * 0.2, PARTICLE_SOLID);
+          this.pushSegment(cx, cy, cx + lx * laneLen, cy + ly * laneLen, isBoss ? 0.2 : isShark ? 0.14 : 0.09, 1.0, 0.36, 0.34, 0.9);
+          this.pushPrimQuad(cx, cy - desc.h * 0.58, isBoss ? 1.05 : 0.65, isBoss ? 1.05 : 0.65, 0, 1.0, 0.22, 0.24, 0.92, PARTICLE_ORB);
+        } else if (c.aiState === "stunned" && isBoss) {
+          flash = 0.28 + 0.22 * Math.sin(t * 18.0);
         } else if (c.aiState === "charge") {
           const ang = Math.atan2(c.vy, c.vx);
           rot = c.facing === 1 ? ang : ang - Math.PI;
           flash = -0.25;
         } else if (c.aiState === "carvable") {
           rot = Math.PI;
-        } else if (c.speciesId !== "glass_jelly") {
+        } else if (!isJelly) {
           const pitch = Math.max(-0.35, Math.min(0.35, c.vy * 0.065));
           rot = c.facing === 1 ? pitch : -pitch;
         }
 
-        const tr = c.shockTicks > 0 ? 0.55 : c.aiState === "carvable" ? 0.78 : 1.0;
-        const tg = c.shockTicks > 0 ? 0.96 : c.aiState === "carvable" ? 0.82 : 1.0;
-        const tb = 1.0;
+        const baseR = desc.r ?? 1.0;
+        const baseG = desc.g ?? 1.0;
+        const baseB = desc.b ?? 1.0;
+        const tr = c.shockTicks > 0 ? 0.55 : c.aiState === "carvable" ? 0.78 * baseR : baseR;
+        const tg = c.shockTicks > 0 ? 0.96 : c.aiState === "carvable" ? 0.82 * baseG : baseG;
+        const tb = c.shockTicks > 0 ? 1.0 : baseB;
         this.pushSprite(
           cx + jitterX,
           cy + jitterY,
@@ -1165,6 +1229,20 @@ export class WebGL2DiverRenderer {
           flash,
           fog,
         );
+
+        // Glowing boss weak-point target beacon & Mantis Shrimp frontal carapace glint
+        if (isBoss && c.aiState !== "carvable") {
+          const wpOffX =
+            c.speciesId === "boss_mantis_shrimp"
+              ? -c.facing * c.radius * 0.58
+              : c.facing * c.radius * (c.speciesId === "boss_wolf_eel" ? 0.52 : 0.42);
+          const wpOffY = -c.radius * 0.22;
+          const wpPulse = 0.9 + 0.22 * Math.sin(t * 9.0);
+          this.pushPrimQuad(cx + wpOffX, cy + wpOffY, c.radius * 0.85 * wpPulse, c.radius * 0.85 * wpPulse, 0, 1.0, 0.92, 0.28, 0.48, PARTICLE_ORB);
+          if (c.speciesId === "boss_mantis_shrimp" && c.aiState !== "stunned" && c.aiState !== "bite_cooldown") {
+            this.pushPrimQuad(cx + c.facing * c.radius * 0.72, cy, 0.48, c.radius * 1.45, 0, 0.56, 0.96, 1.0, 0.42, PARTICLE_SOLID);
+          }
+        }
 
         // Clean compact HP bar when injured or predator active, or golden carve indicator
         if (c.aiState === "carvable") {
@@ -1236,12 +1314,44 @@ export class WebGL2DiverRenderer {
         this.pushSprite(tipX, tipY, 0.95, 0.48, this.getFrame(tipKey, Math.floor(t * 14)), false, Math.atan2(dy, dx), 1, 1, 1, 1, 0, 0);
       }
 
-      // Firearm dart projectiles
+      // Diver dart projectiles + boss ink clouds, tentacle lashes & cavitation shockwaves
       for (let i = 0; i < dive.projectiles.length; i++) {
         const pr = dive.projectiles[i]!;
+        if (pr.owner === "creature") {
+          if (pr.kind === "net") {
+            this.pushPrimQuad(pr.x, pr.y, pr.radius * 2.5, pr.radius * 2.5, 0, 0.14, 0.04, 0.24, 0.78, PARTICLE_ORB);
+            this.pushPrimQuad(pr.x, pr.y, pr.radius * 1.45, pr.radius * 1.45, 0, 0.36, 0.12, 0.56, 0.58, PARTICLE_ORB);
+          } else if (pr.kind === "shockwave") {
+            const ang = Math.atan2(pr.vy, pr.vx);
+            this.pushPrimQuad(pr.x, pr.y, pr.radius * 2.3, pr.radius * 2.3, ang, 0.32, 0.96, 1.0, 0.72, PARTICLE_ORB);
+            this.pushPrimQuad(pr.x, pr.y, pr.radius * 1.1, pr.radius * 2.1, ang, 1.0, 0.95, 0.62, 0.88, PARTICLE_SOLID);
+          } else {
+            const ang = Math.atan2(pr.vy, pr.vx);
+            this.pushSegment(pr.x - Math.cos(ang) * 1.5, pr.y - Math.sin(ang) * 1.5, pr.x + Math.cos(ang) * 0.4, pr.y + Math.sin(ang) * 0.4, 0.34, 0.98, 0.34, 0.58, 0.88);
+          }
+          continue;
+        }
         const ang = Math.atan2(pr.vy, pr.vx);
         this.pushSegment(pr.x - Math.cos(ang) * 0.7, pr.y - Math.sin(ang) * 0.7, pr.x, pr.y, 0.14, 1.0, 0.92, 0.42, 0.7);
         this.pushSprite(pr.x, pr.y, 0.72, 0.3, this.getFrame("proj_dart", 0), false, ang, 1, 1, 1, 1, 0.35, 0);
+      }
+
+      // Automatic volumetric diver headlamp cone below 130m (Blue Hole Depths)
+      if (dive.depthMeters >= 130) {
+        const ramp = Math.min(1, (dive.depthMeters - 130) / 35);
+        const beamRange = 12.0 + ramp * 3.0;
+        const ax = Math.cos(diverAim);
+        const ay = Math.sin(diverAim);
+        const originX = diverX + ax * 0.95;
+        const originY = diverY + ay * 0.95 - 0.18;
+        for (let s = 1; s <= 7; s++) {
+          const frac = s / 7;
+          const dist = frac * beamRange;
+          const dia = 1.6 + frac * 7.8;
+          const glowAlpha = (1 - frac * 0.72) * (0.14 + ramp * 0.08);
+          this.pushPrimQuad(originX + ax * dist, originY + ay * dist, dia, dia * 0.86, diverAim, 1.0, 0.96, 0.78, glowAlpha, PARTICLE_ORB);
+        }
+        this.pushPrimQuad(originX, originY, 1.4, 1.4, 0, 1.0, 0.98, 0.86, 0.55, PARTICLE_ORB);
       }
 
       // Diver pixel-art sprite + held weapon overlay

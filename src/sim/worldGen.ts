@@ -1,8 +1,16 @@
 /**
- * Deterministic Blue Hole Shallows (0m–50m) layout generator, terrain shelves,
- * kelp anchor metadata (derived purely from layoutSeed), and BFS reachability verifier.
+ * Deterministic sculpted Blue Hole (0m–260m) layout generator covering all three
+ * depth zones:
+ *   - Shallows (0m–50m): sunlit coral sinkhole mouth, side cave pockets & limestone overhangs
+ *   - Medium Depth (50m–130m): winding twilight limestone shafts, karst arches & grottos
+ *   - Blue Hole Depths (130m–260m): abyssal basalt caverns, sea-floor ore nodes & 3 carved boss lairs
+ *
+ * All static rock geometry is derived purely from layoutSeed so DiveState remains
+ * 100% compliant with the frozen Wave 0 contract while guaranteeing zero softlocks
+ * and bidirectional swim lanes connecting surface, boss lairs, and escape pods.
  */
 import type {
+  DepthZoneId,
   DiveCreature,
   DiveCurrentZone,
   DiveEscapePod,
@@ -12,13 +20,17 @@ import type {
   MetaState,
 } from "../contracts/index.js";
 import {
-  SHALLOWS_SPECIES,
+  ALL_SPECIES,
   STARTER_FIREARM_ID,
   TUNING,
   deriveDiveStats,
+  getDepthZoneIdForMeters,
   getFirearmById,
 } from "../data/index.js";
+import { BOSS_BY_ID, encodeBossMeta } from "./boss.js";
 import { DeterministicRng, clamp, quantize } from "./prng.js";
+
+export type ObstacleKind = "wall" | "overhang" | "shelf" | "pillar" | "floor";
 
 export interface ReefObstacle {
   readonly id: number;
@@ -27,76 +39,295 @@ export interface ReefObstacle {
   readonly width: number;
   readonly height: number;
   readonly hasKelp: boolean;
+  readonly kind?: ObstacleKind;
+  readonly zoneId?: DepthZoneId;
+}
+
+export interface CircleBody {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+}
+
+export interface CavePocketSpec {
+  readonly id: string;
+  readonly side: -1 | 1;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly zoneId: DepthZoneId;
+}
+
+export const CAVE_POCKETS: readonly CavePocketSpec[] = Object.freeze([
+  { id: "shallows_west_alcove", side: -1, minY: 21, maxY: 29, zoneId: "reef_shallows" },
+  { id: "shallows_east_pod_cave", side: 1, minY: 37, maxY: 45, zoneId: "reef_shallows" },
+  { id: "medium_west_grotto", side: -1, minY: 66, maxY: 78, zoneId: "twilight_kelp" },
+  { id: "medium_east_kelp_pocket", side: 1, minY: 96, maxY: 108, zoneId: "twilight_kelp" },
+  { id: "depths_east_angler_cave", side: 1, minY: 135, maxY: 145, zoneId: "abyssal_depths" },
+  { id: "depths_west_ore_vault", side: -1, minY: 218, maxY: 229, zoneId: "abyssal_depths" },
+]);
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / Math.max(0.0001, edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function getShaftPhases(layoutSeed: number): { readonly pA: number; readonly pB: number; readonly pC: number } {
+  const s = (layoutSeed ^ 0x5a17beef) >>> 0;
+  return {
+    pA: ((s & 0xffff) / 0xffff) * Math.PI * 2,
+    pB: (((s >>> 16) & 0xffff) / 0xffff) * Math.PI * 2,
+    pC: (((Math.imul(s, 0x9e3779b1) >>> 0) & 0xffff) / 0xffff) * Math.PI * 2,
+  };
+}
+
+/** Deterministic centerline X of the primary navigable vertical Blue Hole shaft at depthY. */
+export function getShaftCenterX(depthY: number, layoutSeed: number): number {
+  if (depthY <= 50) return 0;
+  const { pA, pB } = getShaftPhases(layoutSeed);
+  const blendIn = smoothstep(50, 62, depthY);
+  const blendFloor = 1 - smoothstep(228, 240, depthY);
+  const raw = Math.sin(depthY * 0.052 + pA) * 6.8 + Math.cos(depthY * 0.104 + pB) * 2.8;
+  return quantize(clamp(raw * blendIn * blendFloor, -9.8, 9.8));
+}
+
+function computeCorridorSpan(
+  cy: number,
+  layoutSeed: number,
+  halfW: number,
+  jitterL: number,
+  jitterR: number,
+): { leftOpenX: number; rightOpenX: number; kindL: ObstacleKind; kindR: ObstacleKind } {
+  const { pC } = getShaftPhases(layoutSeed);
+  const center = getShaftCenterX(cy, layoutSeed);
+  const organicHalf = 9.4 + Math.sin(cy * 0.095 + pC) * 2.6;
+
+  let leftOpenX = center - organicHalf + jitterL;
+  let rightOpenX = center + organicHalf + jitterR;
+  let kindL: ObstacleKind = "wall";
+  let kindR: ObstacleKind = "wall";
+
+  if (cy < 12) {
+    // Sunlit flared sinkhole funnel below the dive trawler hull
+    const flare = (1 - cy / 12) * 8.5;
+    leftOpenX = Math.min(leftOpenX, -15.5 - flare);
+    rightOpenX = Math.max(rightOpenX, 15.5 + flare);
+  } else if (cy >= 16 && cy < 21) {
+    // Upper limestone overhang framing the west Shallows cave pocket
+    leftOpenX = Math.max(leftOpenX, -11.5);
+    kindL = "overhang";
+  } else if (cy >= 29 && cy < 33) {
+    leftOpenX = Math.max(leftOpenX, -11.8);
+    kindL = "shelf";
+  } else if (cy >= 33 && cy < 37) {
+    // Framing overhang lip above east Shallows escape pod alcove
+    rightOpenX = Math.min(rightOpenX, 11.8);
+    kindR = "overhang";
+  } else if (cy >= 45 && cy < 51) {
+    // Dramatic Shallows-to-Medium limestone arch transition (center remains wide open)
+    leftOpenX = Math.max(leftOpenX, -9.6);
+    rightOpenX = Math.min(rightOpenX, 9.6);
+    kindL = "overhang";
+    kindR = "overhang";
+  } else if ((cy >= 61 && cy < 66) || (cy >= 78 && cy < 82)) {
+    leftOpenX = Math.max(leftOpenX, center - 7.8);
+    kindL = cy < 66 ? "overhang" : "shelf";
+  } else if ((cy >= 91 && cy < 96) || (cy >= 108 && cy < 112)) {
+    rightOpenX = Math.min(rightOpenX, center + 7.8);
+    kindR = cy < 96 ? "overhang" : "shelf";
+  } else if (cy >= 113 && cy < 125) {
+    // Medium Depth escape sanctuary bay
+    leftOpenX = Math.min(leftOpenX, -24.5);
+    rightOpenX = Math.max(rightOpenX, 24.5);
+  } else if (cy >= 126 && cy < 133) {
+    // Abyssal threshold arch at 130m where diver headlamp automatically illuminates
+    leftOpenX = Math.max(leftOpenX, center - 7.6);
+    rightOpenX = Math.min(rightOpenX, center + 7.6);
+    kindL = "overhang";
+    kindR = "overhang";
+  } else if ((cy >= 145 && cy < 149) || (cy >= 169 && cy < 173)) {
+    // Framing overhangs above and below Giant Squid Grotto (east throat stays clear)
+    leftOpenX = Math.max(leftOpenX, -5.5);
+    rightOpenX = Math.max(rightOpenX, 14.0);
+    kindL = cy < 149 ? "overhang" : "shelf";
+  } else if (cy >= 149 && cy < 169) {
+    // Boss Lair 1 — Giant Squid Ink Grotto (west cavern)
+    leftOpenX = -28.8;
+    rightOpenX = Math.max(rightOpenX, 12.0);
+  } else if (cy >= 175 && cy < 187) {
+    // Deep cavern sanctuary & escape pod chamber between Squid and Wolf Eel
+    leftOpenX = -26.5;
+    rightOpenX = 21.5;
+  } else if ((cy >= 188 && cy < 192) || (cy >= 212 && cy < 216)) {
+    // Framing overhangs above and below Wolf Eel Fang Den (west throat stays clear)
+    leftOpenX = Math.min(leftOpenX, -14.0);
+    rightOpenX = Math.min(rightOpenX, 5.5);
+    kindR = cy < 192 ? "overhang" : "shelf";
+  } else if (cy >= 192 && cy < 212) {
+    // Boss Lair 2 — Wolf Eel Fang Den (east cavern)
+    leftOpenX = Math.min(leftOpenX, -12.0);
+    rightOpenX = 28.8;
+  } else if (cy >= 230 && cy < 234) {
+    // Grand lintel opening into the abyssal Mantis Shrimp amphitheater
+    leftOpenX = -15.5;
+    rightOpenX = 15.5;
+    kindL = "overhang";
+    kindR = "overhang";
+  } else if (cy >= 234) {
+    // Boss Lair 3 — Titan Mantis Basalt Amphitheater (sea floor 234m–260m)
+    leftOpenX = -28.8;
+    rightOpenX = 28.8;
+  }
+
+  // Carve recessed side cave pockets back toward the outer sinkhole rims
+  for (let i = 0; i < CAVE_POCKETS.length; i++) {
+    const pocket = CAVE_POCKETS[i]!;
+    if (cy >= pocket.minY && cy < pocket.maxY) {
+      if (pocket.side < 0) leftOpenX = Math.min(leftOpenX, -28.6);
+      else rightOpenX = Math.max(rightOpenX, 28.6);
+    }
+  }
+
+  // Guarantee upper Shallows central dive shaft (|x| <= 8.2m) is unconditionally wide open
+  if (cy <= 51) {
+    leftOpenX = Math.min(leftOpenX, -8.2);
+    rightOpenX = Math.max(rightOpenX, 8.2);
+  }
+
+  // Guarantee minimum generous corridor width (>= 13.4m, >8x diver diameter) at every stratum
+  const minWidth = 13.4;
+  if (rightOpenX - leftOpenX < minWidth) {
+    const mid = (leftOpenX + rightOpenX) * 0.5;
+    leftOpenX = mid - minWidth * 0.5;
+    rightOpenX = mid + minWidth * 0.5;
+  }
+
+  leftOpenX = clamp(quantize(leftOpenX), -halfW + 2.8, halfW - minWidth - 2.8);
+  rightOpenX = clamp(quantize(rightOpenX), leftOpenX + minWidth, halfW - 2.8);
+  return { leftOpenX, rightOpenX, kindL, kindR };
 }
 
 /**
- * Derive static rock shelves purely from layoutSeed so DiveState remains strictly
- * compliant with the frozen Wave 0 schema while guaranteeing reproducible geometry.
- * A central vertical shaft (|x| <= 5.5m) is always kept generously navigable.
+ * Derive continuous contoured limestone/basalt strata walls, overhangs, recessed
+ * side cave pockets, twin-lane karst arch pillars, and sea-floor terraces purely
+ * from layoutSeed.
  */
-export function getShallowsObstacles(layoutSeed: number): readonly ReefObstacle[] {
-  const rng = new DeterministicRng((layoutSeed ^ 0x5a17beef) >>> 0);
+export function getBlueHoleObstacles(layoutSeed: number): readonly ReefObstacle[] {
+  const normalizedSeed = layoutSeed >>> 0 || 0x4b524e4b;
+  const rng = new DeterministicRng((normalizedSeed ^ 0x5a17beef) >>> 0);
   const halfW = TUNING.world.halfWidthUnits;
   const maxD = TUNING.world.maxDepthMeters;
   const obstacles: ReefObstacle[] = [];
   let nextId = 1;
 
-  // Curated tiered reef shelves flanking the sunlit central shaft
-  const shelfRows: ReadonlyArray<readonly [number, number, number]> = [
-    [10, 9.5, 3.2],
-    [19, 11.0, 3.6],
-    [28, 10.5, 3.8],
-    [37, 11.5, 3.6],
-    [45, 9.0, 3.0],
-  ];
+  const bandH = 4.0;
+  let prevLeftW = 0;
+  let prevRightW = 0;
+  let prevLeftOpen = -halfW + 3.0;
+  let prevRightOpen = halfW - 3.0;
+  const minVerticalOverlap = 8.4;
 
-  for (let rowIdx = 0; rowIdx < shelfRows.length; rowIdx++) {
-    const [baseDepth, baseWidth, baseHeight] = shelfRows[rowIdx]!;
-    const jitterLeftY = quantize(rng.nextRange(-1.4, 1.4));
-    const jitterRightY = quantize(rng.nextRange(-1.4, 1.4));
-    const jitterLeftW = quantize(baseWidth + rng.nextRange(-1.8, 2.2));
-    const jitterRightW = quantize(baseWidth + rng.nextRange(-1.8, 2.2));
-    const shelfGap = rng.nextRange(1.2, 4.6);
+  for (let y = 6; y < maxD; y += bandH) {
+    const h = Math.min(bandH, maxD - y);
+    const cy = y + h * 0.5;
+    const zoneId = getDepthZoneIdForMeters(cy);
+    const jitterL = rng.nextRange(-1.7, 1.7);
+    const jitterR = rng.nextRange(-1.7, 1.7);
+    const span = computeCorridorSpan(cy, normalizedSeed, halfW, jitterL, jitterR);
 
-    // Left wall shelf protruding inward from west cliff
-    obstacles.push({
-      id: nextId++,
-      x: -halfW,
-      y: clamp(quantize(baseDepth + jitterLeftY), 5.5, maxD - baseHeight - 2.5),
-      width: clamp(jitterLeftW, 6.5, 14.5),
-      height: baseHeight,
-      hasKelp: rowIdx % 2 === 0,
-    });
+    // Guarantee consecutive horizontal strata overlap generously so vertical swim lanes never pinch
+    if (span.leftOpenX > prevRightOpen - minVerticalOverlap) {
+      span.leftOpenX = clamp(quantize(prevRightOpen - minVerticalOverlap), -halfW + 2.8, span.rightOpenX - 13.4);
+    }
+    if (span.rightOpenX < prevLeftOpen + minVerticalOverlap) {
+      span.rightOpenX = clamp(quantize(prevLeftOpen + minVerticalOverlap), span.leftOpenX + 13.4, halfW - 2.8);
+    }
 
-    // Right wall shelf protruding inward from east cliff
-    const rw = clamp(jitterRightW, 6.5, 14.5);
-    obstacles.push({
-      id: nextId++,
-      x: quantize(halfW - rw),
-      y: clamp(quantize(baseDepth + jitterRightY), 5.5, maxD - baseHeight - 2.5),
-      width: rw,
-      height: baseHeight,
-      hasKelp: rowIdx % 2 === 1,
-    });
+    const leftW = quantize(span.leftOpenX - -halfW);
+    const rightW = quantize(halfW - span.rightOpenX);
+    const canGrowKelp = zoneId !== "abyssal_depths";
 
-    // Mid-basin floating coral outcroppings strictly offset from the open central lane
-    if (rowIdx === 1 || rowIdx === 3) {
-      const side: -1 | 1 = (rowIdx === 1 ? 1 : -1) * rng.nextSign() as -1 | 1;
-      const w = quantize(rng.nextRange(4.8, 6.4));
-      const h = 2.6;
-      const cx = side * (8.8 + shelfGap);
+    if (leftW >= 1.2) {
       obstacles.push({
         id: nextId++,
-        x: clamp(quantize(cx - w * 0.5), -halfW + 15.5, halfW - 15.5 - w),
-        y: quantize(baseDepth + rng.nextRange(-0.9, 1.1)),
-        width: w,
-        height: h,
-        hasKelp: true,
+        x: -halfW,
+        y: quantize(y),
+        width: leftW,
+        height: quantize(h),
+        hasKelp: canGrowKelp && leftW - prevLeftW >= 1.6,
+        kind: span.kindL,
+        zoneId,
       });
     }
+    if (rightW >= 1.2) {
+      obstacles.push({
+        id: nextId++,
+        x: span.rightOpenX,
+        y: quantize(y),
+        width: rightW,
+        height: quantize(h),
+        hasKelp: canGrowKelp && rightW - prevRightW >= 1.6,
+        kind: span.kindR,
+        zoneId,
+      });
+    }
+
+    // Twin-lane karst pillars only inside broad deep chambers to create forked swim routes
+    const isPillarDepth = (cy >= 84 && cy < 89) || (cy >= 117 && cy < 122);
+    if (isPillarDepth && span.rightOpenX - span.leftOpenX >= 22.0) {
+      const pillarW = quantize(rng.nextRange(3.2, 4.0));
+      const midX = quantize((span.leftOpenX + span.rightOpenX) * 0.5 + rng.nextRange(-1.6, 1.6));
+      obstacles.push({
+        id: nextId++,
+        x: quantize(midX - pillarW * 0.5),
+        y: quantize(y),
+        width: pillarW,
+        height: quantize(h),
+        hasKelp: zoneId !== "abyssal_depths",
+        kind: "pillar",
+        zoneId,
+      });
+    }
+
+    prevLeftW = leftW;
+    prevRightW = rightW;
+    prevLeftOpen = span.leftOpenX;
+    prevRightOpen = span.rightOpenX;
   }
 
+  // Basalt sea-floor terrace ledges flanking the abyssal amphitheater bottom
+  const terraceL = quantize(rng.nextRange(6.2, 8.4));
+  const terraceR = quantize(rng.nextRange(6.2, 8.4));
+  obstacles.push(
+    {
+      id: nextId++,
+      x: -halfW + 3.0,
+      y: maxD - 3.6,
+      width: terraceL,
+      height: 3.6,
+      hasKelp: false,
+      kind: "floor",
+      zoneId: "abyssal_depths",
+    },
+    {
+      id: nextId++,
+      x: quantize(halfW - 3.0 - terraceR),
+      y: maxD - 3.6,
+      width: terraceR,
+      height: 3.6,
+      hasKelp: false,
+      kind: "floor",
+      zoneId: "abyssal_depths",
+    },
+  );
+
   return obstacles;
+}
+
+/** Backwards-compatible alias retained for GameApp and Slice 2 callers. */
+export function getShallowsObstacles(layoutSeed: number): readonly ReefObstacle[] {
+  return getBlueHoleObstacles(layoutSeed);
 }
 
 export function pointHitsObstacle(
@@ -119,6 +350,69 @@ export function pointHitsObstacle(
   return false;
 }
 
+export function resolveCircleObstacles(
+  body: CircleBody,
+  obstacles: readonly ReefObstacle[],
+  halfW: number,
+  maxD: number,
+): boolean {
+  let hit = false;
+  if (body.x - body.radius < -halfW) {
+    body.x = -halfW + body.radius;
+    if (body.vx < 0) body.vx = 0;
+    hit = true;
+  } else if (body.x + body.radius > halfW) {
+    body.x = halfW - body.radius;
+    if (body.vx > 0) body.vx = 0;
+    hit = true;
+  }
+  if (body.y < 0.25) {
+    body.y = 0.25;
+    if (body.vy < 0) body.vy = 0;
+    hit = true;
+  } else if (body.y + body.radius > maxD) {
+    body.y = maxD - body.radius;
+    if (body.vy > 0) body.vy = 0;
+    hit = true;
+  }
+
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i]!;
+    const closestX = clamp(body.x, o.x, o.x + o.width);
+    const closestY = clamp(body.y, o.y, o.y + o.height);
+    const dx = body.x - closestX;
+    const dy = body.y - closestY;
+    const distSq = dx * dx + dy * dy;
+    if (distSq < body.radius * body.radius) {
+      hit = true;
+      if (distSq > 0.000001) {
+        const dist = Math.sqrt(distSq);
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const push = body.radius - dist;
+        body.x += nx * push;
+        body.y += ny * push;
+        const vn = body.vx * nx + body.vy * ny;
+        if (vn < 0) {
+          body.vx -= vn * nx;
+          body.vy -= vn * ny;
+        }
+      } else {
+        const leftPen = Math.abs(body.x - o.x);
+        const rightPen = Math.abs(o.x + o.width - body.x);
+        const topPen = Math.abs(body.y - o.y);
+        const botPen = Math.abs(o.y + o.height - body.y);
+        const minPen = Math.min(leftPen, rightPen, topPen, botPen);
+        if (minPen === topPen) body.y = o.y - body.radius;
+        else if (minPen === botPen) body.y = o.y + o.height + body.radius;
+        else if (minPen === leftPen) body.x = o.x - body.radius;
+        else body.x = o.x + o.width + body.radius;
+      }
+    }
+  }
+  return hit;
+}
+
 export function findClearPoint(
   rng: DeterministicRng,
   minX: number,
@@ -130,11 +424,21 @@ export function findClearPoint(
   fallbackX: number,
   fallbackY: number,
 ): { x: number; y: number } {
-  for (let attempt = 0; attempt < 40; attempt++) {
+  for (let attempt = 0; attempt < 48; attempt++) {
     const x = quantize(rng.nextRange(minX, maxX));
     const y = quantize(rng.nextRange(minY, maxY));
     if (!pointHitsObstacle(x, y, padding, obstacles)) {
       return { x, y };
+    }
+  }
+  // Sweep horizontally outward from fallbackX in small steps if default point touches a pillar
+  for (let offset = 0; offset <= 16; offset += 1.5) {
+    for (const sign of [1, -1] as const) {
+      const cx = clamp(quantize(fallbackX + sign * offset), -27.5, 27.5);
+      const cy = quantize(fallbackY);
+      if (!pointHitsObstacle(cx, cy, padding, obstacles)) {
+        return { x: cx, y: cy };
+      }
     }
   }
   return { x: quantize(fallbackX), y: quantize(fallbackY) };
@@ -146,35 +450,81 @@ export function createDiveState(meta: MetaState, layoutSeed: number, _day: numbe
   const stats = deriveDiveStats(meta.gear);
   const halfW = TUNING.world.halfWidthUnits;
   const maxD = TUNING.world.maxDepthMeters;
-  const obstacles = getShallowsObstacles(normalizedSeed);
+  const obstacles = getBlueHoleObstacles(normalizedSeed);
 
   let nextEntityId = 1;
   const creatures: DiveCreature[] = [];
 
-  for (const spec of SHALLOWS_SPECIES) {
+  for (const spec of ALL_SPECIES) {
+    if (spec.isBoss) {
+      const bossDef = BOSS_BY_ID.get(spec.id);
+      const anchorX = bossDef?.lairAnchorX ?? 0;
+      const anchorY = bossDef?.lairAnchorY ?? (spec.minDepthMeters + spec.maxDepthMeters) * 0.5;
+      const pos = findClearPoint(
+        rng,
+        anchorX - 2.2,
+        anchorX + 2.2,
+        anchorY - 1.4,
+        anchorY + 1.4,
+        spec.radius + 0.8,
+        obstacles,
+        anchorX,
+        anchorY,
+      );
+      const facing: 1 | -1 = anchorX < 0 ? 1 : -1;
+      creatures.push({
+        id: nextEntityId++,
+        speciesId: spec.id,
+        x: pos.x,
+        y: pos.y,
+        vx: 0,
+        vy: 0,
+        facing,
+        radius: spec.radius,
+        hp: spec.maxHp,
+        maxHp: spec.maxHp,
+        behavior: "boss",
+        aiState: "patrol",
+        stateTicks: 0,
+        aggroTargetActive: false,
+        sleepGauge: encodeBossMeta(1, 0),
+        sleepMaxGauge: spec.sleepMaxGauge,
+        stunTicks: 0,
+        shockTicks: 0,
+        carvesRemaining: spec.carvableCount,
+        potentialStar: 3,
+        patrolOriginX: anchorX,
+        patrolOriginY: anchorY,
+        weightKg: spec.weightKg,
+      });
+      continue;
+    }
+
     let remaining = spec.spawnCount;
     while (remaining > 0) {
       const groupCount = Math.min(remaining, spec.schoolSize);
-      const anchorMinX = spec.isApexPredator ? -10 : -halfW + 4.5;
-      const anchorMaxX = spec.isApexPredator ? 10 : halfW - 4.5;
+      const midY = (spec.minDepthMeters + spec.maxDepthMeters) * 0.5;
+      const shaftX = getShaftCenterX(midY, normalizedSeed);
+      const anchorMinX = spec.isApexPredator ? clamp(shaftX - 9, -halfW + 5, halfW - 5) : -halfW + 4.2;
+      const anchorMaxX = spec.isApexPredator ? clamp(shaftX + 9, -halfW + 5, halfW - 5) : halfW - 4.2;
       const anchor = findClearPoint(
         rng,
         anchorMinX,
         anchorMaxX,
         spec.minDepthMeters,
         spec.maxDepthMeters,
-        spec.radius + 1.0,
+        spec.radius + 0.9,
         obstacles,
-        0,
-        (spec.minDepthMeters + spec.maxDepthMeters) * 0.5,
+        shaftX,
+        midY,
       );
       const facing = rng.nextSign();
 
       for (let i = 0; i < groupCount; i++) {
         const offsetX = groupCount === 1 ? 0 : rng.nextRange(-2.6, 2.6);
-        const offsetY = groupCount === 1 ? 0 : rng.nextRange(-1.3, 1.3);
+        const offsetY = groupCount === 1 ? 0 : rng.nextRange(-1.5, 1.5);
         const rawX = clamp(quantize(anchor.x + offsetX), -halfW + spec.radius + 1, halfW - spec.radius - 1);
-        const rawY = clamp(quantize(anchor.y + offsetY), 2.2, maxD - spec.radius - 1.2);
+        const rawY = clamp(quantize(anchor.y + offsetY), 2.2, maxD - spec.radius - 1.4);
         const pos = pointHitsObstacle(rawX, rawY, spec.radius + 0.4, obstacles) ? anchor : { x: rawX, y: rawY };
         const weightVariance = rng.nextRange(0.88, 1.18);
 
@@ -208,86 +558,155 @@ export function createDiveState(meta: MetaState, layoutSeed: number, _day: numbe
     }
   }
 
-  // Oxygen refill clams spaced reliably from upper to deep Shallows
-  const clamBands: ReadonlyArray<readonly [number, number, number]> = [
-    [-16, -6, 13],
-    [6, 17, 23],
-    [-17, -6, 34],
-    [5, 16, 45],
+  // Oxygen refill clams, shell tanks, and abyssal bubble vents across all 3 depth zones
+  const oxygenSpecs: ReadonlyArray<readonly [DiveOxygenNode["kind"], number, number, number, number]> = [
+    // Shallows (0–50m)
+    ["clam", -14, -5, 13, 48],
+    ["clam", -25, -15, 25, 48],
+    ["clam", -12, 12, 34, 60],
+    ["clam", 5, 22, 43, 60],
+    // Medium Depth (50–130m)
+    ["clam", -14, 14, 60, 68],
+    ["shell_tank", -26, -15, 72, 74],
+    ["clam", -14, 14, 88, 72],
+    ["shell_tank", 15, 26, 102, 78],
+    ["bubble_vent", -18, 18, 119, 82],
+    // Blue Hole Depths (130–260m), including staging vents near each boss lair
+    ["bubble_vent", -12, 14, 138, 86],
+    ["shell_tank", 4, 13, 157, 90],
+    ["bubble_vent", -18, 14, 179, 95],
+    ["shell_tank", -13, -4, 200, 95],
+    ["bubble_vent", -24, -12, 223, 98],
+    ["bubble_vent", -16, 16, 236, 105],
   ];
-  const oxygenNodes: DiveOxygenNode[] = clamBands.map(([minX, maxX, depthY], idx) => {
-    const pos = findClearPoint(rng, minX, maxX, depthY - 1.6, depthY + 1.6, 1.4, obstacles, idx % 2 === 0 ? -3.5 : 3.5, depthY);
+  const oxygenNodes: DiveOxygenNode[] = oxygenSpecs.map(([kind, minX, maxX, depthY, refillAmount]) => {
+    const pos = findClearPoint(
+      rng,
+      minX,
+      maxX,
+      depthY - 1.5,
+      depthY + 1.5,
+      1.35,
+      obstacles,
+      getShaftCenterX(depthY, normalizedSeed),
+      depthY,
+    );
     return {
       id: nextEntityId++,
-      kind: "clam",
+      kind,
       x: pos.x,
       y: pos.y,
-      refillAmount: idx >= 2 ? 60 : 48,
+      refillAmount,
       cooldownTicks: 0,
     };
   });
 
-  // Escape pod anchored near the lower Shallows extraction point
-  const podSide = rng.nextSign();
-  const podPos = findClearPoint(
-    rng,
-    podSide > 0 ? 7 : -15,
-    podSide > 0 ? 15 : -7,
-    37,
-    41,
-    1.8,
-    obstacles,
-    podSide * 3.5,
-    39,
-  );
-  const escapePods: DiveEscapePod[] = [
-    {
+  // Three extraction escape pods: one anchored inside each major depth zone
+  const podTargets: ReadonlyArray<readonly [number, number, number, number]> = [
+    [13, 24, 39, 43],     // Shallows east side cave pocket
+    [-22, -11, 117, 122], // Medium Depth sanctuary bay
+    [-22, -10, 179, 184], // Blue Hole Depths central sanctuary (between Squid & Wolf Eel)
+  ];
+  const escapePods: DiveEscapePod[] = podTargets.map(([minX, maxX, minY, maxY]) => {
+    const midY = (minY + maxY) * 0.5;
+    const pos = findClearPoint(
+      rng,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      1.8,
+      obstacles,
+      getShaftCenterX(midY, normalizedSeed),
+      midY,
+    );
+    return {
       id: nextEntityId++,
-      x: podPos.x,
-      y: podPos.y,
+      x: pos.x,
+      y: pos.y,
       activated: false,
       holdProgressSec: 0,
-    },
+    };
+  });
+
+  // Supplies, cave-pocket treasures, and sea-floor ore/salvage nodes
+  const pickupSpecs: ReadonlyArray<
+    readonly [DivePickup["kind"], string, number, number, number, number, number]
+  > = [
+    // Shallows supplies & limestone ore
+    ["ammo_box", "ammo_pack", 10, -11, 11, 15, 19],
+    ["harpoon_tip", "shock", 1, -26, -15, 22, 27],
+    ["weapon_crate", "coral_carbine", 35, -10, 10, 27, 32],
+    ["o2_tank", "o2_reserve", 42, -11, 11, 31, 36],
+    ["gold_cache", "sunken_coins", 25, -25, -14, 24, 28],
+    ["material", "copper_ore", 28, 12, 24, 41, 44.5],
+    ["gold_cache", "reef_relic_coins", 45, -7, 7, 45.5, 48.5],
+    // Medium Depth side-cave ore veins, salvage & restock crates
+    ["material", "iron_ore", 42, -26, -16, 68, 76],
+    ["ammo_box", "ammo_pack", 14, -12, 12, 74, 82],
+    ["material", "silver_ore", 56, 16, 26, 98, 106],
+    ["o2_tank", "o2_reserve", 65, -16, 16, 114, 122],
+    ["material", "sunken_hull_salvage", 72, 12, 24, 115, 123],
+    // Blue Hole Depths ore vaults, pre-boss restocks & abyssal sea-floor salvage nodes
+    ["material", "silver_ore", 64, 16, 26, 137, 143],
+    ["ammo_box", "ammo_pack", 18, 2, 12, 153, 163],
+    ["o2_tank", "o2_reserve", 80, -10, 16, 177, 185],
+    ["ammo_box", "ammo_pack", 18, -12, -2, 196, 206],
+    ["material", "amethyst_crystal", 95, -26, -16, 220, 227],
+    ["material", "titanium_ore", 110, -21, -8, 252.5, 257.2],
+    ["material", "abyssal_relic_salvage", 145, -6, 6, 253.0, 257.4],
+    ["material", "amethyst_crystal", 120, 8, 21, 252.5, 257.2],
+    ["gold_cache", "abyssal_coins", 130, -18, 18, 249, 255.5],
   ];
 
-  // Pickups: ammo crate, salvage/weapon crate, spare O2 canister, shock harpoon tip, gold caches
-  const ammoPos = findClearPoint(rng, -13, 13, 15, 20, 1.2, obstacles, -2.5, 17.5);
-  const shockPos = findClearPoint(rng, -15, 15, 21, 26, 1.2, obstacles, 3.0, 23.5);
-  const weaponPos = findClearPoint(rng, -14, 14, 27, 32, 1.3, obstacles, -2.0, 29.5);
-  const o2TankPos = findClearPoint(rng, -18, 18, 30, 36, 1.2, obstacles, 2.5, 33.0);
-  const goldShallowPos = findClearPoint(rng, -20, 20, 24, 34, 1.1, obstacles, -3.5, 29.0);
-  const goldDeepPos = findClearPoint(rng, -14, 14, 44, 48.2, 1.1, obstacles, 0, 46.8);
-
-  const pickups: DivePickup[] = [
-    { id: nextEntityId++, kind: "ammo_box", itemId: "ammo_pack", amount: 10, x: ammoPos.x, y: ammoPos.y, collected: false },
-    { id: nextEntityId++, kind: "harpoon_tip", itemId: "shock", amount: 1, x: shockPos.x, y: shockPos.y, collected: false },
-    { id: nextEntityId++, kind: "weapon_crate", itemId: "coral_carbine", amount: 35, x: weaponPos.x, y: weaponPos.y, collected: false },
-    { id: nextEntityId++, kind: "o2_tank", itemId: "o2_reserve", amount: 42, x: o2TankPos.x, y: o2TankPos.y, collected: false },
-    { id: nextEntityId++, kind: "gold_cache", itemId: "sunken_coins", amount: 25, x: goldShallowPos.x, y: goldShallowPos.y, collected: false },
-    { id: nextEntityId++, kind: "gold_cache", itemId: "reef_relic_coins", amount: 45, x: goldDeepPos.x, y: goldDeepPos.y, collected: false },
-  ];
-
-  // Subtle horizontal tide currents for underwater traversal texture
-  const currentZones: DiveCurrentZone[] = [
-    {
+  const pickups: DivePickup[] = pickupSpecs.map(([kind, itemId, amount, minX, maxX, minY, maxY]) => {
+    const midY = (minY + maxY) * 0.5;
+    const pos = findClearPoint(
+      rng,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      1.15,
+      obstacles,
+      getShaftCenterX(midY, normalizedSeed),
+      midY,
+    );
+    return {
       id: nextEntityId++,
-      x: -18,
-      y: 14,
-      width: 24,
-      height: 3.4,
-      forceX: quantize(rng.nextSign() * 3.1),
-      forceY: 0,
-    },
-    {
-      id: nextEntityId++,
-      x: -6,
-      y: 33,
-      width: 26,
-      height: 3.8,
-      forceX: quantize(rng.nextSign() * 3.6),
-      forceY: -0.35,
-    },
+      kind,
+      itemId,
+      amount,
+      x: pos.x,
+      y: pos.y,
+      collected: false,
+    };
+  });
+
+  // Underwater currents (always capped below overweight swim speed so ascent is never softlocked)
+  const currentSpecs: ReadonlyArray<readonly [number, number, number, number]> = [
+    [14, 18, 3.4, 2.8],
+    [33, 20, 3.6, 3.1],
+    [64, 20, 4.0, 3.5],
+    [94, 22, 4.2, 3.7],
+    [118, 24, 4.0, 3.2],
+    [144, 20, 4.0, 3.8],
+    [179, 24, 4.4, 3.6],
+    [220, 20, 4.0, 3.9],
   ];
+  const currentZones: DiveCurrentZone[] = currentSpecs.map(([y, width, height, mag], idx) => {
+    const cx = getShaftCenterX(y + height * 0.5, normalizedSeed);
+    const dir = (idx % 2 === 0 ? 1 : -1) * rng.nextSign();
+    return {
+      id: nextEntityId++,
+      x: clamp(quantize(cx - width * 0.5), -halfW + 3, halfW - 3 - width),
+      y,
+      width,
+      height,
+      forceX: quantize(dir * mag),
+      forceY: idx === 4 || idx === 6 ? -0.95 : idx % 3 === 1 ? -0.35 : 0.2,
+    };
+  });
 
   const firearmId = meta.gear.equippedFirearmId ?? STARTER_FIREARM_ID;
   const firearmDef = getFirearmById(firearmId);
@@ -367,18 +786,27 @@ export function createDiveState(meta: MetaState, layoutSeed: number, _day: numbe
   };
 }
 
+export interface ReachabilityReport {
+  readonly ok: boolean;
+  readonly reason?: string;
+  readonly visitedCells: number;
+  readonly maxReachableDepthMeters: number;
+  readonly reachableEscapePods: number;
+  readonly reachableBosses: number;
+}
+
 /**
- * Pure grid BFS verifying diver swim reachability from the surface spawn (0, 1.5)
- * down to the seabed (y >= 48m) and every oxygen node, pickup, and escape pod.
+ * Pure undirected grid BFS verifying guaranteed bidirectional diver swim lanes
+ * connecting surface spawn (0, 1.5), the abyssal seabed (>= 254m), every oxygen
+ * node, every ore/salvage & supply pickup, every escape pod, and all 3 boss lairs.
  */
-export function verifyShallowsReachability(
-  dive: DiveState,
-): { ok: boolean; reason?: string; visitedCells: number } {
+export function verifyBlueHoleReachability(dive: DiveState): ReachabilityReport {
   const cellSize = 1.5;
-  const halfW = TUNING.world.halfWidthUnits;
-  const cols = Math.floor(TUNING.world.widthUnits / cellSize);
-  const rows = Math.floor(TUNING.world.maxDepthMeters / cellSize);
-  const obstacles = getShallowsObstacles(dive.layoutSeed);
+  const halfW = dive.worldWidthUnits * 0.5;
+  const maxD = dive.worldMaxDepthMeters;
+  const cols = Math.floor(dive.worldWidthUnits / cellSize);
+  const rows = Math.floor(maxD / cellSize);
+  const obstacles = getBlueHoleObstacles(dive.layoutSeed);
   const pad = TUNING.diver.radius * 0.9;
 
   const toCol = (x: number) => clamp(Math.floor((x + halfW) / cellSize), 0, cols - 1);
@@ -399,12 +827,13 @@ export function verifyShallowsReachability(
   queueRow.push(sr);
 
   let head = 0;
-  let reachedSeabed = false;
+  let maxReachableDepthMeters = (sr + 0.5) * cellSize;
   while (head < queueCol.length) {
     const c = queueCol[head]!;
     const r = queueRow[head]!;
     head++;
-    if ((r + 0.5) * cellSize >= 47.5) reachedSeabed = true;
+    const depthY = (r + 0.5) * cellSize;
+    if (depthY > maxReachableDepthMeters) maxReachableDepthMeters = depthY;
     const neighbors: ReadonlyArray<readonly [number, number]> = [
       [c + 1, r],
       [c - 1, r],
@@ -421,11 +850,11 @@ export function verifyShallowsReachability(
     }
   }
 
-  const hasReachedNear = (wx: number, wy: number) => {
+  const hasReachedNear = (wx: number, wy: number, span = 1) => {
     const tc = toCol(wx);
     const tr = toRow(wy);
-    for (let dr = -1; dr <= 1; dr++) {
-      for (let dc = -1; dc <= 1; dc++) {
+    for (let dr = -span; dr <= span; dr++) {
+      for (let dc = -span; dc <= span; dc++) {
         const nc = tc + dc;
         const nr = tr + dr;
         if (nc >= 0 && nc < cols && nr >= 0 && nr < rows && visited[nr * cols + nc] === 1) {
@@ -436,23 +865,81 @@ export function verifyShallowsReachability(
     return false;
   };
 
-  if (!reachedSeabed) {
-    return { ok: false, reason: "Seabed (>=47.5m) unreachable from surface spawn", visitedCells: head };
+  const requiredFloor = Math.max(47.5, maxD - 6);
+  let reachableEscapePods = 0;
+  for (const pod of dive.escapePods) {
+    if (hasReachedNear(pod.x, pod.y)) reachableEscapePods += 1;
+  }
+  let reachableBosses = 0;
+  const bosses = dive.creatures.filter((c) => c.behavior === "boss");
+  for (const boss of bosses) {
+    if (hasReachedNear(boss.x, boss.y, 2)) reachableBosses += 1;
+  }
+
+  if (maxReachableDepthMeters < requiredFloor) {
+    return {
+      ok: false,
+      reason: `Seabed (>=${requiredFloor}m) unreachable from surface spawn (reached ${maxReachableDepthMeters.toFixed(1)}m)`,
+      visitedCells: head,
+      maxReachableDepthMeters,
+      reachableEscapePods,
+      reachableBosses,
+    };
   }
   for (const node of dive.oxygenNodes) {
     if (!hasReachedNear(node.x, node.y)) {
-      return { ok: false, reason: `Oxygen node #${node.id} unreachable`, visitedCells: head };
+      return {
+        ok: false,
+        reason: `Oxygen node #${node.id} at (${node.x}, ${node.y}) unreachable`,
+        visitedCells: head,
+        maxReachableDepthMeters,
+        reachableEscapePods,
+        reachableBosses,
+      };
     }
   }
-  for (const pod of dive.escapePods) {
-    if (!hasReachedNear(pod.x, pod.y)) {
-      return { ok: false, reason: `Escape pod #${pod.id} unreachable`, visitedCells: head };
-    }
+  if (reachableEscapePods !== dive.escapePods.length) {
+    return {
+      ok: false,
+      reason: `Only ${reachableEscapePods}/${dive.escapePods.length} escape pods reachable`,
+      visitedCells: head,
+      maxReachableDepthMeters,
+      reachableEscapePods,
+      reachableBosses,
+    };
   }
   for (const pickup of dive.pickups) {
     if (!hasReachedNear(pickup.x, pickup.y)) {
-      return { ok: false, reason: `Pickup ${pickup.kind} #${pickup.id} unreachable`, visitedCells: head };
+      return {
+        ok: false,
+        reason: `Pickup ${pickup.kind}:${pickup.itemId} #${pickup.id} at (${pickup.x}, ${pickup.y}) unreachable`,
+        visitedCells: head,
+        maxReachableDepthMeters,
+        reachableEscapePods,
+        reachableBosses,
+      };
     }
   }
-  return { ok: true, visitedCells: head };
+  if (reachableBosses !== bosses.length) {
+    return {
+      ok: false,
+      reason: `Only ${reachableBosses}/${bosses.length} boss lairs reachable`,
+      visitedCells: head,
+      maxReachableDepthMeters,
+      reachableEscapePods,
+      reachableBosses,
+    };
+  }
+  return {
+    ok: true,
+    visitedCells: head,
+    maxReachableDepthMeters: quantize(maxReachableDepthMeters),
+    reachableEscapePods,
+    reachableBosses,
+  };
+}
+
+/** Backwards-compatible alias retained for Slice 2 tests and verify-sim. */
+export function verifyShallowsReachability(dive: DiveState): ReachabilityReport {
+  return verifyBlueHoleReachability(dive);
 }

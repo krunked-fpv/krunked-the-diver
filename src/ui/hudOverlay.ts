@@ -19,13 +19,13 @@ import {
 } from "../contracts/index.js";
 import type { PackLoadReport } from "../assets/packLoader.js";
 import {
+  ALL_SPECIES,
   COOKSTA_RANK_PERKS,
   GEAR_UPGRADE_TRACKS,
   HARPOON_TIP_DEFS,
   MAX_HALL_STAFF,
   MAX_KITCHEN_STAFF,
   RECRUIT_AD_TIERS,
-  SHALLOWS_SPECIES,
   SPECIAL_EVENT_NIGHTS,
   SUSHI_RECIPES,
   SUSHI_STAFF_CATALOG,
@@ -38,6 +38,7 @@ import {
   computeTotalActiveStaffWages,
   getBlueprintCount,
   getCookstaRankPerk,
+  getDepthZoneById,
   getEffectiveMenuRecipePrice,
   getEquippedHarpoonTip,
   getFirearmById,
@@ -49,6 +50,7 @@ import {
   getNextGearTier,
   getNextHarpoonTipTierSpec,
   getNextWeaponTierSpec,
+  getOreSalvageLabel,
   getOwnedWeaponTier,
   getRankIndex,
   getRecipeById,
@@ -62,13 +64,20 @@ import {
   getStaffDailyWage,
   getStaffTrainCostGold,
   getWeaponTierSpec,
+  isHeadlampActiveAtDepth,
 } from "../data/index.js";
 import {
   buildRecommendedMenuPlan,
   computeServiceCombo,
+  countPantryFillets,
   describeSushiContextPrompt,
+  getActiveBossHud,
+  getBossDefinition,
+  getBossTrophyDefinition,
   getDiveCarriedGold,
   getRecipeLevel,
+  getStoredBossTrophies,
+  getStoredMaterials,
   getTotalMenuServings,
 } from "../sim/index.js";
 
@@ -134,6 +143,7 @@ export class HudOverlay {
   private latestSettings: RenderSettings | null = null;
   private lastSignature = "";
   private lastDebugText = "";
+  private zoneBannerUntilMs = 0;
   private readonly toasts: ToastEntry[] = [];
 
   constructor(root: HTMLElement, callbacks: HudCallbacks, devMode: boolean) {
@@ -260,14 +270,25 @@ export class HudOverlay {
 
   ingestEvents(events: readonly SimEvent[]): void {
     for (const ev of events) {
-      if (ev.type === "creature_captured") {
+      if (ev.type === "zone_changed") {
+        const z = getDepthZoneById(ev.zone);
+        this.zoneBannerUntilMs = performance.now() + 3400;
+        this.pushToast(
+          `${z.name} (${z.minDepthMeters}–${z.maxDepthMeters}m)${z.headlampAutoOn ? " · Headlamp ON" : ""}`,
+          3200,
+        );
+      } else if (ev.type === "creature_captured") {
         const name = getSpeciesById(ev.speciesId)?.name ?? capitalize(ev.speciesId);
         this.pushToast(`${formatStars(ev.starRank)} ${name} · ${ev.weightKg.toFixed(1)} kg`);
       } else if (ev.type === "pickup_collected") {
-        if (ev.kind === "ammo_box") this.pushToast(`Ammo Crate +${ev.amount} darts`);
+        const trophy = getBossTrophyDefinition(ev.itemId);
+        const oreLabel = getOreSalvageLabel(ev.itemId);
+        if (trophy) this.pushToast(`★ BOSS TROPHY: ${trophy.trophyName} (+${ev.amount}g)`, 4200);
+        else if (ev.kind === "ammo_box") this.pushToast(`Ammo Crate +${ev.amount} darts`);
         else if (ev.kind === "weapon_crate") this.pushToast(`Salvage Chest! ${getFirearmById(ev.itemId).name} +${ev.amount}g`);
         else if (ev.kind === "harpoon_tip") this.pushToast("Harpoon Tip: SHOCK installed!");
         else if (ev.kind === "o2_tank") this.pushToast(`Spare Tank +${ev.amount} O2`);
+        else if (ev.kind === "material") this.pushToast(`${oreLabel ?? capitalize(ev.itemId)} · +${ev.amount}g`);
         else if (ev.kind === "gold_cache") this.pushToast(`Sunken Coins +${ev.amount}g`);
       } else if (ev.type === "oxygen_refilled") {
         this.pushToast(`O2 Refilled +${Math.round(ev.amount)}`);
@@ -695,6 +716,8 @@ export class HudOverlay {
 
     const d = state.dive;
     const su = state.sushi;
+    const activeBoss = state.phase === "dive" && d ? getActiveBossHud(d) : null;
+    const zoneBannerFlash = now < this.zoneBannerUntilMs ? 1 : 0;
     const sig =
       state.phase === "dive" && d
         ? [
@@ -703,6 +726,9 @@ export class HudOverlay {
             Math.round(d.diver.oxygen),
             d.diver.maxOxygen,
             d.depthMeters.toFixed(1),
+            d.currentZone,
+            zoneBannerFlash,
+            isHeadlampActiveAtDepth(d.depthMeters) ? 1 : 0,
             d.diver.pressureTier,
             d.diver.warningLevel,
             d.diver.weightKg.toFixed(1),
@@ -716,8 +742,9 @@ export class HudOverlay {
             getDiveCarriedGold(d),
             Math.round(d.diver.surfaceHoldSec * 10),
             d.escapePods.some((p) => Math.hypot(d.diver.x - p.x, d.diver.y - p.y) <= TUNING.world.escapePodInteractRadius) ? 1 : 0,
-            d.creatures.some((c) => c.speciesId === "crimson_saw_shark" && c.aiState === "telegraph") ? 1 : 0,
+            d.creatures.find((c) => c.aiState === "telegraph" && (c.behavior === "boss" || c.speciesId === "crimson_saw_shark" || c.speciesId === "thresher_shark" || c.speciesId === "abyssal_ridge_shark"))?.speciesId ?? "",
             d.creatures.some((c) => c.aiState === "carvable" && Math.hypot(d.diver.x - c.x, d.diver.y - c.y) <= TUNING.world.carveInteractRadius + c.radius) ? 1 : 0,
+            activeBoss ? `${activeBoss.id}:${activeBoss.hp}:${activeBoss.phase}:${activeBoss.aiState}:${activeBoss.attackKind}` : "",
             activeToastCount,
             settings.showFpsOverlay ? measuredFps : 0,
             settings.targetFps,
@@ -823,9 +850,9 @@ export class HudOverlay {
       this.layerEl.innerHTML = `
         <div class="kd-center" style="height:100%;">
           <div class="kd-panel kd-title-card">
-            <div class="kd-kicker">Blue Hole Expedition · 0m–50m</div>
+            <div class="kd-kicker">Blue Hole Expedition · 0m–260m</div>
             <h1 class="kd-logo">KRUNKED<br/>THE DIVER</h1>
-            <p class="kd-sub">Spearfish the sunlit Shallows, outmaneuver the Crimson Saw Shark, and upgrade your iDiver rig on deck.</p>
+            <p class="kd-sub">Descend from the sunlit Shallows through twilight limestone shafts into pitch-dark Depths caverns and hunt three apex bosses.</p>
             ${this.recoveryNotice ? `<div class="kd-notice">${escapeHtml(this.recoveryNotice)}</div>` : ""}
             <div class="kd-stack">
               ${this.hasExistingSave ? `<button type="button" class="kd-btn kd-btn-primary" data-action="continue_game">Continue Expedition (Day ${state.day} · ${state.meta.gold}g)</button>` : ""}
@@ -856,7 +883,11 @@ export class HudOverlay {
     }
 
     if (state.phase === "boat") {
-      const totalFillets = Object.values(state.meta.pantry).reduce((a, b) => a + b, 0);
+      const totalFillets = countPantryFillets(state.meta.pantry);
+      const storedTrophies = getStoredBossTrophies(state.meta.pantry);
+      const storedMaterials = getStoredMaterials(state.meta.pantry);
+      const totalTrophies = Object.values(storedTrophies).reduce((a, b) => a + b, 0);
+      const totalMaterials = Object.values(storedMaterials).reduce((a, b) => a + b, 0);
       const isEvening = state.timeOfDay === "evening";
       const featuredTracks = GEAR_UPGRADE_TRACKS.filter((t) => t.featuredInIntermission);
       const bodyHtml =
@@ -959,21 +990,43 @@ export class HudOverlay {
                   </div>
                 `;
               })()
-            : `<div class="kd-ledger-list">${SHALLOWS_SPECIES.map((sp) => {
+            : `<div class="kd-ledger-list">${ALL_SPECIES.map((sp) => {
               const rec = state.meta.discoveredSpecies[sp.id];
               const fillets = state.meta.pantry[sp.id] ?? 0;
+              const bossDef = sp.isBoss ? getBossDefinition(sp.id) : undefined;
+              const trophyCount = bossDef ? (state.meta.pantry[bossDef.trophyItemId] ?? 0) : 0;
+              const discovered = Boolean(rec || trophyCount > 0);
+              const zoneLabel = sp.zoneId ? getDepthZoneById(sp.zoneId).shortName : "Blue Hole";
+              const detailText = discovered
+                ? bossDef
+                  ? `Trophies ${trophyCount} (${bossDef.trophyName}) · Cuts ${fillets}`
+                  : `Caught ${rec ? rec.caughtCount : 0} · Best ${rec ? rec.heaviestKg.toFixed(1) : "0.0"} kg · Pantry ${fillets}`
+                : `${sp.minDepthMeters}–${sp.maxDepthMeters}m ${zoneLabel}${sp.isRare ? " · Rare 3★" : ""}`;
               return `
                 <div class="kd-ledger-item">
                   <div class="kd-row">
-                    <strong>${escapeHtml(rec ? sp.name : "???")}</strong>
-                    <span class="kd-stars">${rec ? formatStars(rec.bestStar) : "☆☆☆"}</span>
+                    <strong>${escapeHtml(discovered ? sp.name : sp.isBoss ? "??? [BOSS]" : "???")}</strong>
+                    <span class="kd-stars">${rec ? formatStars(rec.bestStar) : trophyCount > 0 ? formatStars(3) : "☆☆☆"}</span>
                   </div>
                   <div style="color:#94a3b8;font-size:11px;margin-top:3px;">
-                    ${rec ? `Caught ${rec.caughtCount} · Best ${rec.heaviestKg.toFixed(1)} kg · Pantry ${fillets}` : `${sp.minDepthMeters}–${sp.maxDepthMeters}m Shallows`}
+                    ${escapeHtml(detailText)}
                   </div>
                 </div>
               `;
-            }).join("")}</div>`;
+            }).join("")}${Object.entries(storedMaterials)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(
+                ([itemId, qty]) => `
+                  <div class="kd-ledger-item">
+                    <div class="kd-row">
+                      <strong>${escapeHtml(getOreSalvageLabel(itemId) ?? capitalize(itemId))}</strong>
+                      <span style="color:#67e8f9;font-weight:700;">×${qty}</span>
+                    </div>
+                    <div style="color:#94a3b8;font-size:11px;margin-top:3px;">Stored Ore / Salvage Material</div>
+                  </div>
+                `,
+              )
+              .join("")}</div>`;
 
       this.layerEl.innerHTML = `
         <div class="kd-boat-shell">
@@ -983,6 +1036,8 @@ export class HudOverlay {
               <div class="kd-chip">${capitalize(state.weather)}</div>
               <div class="kd-chip kd-chip-gold">${state.meta.gold}g Gold</div>
               <div class="kd-chip">Pantry: ${totalFillets} fillets</div>
+              ${totalTrophies > 0 ? `<div class="kd-chip">Trophies: ${totalTrophies}</div>` : ""}
+              ${totalMaterials > 0 ? `<div class="kd-chip">Materials: ${totalMaterials}</div>` : ""}
             </div>
             <div class="kd-chip-group">
               ${muteBtnHtml}
@@ -996,12 +1051,12 @@ export class HudOverlay {
               <div class="kd-tabs" style="margin-bottom:0;">
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "upgrades" ? "kd-tab-active" : ""}" data-action="tab_upgrades">iDiver Upgrades</button>
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "workshop" ? "kd-tab-active" : ""}" data-action="tab_workshop">Workshop (${state.meta.gear.ownedFirearmIds.length})</button>
-                <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "ledger" ? "kd-tab-active" : ""}" data-action="tab_ledger">Catch Ledger (${Object.keys(state.meta.discoveredSpecies).length}/${SHALLOWS_SPECIES.length})</button>
+                <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "ledger" ? "kd-tab-active" : ""}" data-action="tab_ledger">Catch Ledger (${Object.keys(state.meta.discoveredSpecies).length}/${ALL_SPECIES.length})</button>
               </div>
               ${
                 isEvening
                   ? `<button type="button" class="kd-btn kd-btn-primary" data-action="enter_sushi">Evening Dock →</button>`
-                  : `<button type="button" class="kd-btn kd-btn-primary" data-action="launch_dive">Launch Dive · Shallows</button>`
+                  : `<button type="button" class="kd-btn kd-btn-primary" data-action="launch_dive">Launch Dive · Blue Hole</button>`
               }
             </div>
             ${bodyHtml}
@@ -1014,19 +1069,78 @@ export class HudOverlay {
     }
 
     if (state.phase === "dive" && d) {
+      const zoneDef = getDepthZoneById(d.currentZone);
+      const headlampOn = isHeadlampActiveAtDepth(d.depthMeters);
       const o2Pct = Math.max(0, Math.min(100, (d.diver.oxygen / Math.max(1, d.diver.maxOxygen)) * 100));
       const o2Cls = d.diver.warningLevel === "urgent" ? "urgent" : d.diver.warningLevel === "low" ? "warn" : "";
       const wtPct = Math.max(0, Math.min(100, (d.diver.weightKg / Math.max(1, d.diver.overweightLimitKg)) * 100));
       const wtCls = d.diver.overweightTier === 2 ? "urgent" : d.diver.overweightTier === 1 ? "warn" : "";
+      const pressureCls =
+        d.diver.pressureTier === "limit"
+          ? "limit"
+          : d.diver.pressureTier === "danger"
+            ? "danger"
+            : d.diver.pressureTier === "warning"
+              ? "warn"
+              : "safe";
       const pressureLabel =
         d.diver.pressureTier === "safe"
-          ? "SAFE"
-          : `${d.diver.pressureTier.toUpperCase()} PRESSURE`;
+          ? `SUIT SAFE · ${d.diver.safeDepthMeters}m`
+          : `${d.diver.pressureTier.toUpperCase()} PRESSURE · LIMIT ${d.diver.safeDepthMeters}m`;
       const firearmLabel = d.primaryFirearm
         ? d.primaryFirearm.reloadTicks > 0
           ? "RELOAD…"
           : `${d.primaryFirearm.ammoInMag}/${d.primaryFirearm.reserveAmmo}`
         : "—";
+
+      const zoneBannerHtml = `
+        <div class="kd-hud-tc">
+          <div class="kd-zone-banner ${zoneBannerFlash ? "flash" : ""}" style="--zone-accent:${zoneDef.accentHex};">
+            <span class="kd-zone-dot"></span>
+            <span class="kd-zone-name">${escapeHtml(zoneDef.name)}</span>
+            <span class="kd-zone-range">${zoneDef.minDepthMeters}–${zoneDef.maxDepthMeters}m</span>
+          </div>
+          ${
+            activeBoss
+              ? (() => {
+                  const bossPct = Math.max(0, Math.min(100, (activeBoss.hp / Math.max(1, activeBoss.maxHp)) * 100));
+                  const phaseRoman = activeBoss.phase === 3 ? "III" : activeBoss.phase === 2 ? "II" : "I";
+                  const statusTag =
+                    activeBoss.aiState === "telegraph"
+                      ? `<span class="kd-boss-tag alert">⚠ ${escapeHtml(activeBoss.attackLabel)}</span>`
+                      : activeBoss.isVulnerable
+                        ? `<span class="kd-boss-tag vuln">EXPOSED · CRIT!</span>`
+                        : activeBoss.isArmoredFront
+                          ? `<span class="kd-boss-tag armor">SHELL ARMORED</span>`
+                          : "";
+                  return `
+                    <div class="kd-boss-hud">
+                      <div class="kd-boss-head">
+                        <div>
+                          <span class="kd-boss-name">${escapeHtml(activeBoss.name.toUpperCase())}</span>
+                          <span class="kd-boss-title">${escapeHtml(activeBoss.title)}</span>
+                        </div>
+                        <div class="kd-boss-badges">
+                          ${statusTag}
+                          <span class="kd-boss-phase">PHASE ${phaseRoman}</span>
+                        </div>
+                      </div>
+                      <div class="kd-boss-track">
+                        <div class="kd-boss-fill" style="width:${bossPct.toFixed(1)}%;"></div>
+                        <span class="kd-boss-tick" style="left:33%;"></span>
+                        <span class="kd-boss-tick" style="left:66%;"></span>
+                      </div>
+                      <div class="kd-boss-foot">
+                        <span>${escapeHtml(activeBoss.weakPointHint)}</span>
+                        <span class="kd-num">${activeBoss.hp} / ${activeBoss.maxHp} HP</span>
+                      </div>
+                    </div>
+                  `;
+                })()
+              : ""
+          }
+        </div>
+      `;
 
       let bottomHtml = "";
       if (d.harpoon.phase === "struggle" && d.harpoon.struggle) {
@@ -1046,18 +1160,31 @@ export class HudOverlay {
           <div class="kd-qte-card">
             <div class="kd-qte-title">${instruction}</div>
             ${timingHtml}
-            <div class="kd-bar-track"><div class="kd-bar-fill kd-bar-wt" style="width:${pct.toFixed(1)}%;"></div></div>
+            <div class="kd-bar-track kd-dive-bar"><div class="kd-bar-fill kd-bar-wt" style="width:${pct.toFixed(1)}%;"></div></div>
           </div>
         `;
       } else {
-        const sharkLock = d.creatures.some((c) => c.speciesId === "crimson_saw_shark" && c.aiState === "telegraph");
+        const apexLock = d.creatures.find(
+          (c) =>
+            c.aiState === "telegraph" &&
+            (c.behavior === "boss" ||
+              c.speciesId === "crimson_saw_shark" ||
+              c.speciesId === "thresher_shark" ||
+              c.speciesId === "abyssal_ridge_shark"),
+        );
         const nearPod = d.escapePods.some((p) => Math.hypot(d.diver.x - p.x, d.diver.y - p.y) <= TUNING.world.escapePodInteractRadius);
-        const nearCarve = d.creatures.some((c) => c.aiState === "carvable" && Math.hypot(d.diver.x - c.x, d.diver.y - c.y) <= TUNING.world.carveInteractRadius + c.radius);
-        if (sharkLock) {
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ SAW SHARK CHARGING — DASH CLEAR!</div>`;
+        const nearCarve = d.creatures.find((c) => c.aiState === "carvable" && Math.hypot(d.diver.x - c.x, d.diver.y - c.y) <= TUNING.world.carveInteractRadius + c.radius);
+        if (d.diver.pressureTier === "danger" || d.diver.pressureTier === "limit") {
+          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ ${d.diver.pressureTier === "limit" ? "CRUSHING DEPTH PRESSURE" : "HIGH DEPTH PRESSURE"} — ASCEND ABOVE ${d.diver.safeDepthMeters}m!</div>`;
+        }
+        if (apexLock) {
+          const threatName = (getSpeciesById(apexLock.speciesId)?.name ?? "PREDATOR").toUpperCase();
+          const atkText = activeBoss && activeBoss.id === apexLock.id ? ` ${activeBoss.attackLabel}` : " CHARGING";
+          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ ${escapeHtml(threatName)}${escapeHtml(atkText)} — DASH CLEAR!</div>`;
         }
         if (nearCarve) {
-          bottomHtml += `<div class="kd-prompt-pill">PRESS SPACE OR RMB — Carve Prime Shark Cut</div>`;
+          const carveName = getSpeciesById(nearCarve.speciesId)?.name ?? "Apex";
+          bottomHtml += `<div class="kd-prompt-pill">PRESS SPACE OR RMB — Carve ${escapeHtml(carveName)} Cut (${nearCarve.carvesRemaining})</div>`;
         } else if (nearPod) {
           bottomHtml += `<div class="kd-prompt-pill">HOLD SPACE — Launch Escape Pod</div>`;
         } else if (d.depthMeters <= TUNING.world.surfaceExtractDepthMeters) {
@@ -1068,40 +1195,43 @@ export class HudOverlay {
       const pauseHtml = state.paused ? this.renderPauseModal("Dive Paused", "Resume Dive", settings) : "";
 
       this.layerEl.innerHTML = `
-        <div class="kd-hud-tl">
-          <div class="kd-meter-box ${o2Cls}">
-            <div class="kd-meter-head">
-              <span>O₂ TANK</span>
-              <span>${Math.ceil(d.diver.oxygen)} / ${d.diver.maxOxygen}</span>
+        <div class="kd-hud-tl kd-dive-tl">
+          <div class="kd-meter-box kd-dive-meter ${o2Cls || (pressureCls === "limit" ? "urgent" : pressureCls === "danger" ? "warn" : "")}">
+            <div class="kd-dive-head">
+              <span class="kd-dive-label">O₂ TANK</span>
+              <span class="kd-dive-value kd-num">${Math.ceil(d.diver.oxygen)}<small> / ${d.diver.maxOxygen}</small></span>
             </div>
-            <div class="kd-bar-track">
+            <div class="kd-bar-track kd-dive-bar">
               <div class="kd-bar-fill kd-bar-o2 ${o2Cls}" style="width:${o2Pct.toFixed(1)}%;"></div>
             </div>
-            <div class="kd-row" style="margin-top:6px;font-size:11px;color:${d.diver.pressureTier === "safe" ? "#7dd3fc" : "#fda4af"};font-weight:700;">
-              <span>Depth ${d.depthMeters.toFixed(1)}m</span>
-              <span>${pressureLabel} (${d.diver.safeDepthMeters}m)</span>
+            <div class="kd-dive-depth-row">
+              <span class="kd-dive-depth kd-num">${d.depthMeters.toFixed(1)}m</span>
+              <span class="kd-pressure-pill ${pressureCls}">${pressureLabel}</span>
             </div>
+            ${headlampOn ? `<div class="kd-lamp-badge">◉ HEADLAMP AUTO-ON · DEPTHS</div>` : ""}
           </div>
         </div>
 
-        <div class="kd-hud-tr">
-          <div class="kd-meter-box ${wtCls}">
-            <div class="kd-meter-head">
-              <span>CARGO ${d.diver.overweightTier === 2 ? "· HEAVY!" : d.diver.overweightTier === 1 ? "· FULL" : ""}</span>
-              <span>${d.diver.weightKg.toFixed(1)} / ${d.diver.cargoCapacityKg} kg</span>
+        ${zoneBannerHtml}
+
+        <div class="kd-hud-tr kd-dive-tr">
+          <div class="kd-meter-box kd-dive-meter ${wtCls}">
+            <div class="kd-dive-head">
+              <span class="kd-dive-label">CARGO${d.diver.overweightTier === 2 ? " · HEAVY!" : d.diver.overweightTier === 1 ? " · FULL" : ""}</span>
+              <span class="kd-dive-value kd-num">${d.diver.weightKg.toFixed(1)}<small> / ${d.diver.cargoCapacityKg} kg</small></span>
             </div>
-            <div class="kd-bar-track">
+            <div class="kd-bar-track kd-dive-bar">
               <div class="kd-bar-fill kd-bar-wt ${wtCls}" style="width:${wtPct.toFixed(1)}%;"></div>
             </div>
-            <div class="kd-row" style="margin-top:6px;font-size:11px;font-weight:700;">
-              <span style="color:#e2e8f0;">Catch: ${d.catchesCount}</span>
-              <span style="color:#fde047;">Found: +${getDiveCarriedGold(d)}g</span>
+            <div class="kd-dive-meta">
+              <span>Catch: <strong class="kd-num">${d.catchesCount}</strong></span>
+              <span style="color:#fde047;">Found: <strong class="kd-num">+${getDiveCarriedGold(d)}g</strong></span>
             </div>
           </div>
-          <div class="kd-slots">
-            <div class="kd-slot ${d.activeSlot === "harpoon" ? "active" : ""}">[Q] Harpoon · ${d.harpoon.tip.toUpperCase()}</div>
-            <div class="kd-slot ${d.activeSlot === "firearm" ? "active" : ""}">${escapeHtml(d.primaryFirearm ? getFirearmById(d.primaryFirearm.weaponId).shortName : "Rifle")} · ${firearmLabel}</div>
-            <div class="kd-slot ${d.activeSlot === "knife" ? "active" : ""}">Knife [RMB]</div>
+          <div class="kd-slots kd-dive-slots">
+            <div class="kd-slot kd-dive-slot ${d.activeSlot === "harpoon" ? "active" : ""}">[Q] Harpoon · ${d.harpoon.tip.toUpperCase()}</div>
+            <div class="kd-slot kd-dive-slot ${d.activeSlot === "firearm" ? "active" : ""}">${escapeHtml(d.primaryFirearm ? getFirearmById(d.primaryFirearm.weaponId).shortName : "Rifle")} · ${firearmLabel}</div>
+            <div class="kd-slot kd-dive-slot ${d.activeSlot === "knife" ? "active" : ""}">Knife [RMB]</div>
           </div>
         </div>
 
@@ -1125,14 +1255,24 @@ export class HudOverlay {
         sum && sum.securedItems.length > 0
           ? sum.securedItems
               .map((item) => {
-                const name = item.speciesId
-                  ? (getSpeciesById(item.speciesId)?.name ?? capitalize(item.speciesId))
-                  : capitalize(item.itemId);
-                const val = computeLootGoldValue(item.speciesId, item.starRank, item.quantity);
+                const trophy = item.kind === "relic" ? getBossTrophyDefinition(item.itemId) : undefined;
+                const oreLabel = item.kind === "material" ? getOreSalvageLabel(item.itemId) : undefined;
+                const name = trophy
+                  ? `Trophy: ${trophy.trophyName}`
+                  : oreLabel
+                    ? oreLabel
+                    : item.speciesId
+                      ? (getSpeciesById(item.speciesId)?.name ?? capitalize(item.speciesId))
+                      : capitalize(item.itemId);
+                const rightHtml = trophy
+                  ? `<span class="kd-stars">${formatStars(item.starRank)}</span> &nbsp; <strong style="color:#c084fc;">Trophy Kept</strong>`
+                  : item.kind === "relic" || item.kind === "material"
+                    ? `<strong style="color:#67e8f9;">Stored ×${item.quantity}</strong>`
+                    : `<span class="kd-stars">${formatStars(item.starRank)}</span> &nbsp; <strong style="color:#fde047;">+${computeLootGoldValue(item.speciesId, item.starRank, item.quantity)}g</strong>`;
                 return `
                   <div class="kd-catch-row">
                     <span><strong>${escapeHtml(name)}</strong> · ${item.unitWeightKg.toFixed(1)} kg</span>
-                    <span><span class="kd-stars">${formatStars(item.starRank)}</span> &nbsp; <strong style="color:#fde047;">+${val}g</strong></span>
+                    <span>${rightHtml}</span>
                   </div>
                 `;
               })
@@ -1167,7 +1307,7 @@ export class HudOverlay {
     // Night Sushi Bar — Menu Prep, Dish Enhancement, Staff & Cooksta screen
     if (state.phase === "sushi_prep" && su) {
       const totalServings = getTotalMenuServings(su);
-      const totalFillets = Object.values(state.meta.pantry).reduce((sum, qty) => sum + qty, 0);
+      const totalFillets = countPantryFillets(state.meta.pantry);
       const durationSec = Math.round(su.totalTicks / SIM_TICK_HZ);
       const activeEvent = getSpecialEventNight(state.day, state.meta.reputation.rank);
       const hallCount = state.meta.staff.filter((s) => s.assignment === "hall").length;

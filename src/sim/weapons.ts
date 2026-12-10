@@ -171,7 +171,13 @@ export function stepCreatureVenomDot(
   onDefeat: (c: MutableCreature, starCap: CatchQualityStar) => void,
 ): boolean {
   if (c.stunTicks <= 0) return false;
-  if (c.aiState === "dead" || c.aiState === "carvable" || c.aiState === "sleeping" || c.aiState === "netted") {
+  if (
+    c.aiState === "dead" ||
+    c.aiState === "carvable" ||
+    c.aiState === "sleeping" ||
+    c.aiState === "netted" ||
+    c.aiState === "stunned"
+  ) {
     return false;
   }
   if (c.stunTicks % POISON_DOT_INTERVAL_TICKS !== 0) return false;

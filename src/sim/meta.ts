@@ -33,6 +33,7 @@ import {
   getNextGearTier,
   getNextHarpoonTipTierSpec,
   getNextWeaponTierSpec,
+  getOreSalvageLabel,
   getOwnedWeaponTier,
   getSpeciesById,
   getStaffById,
@@ -41,6 +42,7 @@ import {
   harpoonTipKey,
   weaponTierKey,
 } from "../data/index.js";
+import { getBossTrophyDefinition } from "./boss.js";
 import { DeterministicRng, quantize } from "./prng.js";
 
 function rollWeather(rng: DeterministicRng): WeatherKind {
@@ -60,14 +62,54 @@ function nextTimeSlot(current: TimeOfDay): TimeOfDay {
 }
 
 function lootItemScore(item: DiveLootItem): number {
-  if (item.kind === "relic" || item.itemId === "sunken_coins" || item.itemId === "reef_relic_coins" || item.itemId === "salvage_gold") {
-    return item.quantity;
+  if (item.kind === "relic") {
+    const trophy = getBossTrophyDefinition(item.itemId);
+    return (trophy ? trophy.trophyBonusGold * 4 : 1) * item.quantity;
+  }
+  if (item.kind === "material") {
+    if (item.itemId === "sunken_coins" || item.itemId === "reef_relic_coins" || item.itemId === "salvage_gold") {
+      return item.quantity;
+    }
+    return (getOreSalvageLabel(item.itemId) ? 25 : 1) * item.quantity;
   }
   return computeLootGoldValue(item.speciesId, item.starRank, item.quantity);
 }
 
 export function isGoldLootItem(item: DiveLootItem): boolean {
   return item.kind === "material" && item.itemId === "gold_coins";
+}
+
+/** Counts strictly fish/species fillets stored inside the frozen meta.pantry map. */
+export function countPantryFillets(pantry: Readonly<Record<string, number>>): number {
+  let total = 0;
+  for (const [itemId, qty] of Object.entries(pantry)) {
+    if (qty > 0 && getSpeciesById(itemId) !== undefined) {
+      total += qty;
+    }
+  }
+  return total;
+}
+
+/** Returns extracted boss trophy relics retained by trophyItemId inside meta.pantry. */
+export function getStoredBossTrophies(pantry: Readonly<Record<string, number>>): Record<string, number> {
+  const trophies: Record<string, number> = {};
+  for (const [itemId, qty] of Object.entries(pantry)) {
+    if (qty > 0 && getBossTrophyDefinition(itemId) !== undefined) {
+      trophies[itemId] = qty;
+    }
+  }
+  return trophies;
+}
+
+/** Returns extracted ore/salvage materials retained by itemId inside meta.pantry. */
+export function getStoredMaterials(pantry: Readonly<Record<string, number>>): Record<string, number> {
+  const materials: Record<string, number> = {};
+  for (const [itemId, qty] of Object.entries(pantry)) {
+    if (qty > 0 && getOreSalvageLabel(itemId) !== undefined) {
+      materials[itemId] = qty;
+    }
+  }
+  return materials;
 }
 
 export function settleDiveExtraction(
@@ -111,6 +153,27 @@ export function settleDiveExtraction(
   let catchGold = 0;
   let securedFishCount = 0;
   for (const item of securedItems) {
+    // Persist boss trophy relics and non-gold ore/salvage materials under their unique itemId
+    // inside the frozen Wave 0 meta.pantry ledger instead of converting relics to fish fillets.
+    if (item.kind === "relic" || item.kind === "material") {
+      if (item.quantity > 0 && item.itemId.length > 0 && !isGoldLootItem(item)) {
+        nextPantry[item.itemId] = (nextPantry[item.itemId] ?? 0) + item.quantity;
+      }
+      if (item.kind === "relic") {
+        const trophyBoss = getBossTrophyDefinition(item.itemId);
+        if (trophyBoss) {
+          const bossSpec = getSpeciesById(trophyBoss.id);
+          const prev = nextDiscovered[trophyBoss.id];
+          nextDiscovered[trophyBoss.id] = {
+            caughtCount: prev?.caughtCount ?? 0,
+            bestStar: 3,
+            heaviestKg: quantize(Math.max(prev?.heaviestKg ?? 0, bossSpec?.weightKg ?? item.unitWeightKg)),
+          };
+        }
+      }
+      continue;
+    }
+
     if (item.speciesId) {
       const spec = getSpeciesById(item.speciesId);
       const filletCount =

@@ -259,20 +259,20 @@ void main() {
     vec3 islCol = uMood > 1.2 ? vec3(0.18, 0.19, 0.34) : vec3(0.24, 0.54, 0.68);
     col = mix(col, islCol, islMask * 0.55);
   } else {
-    // Beer-Lambert depth color grading (Blue Hole Shallows 0m -> 50m)
+    // Beer-Lambert depth color grading spanning Shallows (0–50m), Medium (50–130m) & Depths (130–260m)
     float depth = max(0.0, worldY - wave);
     float dNorm = clamp(depth / max(1.0, uMaxDepth), 0.0, 1.0);
 
     vec3 cTop = uMood > 1.2 ? vec3(0.11, 0.38, 0.56) : vec3(0.28, 0.80, 0.90);
-    vec3 cMid = uMood > 1.2 ? vec3(0.04, 0.18, 0.37) : vec3(0.01, 0.52, 0.74);
-    vec3 cDeep = vec3(0.015, 0.15, 0.37);
-    vec3 cAbyss = vec3(0.01, 0.07, 0.20);
+    vec3 cShallowBot = uMood > 1.2 ? vec3(0.04, 0.18, 0.37) : vec3(0.02, 0.46, 0.68);
+    vec3 cMediumBot = vec3(0.02, 0.11, 0.28);
+    vec3 cAbyss = vec3(0.005, 0.014, 0.045);
 
-    col = dNorm < 0.42
-      ? mix(cTop, cMid, dNorm / 0.42)
-      : dNorm < 0.82
-        ? mix(cMid, cDeep, (dNorm - 0.42) / 0.40)
-        : mix(cDeep, cAbyss, (dNorm - 0.82) / 0.18);
+    col = depth < 50.0
+      ? mix(cTop, cShallowBot, clamp(depth / 50.0, 0.0, 1.0))
+      : depth < 130.0
+        ? mix(cShallowBot, cMediumBot, clamp((depth - 50.0) / 80.0, 0.0, 1.0))
+        : mix(cMediumBot, cAbyss, clamp((depth - 130.0) / max(40.0, uMaxDepth - 130.0), 0.0, 1.0));
 
     // Multi-plane parallax underwater cathedral walls & sunken coral ridges
     float pxFar = worldX - uCam.x * 0.72;
@@ -281,17 +281,17 @@ void main() {
     float farPillar = sin(pxFar * 0.11 + 0.7) * 0.5 + 0.5;
     float farMask = smoothstep(farArch - 1.5, farArch + 2.5, abs(pxFar))
                   + smoothstep(0.92, 0.98, farPillar * (0.45 + 0.55 * ridge(pyFar, 0.25, 11.0))) * 0.55;
-    float farRidgeY = 42.0 - ridge(pxFar, 0.12, 8.8) * 11.0;
+    float farRidgeY = (uMaxDepth - 8.0) - ridge(pxFar, 0.12, 8.8) * 11.0;
     farMask = clamp(max(farMask, smoothstep(farRidgeY - 0.6, farRidgeY + 0.8, worldY)), 0.0, 1.0);
-    col = mix(col, col * vec3(0.56, 0.72, 0.86) + vec3(0.0, 0.02, 0.05), farMask * 0.52);
+    col = mix(col, col * vec3(0.56, 0.72, 0.86) + vec3(0.0, 0.01, 0.028) * (1.0 - dNorm * 0.75), farMask * 0.52);
 
     float pxMid = worldX - uCam.x * 0.44;
     float pyMid = worldY - uCam.y * 0.26;
     float midWall = ridge(pyMid, 0.22, 21.5) * 9.5 + 22.0;
     float midMask = smoothstep(midWall - 0.8, midWall + 1.2, abs(pxMid));
-    float midShelf = 46.5 - ridge(pxMid, 0.19, 31.2) * 7.2 - ridge(pxMid, 0.58, 5.4) * 1.4;
+    float midShelf = (uMaxDepth - 3.5) - ridge(pxMid, 0.19, 31.2) * 7.2 - ridge(pxMid, 0.58, 5.4) * 1.4;
     midMask = clamp(max(midMask, smoothstep(midShelf - 0.35, midShelf + 0.45, worldY)), 0.0, 1.0);
-    col = mix(col, col * vec3(0.38, 0.56, 0.70) + vec3(0.005, 0.025, 0.045), midMask * 0.68);
+    col = mix(col, col * vec3(0.38, 0.56, 0.70) + vec3(0.003, 0.012, 0.025) * (1.0 - dNorm * 0.8), midMask * 0.68);
 
     // Animated slanting volumetric surface god-rays
     float slantX = worldX * 0.86 - depth * 0.38;

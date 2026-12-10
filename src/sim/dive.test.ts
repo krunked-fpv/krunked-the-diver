@@ -44,7 +44,10 @@ describe("Slice 2A deterministic dive simulation", () => {
       expect(reach.ok, reach.reason).toBe(true);
       expect(dive.creatures.some((c) => c.speciesId === "crimson_saw_shark")).toBe(true);
       expect(dive.oxygenNodes.length).toBeGreaterThanOrEqual(4);
-      expect(dive.escapePods.length).toBe(1);
+      expect(dive.escapePods.length).toBe(3);
+      expect(dive.escapePods.some((p) => p.y < 50)).toBe(true);
+      expect(dive.escapePods.some((p) => p.y >= 50 && p.y < 130)).toBe(true);
+      expect(dive.escapePods.some((p) => p.y >= 130)).toBe(true);
       expect(dive.pickups.some((p) => p.kind === "ammo_box")).toBe(true);
       expect(dive.pickups.some((p) => p.kind === "weapon_crate")).toBe(true);
     }
