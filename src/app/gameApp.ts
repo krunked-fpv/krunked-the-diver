@@ -31,6 +31,9 @@ import { WebGL2DiverRenderer, type RenderObstacleBox } from "../render/WebGL2Div
 import {
   DEFAULT_RNG_SEED,
   createDiveState,
+  createSeededDebugSushiService,
+  createSushiPrepState,
+  ensureSeededSushiPantry,
   finalizeSimState,
   getShallowsObstacles,
   quantize,
@@ -176,12 +179,19 @@ export class GameApp {
   }
 
   private shouldAutoSave(prev: SimState, next: SimState, events: readonly SimEvent[]): boolean {
-    if (prev.phase !== next.phase && (next.phase === "dive_summary" || next.phase === "boat" || next.phase === "sushi_prep")) {
+    if (
+      prev.phase !== next.phase &&
+      (next.phase === "dive_summary" ||
+        next.phase === "boat" ||
+        next.phase === "sushi_prep" ||
+        next.phase === "sushi_service" ||
+        next.phase === "night_summary")
+    ) {
       return true;
     }
     for (let i = 0; i < events.length; i++) {
       const t = events[i]?.type;
-      if (t === "upgrade_purchased" || t === "day_advanced") return true;
+      if (t === "upgrade_purchased" || t === "day_advanced" || t === "service_closed") return true;
     }
     return false;
   }
@@ -213,13 +223,17 @@ export class GameApp {
         this.persist();
       }
     }
-    if (this.prevState.phase !== this.state.phase && this.state.phase === "dive") {
+    if (
+      this.prevState.phase !== this.state.phase &&
+      (this.state.phase === "dive" || this.state.phase === "sushi_prep" || this.state.phase === "sushi_service")
+    ) {
       this.renderer.resetVfx();
     }
     return { state: this.state, events: res.events };
   }
 
   private renderNow(alpha: number, frameDt: number): void {
+    this.audio.updateAmbience(this.state, this.renderSettings, frameDt);
     this.renderer.render(
       this.prevState,
       this.state,
@@ -304,21 +318,63 @@ export class GameApp {
   }
 
   private jumpToPhase(phase: GamePhase): SimState {
+    let nextMeta = this.state.meta;
+    let nextTimeOfDay = this.state.timeOfDay;
     const dive =
       phase === "dive"
-        ? createDiveState(this.state.meta, (this.state.rngState ^ 0x2468ace1) >>> 0, this.state.day)
+        ? createDiveState(nextMeta, (this.state.rngState ^ 0x2468ace1) >>> 0, this.state.day)
         : null;
+    let sushi: SimState["sushi"] = null;
+    if (phase === "sushi_prep") {
+      nextMeta = ensureSeededSushiPantry(nextMeta);
+      sushi = createSushiPrepState(this.state.day, this.state.nightDiveUsedToday);
+      nextTimeOfDay = "evening";
+    } else if (phase === "sushi_service") {
+      const seeded = createSeededDebugSushiService(nextMeta, this.state.day, this.state.nightDiveUsedToday);
+      nextMeta = seeded.meta;
+      sushi = seeded.sushi;
+      nextTimeOfDay = "evening";
+    } else if (phase === "night_summary") {
+      nextTimeOfDay = "evening";
+      if (!nextMeta.lastNightSummary) {
+        nextMeta = {
+          ...nextMeta,
+          lastNightSummary: {
+            day: this.state.day,
+            revenueGold: 146,
+            tipsGold: 48,
+            operatingExpenseGold: 10,
+            staffWagesGold: 0,
+            netProfitGold: 184,
+            dishesServed: 4,
+            dishesWasted: 0,
+            drinksServed: 2,
+            perfectPours: 2,
+            customersSatisfied: 4,
+            customersWalkedOut: 0,
+            likesEarned: 4,
+            rankBefore: nextMeta.reputation.rank,
+            rankAfter: nextMeta.reputation.rank,
+            bestDishGold: 64,
+          },
+        };
+      }
+    }
     this.prevState = this.state;
     this.state = finalizeSimState({
       ...this.state,
       phase,
       previousPhase: this.state.phase,
+      timeOfDay: nextTimeOfDay,
       paused: false,
       hitstopTicks: 0,
       dive,
-      sushi: null,
+      sushi,
+      meta: nextMeta,
     });
-    if (phase === "dive") this.renderer.resetVfx();
+    if (phase === "dive" || phase === "sushi_prep" || phase === "sushi_service") {
+      this.renderer.resetVfx();
+    }
     this.renderNow(1, SIM_FIXED_DT);
     return this.state;
   }
@@ -427,6 +483,7 @@ export class GameApp {
     window.removeEventListener("resize", this.onResize);
     this.hud.dispose();
     this.input.dispose();
+    this.audio.dispose();
     this.renderer.dispose();
   }
 }

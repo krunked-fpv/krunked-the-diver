@@ -1,32 +1,45 @@
 /**
  * Thin DOM overlay layer for Title, Boat Intermission (iDiver Upgrades & Ledger),
- * Active Dive HUD (+ Harpoon Struggle QTE), Dive Summary, Night Sushi Stub
- * (Slice 2B placeholder), Pause Settings, Touch Overlay shell, and dev F9 Drawer.
+ * Active Dive HUD (+ Harpoon Struggle QTE), Dive Summary, Night Sushi Bar
+ * (Menu Prep, Live Service HUD, Green Tea / Wasabi QTEs, Closing Payout Ledger),
+ * Pause Settings, Touch Overlay shell, and dev F9 Drawer.
  *
  * Emits pure MenuCommand / setting intents; never mutates SimState directly.
  */
-import type {
-  AssetPackMode,
-  ColorblindPalette,
-  GamePhase,
-  MenuCommand,
-  RenderSettings,
-  SimEvent,
-  SimState,
-  TargetFps,
+import {
+  SIM_TICK_HZ,
+  type AssetPackMode,
+  type ColorblindPalette,
+  type GamePhase,
+  type MenuCommand,
+  type RenderSettings,
+  type SimEvent,
+  type SimState,
+  type TargetFps,
 } from "../contracts/index.js";
 import type { PackLoadReport } from "../assets/packLoader.js";
 import {
   GEAR_UPGRADE_TRACKS,
   SHALLOWS_SPECIES,
+  SUSHI_RECIPES,
   TUNING,
   computeLootGoldValue,
   getFirearmById,
   getGearTier,
   getNextGearTier,
+  getRecipeById,
+  getRecipePrice,
+  getRecipeTaste,
   getSpeciesById,
 } from "../data/index.js";
-import { getDiveCarriedGold } from "../sim/index.js";
+import {
+  buildRecommendedMenuPlan,
+  computeServiceCombo,
+  describeSushiContextPrompt,
+  getDiveCarriedGold,
+  getRecipeLevel,
+  getTotalMenuServings,
+} from "../sim/index.js";
 
 export interface HudCallbacks {
   onCommand(cmd: MenuCommand): void;
@@ -63,6 +76,13 @@ function capitalize(word: string): string {
   return word.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
+function formatClock(ticks: number): string {
+  const totalSec = Math.max(0, Math.ceil(ticks / SIM_TICK_HZ));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 export class HudOverlay {
   private readonly layerEl: HTMLDivElement;
   private readonly touchEl: HTMLDivElement;
@@ -75,6 +95,9 @@ export class HudOverlay {
   private godO2Enabled = false;
   private hasExistingSave = false;
   private recoveryNotice: string | null = null;
+  private lastNonZeroVolume = 0.8;
+  private latestState: SimState | null = null;
+  private latestSettings: RenderSettings | null = null;
   private lastSignature = "";
   private lastDebugText = "";
   private readonly toasts: ToastEntry[] = [];
@@ -117,11 +140,13 @@ export class HudOverlay {
         <div class="kd-debug-kv" data-dbg-stats></div>
         <div>Phase Warp</div>
         <div class="kd-debug-grid">
-          <button type="button" data-warp="title">title</button>
-          <button type="button" data-warp="boat">boat</button>
-          <button type="button" data-warp="dive">dive</button>
-          <button type="button" data-warp="dive_summary">summary</button>
-          <button type="button" data-warp="sushi_prep">sushi stub</button>
+          <button type="button" data-warp="title">Title</button>
+          <button type="button" data-warp="boat">Boat</button>
+          <button type="button" data-warp="dive">Dive</button>
+          <button type="button" data-warp="dive_summary">Summary</button>
+          <button type="button" data-warp="sushi_prep">MenuPrep</button>
+          <button type="button" data-warp="sushi_service">SushiService</button>
+          <button type="button" data-warp="night_summary">NightLedger</button>
         </div>
         <label style="display:flex;align-items:center;gap:6px;margin:6px 0;">
           <input type="checkbox" data-dbg="god-o2" /> God-Mode O2
@@ -215,6 +240,22 @@ export class HudOverlay {
       } else if (ev.type === "upgrade_purchased") {
         const track = GEAR_UPGRADE_TRACKS.find((t) => t.key === ev.key);
         this.pushToast(`${track?.label ?? ev.key} upgraded to Lv.${ev.newLevel}!`);
+      } else if (ev.type === "dish_served") {
+        const name = getRecipeById(ev.recipeId)?.shortName ?? capitalize(ev.recipeId);
+        this.pushToast(`Served ${name} · +${ev.gold}g (+${ev.tipGold}g tip)${ev.liked ? " ♥" : ""}`, 2100);
+      } else if (ev.type === "drink_poured") {
+        const tag = ev.grade === "perfect" ? "PERFECT POUR!" : ev.grade === "good" ? "Good Tea" : "Messy Pour";
+        this.pushToast(`${tag} · +${ev.gold}g`, 2100);
+      } else if (ev.type === "wasabi_alert") {
+        this.pushToast(ev.level === "empty" ? "⚠ Wasabi EMPTY — plating halted!" : `Wasabi running low (${ev.charges}%)`, 2500);
+      } else if (ev.type === "wasabi_refilled") {
+        this.pushToast("Fresh Wasabi ground to 100%!", 1800);
+      } else if (ev.type === "table_cleaned") {
+        this.pushToast(`Seat ${ev.seatIndex + 1} bussed · +${ev.tipGold}g tip`, 1700);
+      } else if (ev.type === "service_last_spurt") {
+        this.pushToast("LAST SPURT — Final orders!", 2600);
+      } else if (ev.type === "customer_left" && !ev.satisfied) {
+        this.pushToast("Guest left impatiently! Combo dropped.", 2200);
       }
     }
   }
@@ -237,6 +278,135 @@ export class HudOverlay {
       case "enter_sushi":
         this.callbacks.onCommand({ type: "enter_sushi_prep" });
         break;
+      case "open_service":
+        this.callbacks.onCommand({ type: "open_sushi_service" });
+        break;
+      case "toggle_mute": {
+        const cur = this.latestSettings?.masterVolume ?? 0.8;
+        if (cur > 0.005) {
+          this.lastNonZeroVolume = cur;
+          this.callbacks.onUpdateSettings({ masterVolume: 0 });
+        } else {
+          this.callbacks.onUpdateSettings({ masterVolume: Math.max(0.2, this.lastNonZeroVolume) });
+        }
+        break;
+      }
+      case "menu_add_recipe": {
+        const recipeId = btn.dataset["recipe"];
+        const sushi = this.latestState?.sushi;
+        if (!recipeId || !sushi) break;
+        const existing = sushi.menu.find((m) => m.recipeId === recipeId);
+        if (existing) {
+          this.callbacks.onCommand({
+            type: "set_menu_slot",
+            slotIndex: existing.slotIndex,
+            recipeId,
+            servings: existing.stockedServings + 1,
+            autoSupply: existing.autoSupply,
+          });
+        } else {
+          const empty = sushi.menu.find((m) => m.recipeId === null);
+          if (empty) {
+            this.callbacks.onCommand({
+              type: "set_menu_slot",
+              slotIndex: empty.slotIndex,
+              recipeId,
+              servings: 1,
+              autoSupply: false,
+            });
+          } else {
+            this.pushToast("All 5 menu slots are full — clear one first.", 2000);
+          }
+        }
+        break;
+      }
+      case "menu_delta": {
+        const slotIndex = Number(btn.dataset["slot"] ?? "-1");
+        const delta = Number(btn.dataset["delta"] ?? "0");
+        const slot = this.latestState?.sushi?.menu[slotIndex];
+        if (!slot || !slot.recipeId) break;
+        const nextServings = slot.stockedServings + delta;
+        this.callbacks.onCommand({
+          type: "set_menu_slot",
+          slotIndex,
+          recipeId: nextServings > 0 ? slot.recipeId : null,
+          servings: Math.max(0, nextServings),
+          autoSupply: nextServings > 0 ? slot.autoSupply : false,
+        });
+        break;
+      }
+      case "menu_max": {
+        const slotIndex = Number(btn.dataset["slot"] ?? "-1");
+        const slot = this.latestState?.sushi?.menu[slotIndex];
+        const recipe = getRecipeById(slot?.recipeId);
+        if (!slot || !slot.recipeId || !recipe || !this.latestState) break;
+        const pantryFillets = this.latestState.meta.pantry[recipe.speciesId] ?? 0;
+        const extra = Math.floor(pantryFillets / recipe.filletsPerServing);
+        this.callbacks.onCommand({
+          type: "set_menu_slot",
+          slotIndex,
+          recipeId: slot.recipeId,
+          servings: slot.stockedServings + extra,
+          autoSupply: slot.autoSupply,
+        });
+        break;
+      }
+      case "menu_toggle_auto": {
+        const slotIndex = Number(btn.dataset["slot"] ?? "-1");
+        const slot = this.latestState?.sushi?.menu[slotIndex];
+        if (!slot || !slot.recipeId) break;
+        this.callbacks.onCommand({
+          type: "set_menu_slot",
+          slotIndex,
+          recipeId: slot.recipeId,
+          servings: slot.stockedServings,
+          autoSupply: !slot.autoSupply,
+        });
+        break;
+      }
+      case "menu_clear": {
+        const slotIndex = Number(btn.dataset["slot"] ?? "-1");
+        this.callbacks.onCommand({
+          type: "set_menu_slot",
+          slotIndex,
+          recipeId: null,
+          servings: 0,
+          autoSupply: false,
+        });
+        break;
+      }
+      case "menu_auto_fill": {
+        const state = this.latestState;
+        if (!state || !state.sushi) break;
+        // Build projected pantry including current slots, clear old slots, then queue recommended top dishes
+        const combined: Record<string, number> = { ...state.meta.pantry };
+        for (const slot of state.sushi.menu) {
+          if (slot.recipeId && slot.stockedServings > 0) {
+            const rec = getRecipeById(slot.recipeId);
+            if (rec) {
+              combined[rec.speciesId] = (combined[rec.speciesId] ?? 0) + slot.stockedServings * rec.filletsPerServing;
+            }
+            this.callbacks.onCommand({
+              type: "set_menu_slot",
+              slotIndex: slot.slotIndex,
+              recipeId: null,
+              servings: 0,
+              autoSupply: false,
+            });
+          }
+        }
+        const plan = buildRecommendedMenuPlan({ ...state.meta, pantry: combined }, 4);
+        for (const entry of plan) {
+          this.callbacks.onCommand({
+            type: "set_menu_slot",
+            slotIndex: entry.slotIndex,
+            recipeId: entry.recipeId,
+            servings: entry.servings,
+            autoSupply: entry.autoSupply,
+          });
+        }
+        break;
+      }
       case "ack_summary":
       case "next_day":
         this.callbacks.onCommand({ type: "acknowledge_summary" });
@@ -302,9 +472,74 @@ export class HudOverlay {
     } else if (setting === "colorblindPalette") {
       this.callbacks.onUpdateSettings({ colorblindPalette: el.value as ColorblindPalette });
     } else if (setting === "masterVolume") {
-      this.callbacks.onUpdateSettings({ masterVolume: Number(el.value) });
+      const vol = Number(el.value);
+      if (vol > 0.005) this.lastNonZeroVolume = vol;
+      this.callbacks.onUpdateSettings({ masterVolume: vol });
+    } else if (setting === "musicVolume") {
+      this.callbacks.onUpdateSettings({ musicVolume: Number(el.value) });
+    } else if (setting === "sfxVolume") {
+      this.callbacks.onUpdateSettings({ sfxVolume: Number(el.value) });
     }
   };
+
+  private renderPauseModal(title: string, resumeLabel: string, settings: RenderSettings): string {
+    const muted = settings.masterVolume <= 0.005;
+    return `
+      <div class="kd-center" style="position:absolute;inset:0;background:rgba(2,8,18,0.62);">
+        <div class="kd-panel" style="width:368px;">
+          <h3 style="margin:0 0 12px;color:#fef08a;">${escapeHtml(title)}</h3>
+          <div class="kd-stack" style="font-size:13px;margin-bottom:14px;">
+            <label class="kd-row">
+              <span>Target FPS</span>
+              <select data-setting="targetFps">
+                <option value="30" ${settings.targetFps === 30 ? "selected" : ""}>30 FPS</option>
+                <option value="60" ${settings.targetFps === 60 ? "selected" : ""}>60 FPS</option>
+                <option value="120" ${settings.targetFps === 120 ? "selected" : ""}>120 FPS</option>
+              </select>
+            </label>
+            <label class="kd-row">
+              <span>Colorblind Mode</span>
+              <select data-setting="colorblindPalette">
+                <option value="none" ${settings.colorblindPalette === "none" ? "selected" : ""}>None</option>
+                <option value="deuteranopia" ${settings.colorblindPalette === "deuteranopia" ? "selected" : ""}>Deuteranopia</option>
+                <option value="protanopia" ${settings.colorblindPalette === "protanopia" ? "selected" : ""}>Protanopia</option>
+                <option value="tritanopia" ${settings.colorblindPalette === "tritanopia" ? "selected" : ""}>Tritanopia</option>
+              </select>
+            </label>
+            <label class="kd-row">
+              <span>Classic 50 Hz Tick Snap</span>
+              <input type="checkbox" data-setting="classicTickSnap" ${settings.classicTickSnap ? "checked" : ""} />
+            </label>
+            <label class="kd-row">
+              <span>Reduced Motion</span>
+              <input type="checkbox" data-setting="reducedMotion" ${settings.reducedMotion ? "checked" : ""} />
+            </label>
+            <label class="kd-row">
+              <span>Show FPS Counter</span>
+              <input type="checkbox" data-setting="showFpsOverlay" ${settings.showFpsOverlay ? "checked" : ""} />
+            </label>
+            <label class="kd-row">
+              <span>Master Volume (${muted ? "MUTED" : `${Math.round(settings.masterVolume * 100)}%`})</span>
+              <input type="range" min="0" max="1" step="0.05" value="${settings.masterVolume}" data-setting="masterVolume" />
+            </label>
+            <label class="kd-row">
+              <span>Ambience / Music (${Math.round(settings.musicVolume * 100)}%)</span>
+              <input type="range" min="0" max="1" step="0.05" value="${settings.musicVolume}" data-setting="musicVolume" />
+            </label>
+            <label class="kd-row">
+              <span>SFX Volume (${Math.round(settings.sfxVolume * 100)}%)</span>
+              <input type="range" min="0" max="1" step="0.05" value="${settings.sfxVolume}" data-setting="sfxVolume" />
+            </label>
+          </div>
+          <div class="kd-stack">
+            <button type="button" class="kd-btn kd-btn-sm" data-action="toggle_mute">${muted ? "Unmute Audio" : "Mute All Audio"}</button>
+            <button type="button" class="kd-btn kd-btn-primary" data-action="resume">${escapeHtml(resumeLabel)}</button>
+            <button type="button" class="kd-btn" data-action="go_title">Exit to Title</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
 
   render(
     state: SimState,
@@ -312,6 +547,12 @@ export class HudOverlay {
     packReport: PackLoadReport,
     measuredFps: number,
   ): void {
+    this.latestState = state;
+    this.latestSettings = settings;
+    if (settings.masterVolume > 0.005) this.lastNonZeroVolume = settings.masterVolume;
+    const muted = settings.masterVolume <= 0.005;
+    const muteBtnHtml = `<button type="button" class="kd-btn kd-btn-sm" data-action="toggle_mute" title="Toggle Audio">${muted ? "Audio: OFF" : "Audio: ON"}</button>`;
+
     const now = performance.now();
     let activeToastCount = 0;
     while (this.toasts.length > 0 && (this.toasts[0]?.expiresAtMs ?? 0) <= now) {
@@ -321,6 +562,7 @@ export class HudOverlay {
 
     if (this.devMode && this.debugOpen) {
       const dive = state.dive;
+      const sushi = state.sushi;
       const statsText = [
         `tick: ${state.tick} | phase: ${state.phase}`,
         `day: ${state.day} (${state.timeOfDay}) | ${state.weather}`,
@@ -328,7 +570,9 @@ export class HudOverlay {
         `hash: ${state.stateHash}`,
         dive
           ? `pos: (${dive.diver.x.toFixed(1)}, ${dive.depthMeters.toFixed(1)}m) | o2: ${dive.diver.oxygen.toFixed(1)}/${dive.diver.maxOxygen}${this.godO2Enabled ? " [GOD]" : ""}`
-          : "dive: inactive",
+          : sushi
+            ? `srvX: ${sushi.server.x.toFixed(1)} | stam: ${Math.round(sushi.server.stamina)} | wasabi: ${sushi.wasabiCharges}% | tray: ${sushi.server.tray.length}`
+            : "scene: intermission",
       ].join("\n");
       if (statsText !== this.lastDebugText) {
         this.lastDebugText = statsText;
@@ -338,6 +582,7 @@ export class HudOverlay {
     }
 
     const d = state.dive;
+    const su = state.sushi;
     const sig =
       state.phase === "dive" && d
         ? [
@@ -365,20 +610,83 @@ export class HudOverlay {
             settings.showFpsOverlay ? measuredFps : 0,
             settings.targetFps,
             settings.classicTickSnap ? 1 : 0,
+            settings.reducedMotion ? 1 : 0,
             settings.colorblindPalette,
+            Math.round(settings.masterVolume * 20),
+            Math.round(settings.musicVolume * 20),
+            Math.round(settings.sfxVolume * 20),
           ].join("|")
-        : [
-            state.phase,
-            state.stateHash,
-            this.boatTab,
-            this.hasExistingSave ? 1 : 0,
-            this.recoveryNotice ?? "",
-            packReport.mode,
-            packReport.overriddenKeys,
-            settings.targetFps,
-            activeToastCount,
-            settings.showFpsOverlay ? measuredFps : 0,
-          ].join("|");
+        : state.phase === "sushi_service" && su
+          ? [
+              state.phase,
+              state.paused ? 1 : 0,
+              Math.ceil(su.remainingTicks / SIM_TICK_HZ),
+              su.lastSpurtActive ? 1 : 0,
+              su.wasabiCharges,
+              su.wasabiLowWarning ? 1 : 0,
+              Math.round(su.server.stamina),
+              su.server.moveMode,
+              su.server.tray.map((t) => t.recipeOrDrinkId).join(","),
+              su.revenueGold,
+              su.tipsGold,
+              su.dishesServed,
+              su.drinksServed,
+              su.perfectPours,
+              su.tablesCleaned,
+              su.customersWalkedOut,
+              su.passPlates.length,
+              su.customers.filter((c) => c.state === "waiting_drink").length,
+              su.cookingSlots.map((c) => `${c.recipeId ?? ""}:${c.progressSec >= c.durationSec && c.durationSec > 0 ? 1 : 0}`).join(";"),
+              su.activeQte
+                ? su.activeQte.kind === "pour_drink"
+                  ? `pour:${Math.round(su.activeQte.fillRatio * 100)}:${su.activeQte.pouring ? 1 : 0}:${su.activeQte.released ? 1 : 0}`
+                  : `wasabi:${Math.round(su.activeQte.progress * 100)}:${su.activeQte.completed ? 1 : 0}`
+                : describeSushiContextPrompt(su)?.label ?? "",
+              activeToastCount,
+              settings.showFpsOverlay ? measuredFps : 0,
+              settings.targetFps,
+              settings.classicTickSnap ? 1 : 0,
+              settings.reducedMotion ? 1 : 0,
+              settings.colorblindPalette,
+              muted ? 1 : 0,
+              Math.round(settings.masterVolume * 20),
+              Math.round(settings.musicVolume * 20),
+              Math.round(settings.sfxVolume * 20),
+            ].join("|")
+          : [
+              state.phase,
+              state.day,
+              state.timeOfDay,
+              state.weather,
+              state.meta.gold,
+              Object.entries(state.meta.pantry)
+                .map(([k, v]) => `${k}:${v}`)
+                .join(","),
+              Object.entries(state.meta.discoveredSpecies)
+                .map(([k, v]) => `${k}:${v.caughtCount}:${v.bestStar}`)
+                .join(","),
+              `${state.meta.gear.o2TankLevel}:${state.meta.gear.divingSuitLevel}:${state.meta.gear.cargoBoxLevel}:${state.meta.gear.harpoonLevel}:${state.meta.gear.knifeLevel}:${state.meta.gear.salvageDroneLevel}`,
+              `${state.meta.reputation.rank}:${state.meta.reputation.likes}`,
+              state.meta.lastDiveSummary
+                ? `${state.meta.lastDiveSummary.day}:${state.meta.lastDiveSummary.exitReason}:${state.meta.lastDiveSummary.goldFound}:${state.meta.lastDiveSummary.securedItems.length}`
+                : "",
+              state.meta.lastNightSummary
+                ? `${state.meta.lastNightSummary.day}:${state.meta.lastNightSummary.netProfitGold}:${state.meta.lastNightSummary.dishesServed}`
+                : "",
+              su
+                ? `${su.totalTicks}:${su.menu.map((m) => `${m.recipeId ?? ""}:${m.stockedServings}:${m.autoSupply ? 1 : 0}`).join(";")}`
+                : "",
+              this.boatTab,
+              this.hasExistingSave ? 1 : 0,
+              this.recoveryNotice ?? "",
+              packReport.mode,
+              packReport.overriddenKeys,
+              packReport.statusMessage,
+              settings.targetFps,
+              muted ? 1 : 0,
+              activeToastCount,
+              settings.showFpsOverlay ? measuredFps : 0,
+            ].join("|");
 
     if (sig === this.lastSignature) return;
     this.lastSignature = sig;
@@ -477,7 +785,8 @@ export class HudOverlay {
               <div class="kd-chip">Pantry: ${totalFillets} fillets</div>
             </div>
             <div class="kd-chip-group">
-              ${!isEvening ? `<button type="button" class="kd-btn kd-btn-sm" data-action="enter_sushi">Skip to Evening</button>` : ""}
+              ${muteBtnHtml}
+              ${!isEvening ? `<button type="button" class="kd-btn kd-btn-sm" data-action="enter_sushi">Night Sushi Bar →</button>` : ""}
               <button type="button" class="kd-btn kd-btn-sm" data-action="go_title">Title</button>
             </div>
           </div>
@@ -555,54 +864,7 @@ export class HudOverlay {
         }
       }
 
-      const pauseHtml = state.paused
-        ? `
-          <div class="kd-center" style="position:absolute;inset:0;background:rgba(2,8,18,0.62);">
-            <div class="kd-panel" style="width:360px;">
-              <h3 style="margin:0 0 12px;color:#fef08a;">Dive Paused</h3>
-              <div class="kd-stack" style="font-size:13px;margin-bottom:14px;">
-                <label class="kd-row">
-                  <span>Target FPS</span>
-                  <select data-setting="targetFps">
-                    <option value="30" ${settings.targetFps === 30 ? "selected" : ""}>30 FPS</option>
-                    <option value="60" ${settings.targetFps === 60 ? "selected" : ""}>60 FPS</option>
-                    <option value="120" ${settings.targetFps === 120 ? "selected" : ""}>120 FPS</option>
-                  </select>
-                </label>
-                <label class="kd-row">
-                  <span>Colorblind Mode</span>
-                  <select data-setting="colorblindPalette">
-                    <option value="none" ${settings.colorblindPalette === "none" ? "selected" : ""}>None</option>
-                    <option value="deuteranopia" ${settings.colorblindPalette === "deuteranopia" ? "selected" : ""}>Deuteranopia</option>
-                    <option value="protanopia" ${settings.colorblindPalette === "protanopia" ? "selected" : ""}>Protanopia</option>
-                    <option value="tritanopia" ${settings.colorblindPalette === "tritanopia" ? "selected" : ""}>Tritanopia</option>
-                  </select>
-                </label>
-                <label class="kd-row">
-                  <span>Classic 50 Hz Tick Snap</span>
-                  <input type="checkbox" data-setting="classicTickSnap" ${settings.classicTickSnap ? "checked" : ""} />
-                </label>
-                <label class="kd-row">
-                  <span>Reduced Motion</span>
-                  <input type="checkbox" data-setting="reducedMotion" ${settings.reducedMotion ? "checked" : ""} />
-                </label>
-                <label class="kd-row">
-                  <span>Show FPS Counter</span>
-                  <input type="checkbox" data-setting="showFpsOverlay" ${settings.showFpsOverlay ? "checked" : ""} />
-                </label>
-                <label class="kd-row">
-                  <span>Master Volume</span>
-                  <input type="range" min="0" max="1" step="0.05" value="${settings.masterVolume}" data-setting="masterVolume" />
-                </label>
-              </div>
-              <div class="kd-stack">
-                <button type="button" class="kd-btn kd-btn-primary" data-action="resume">Resume Dive</button>
-                <button type="button" class="kd-btn" data-action="go_title">Exit to Title</button>
-              </div>
-            </div>
-          </div>
-        `
-        : "";
+      const pauseHtml = state.paused ? this.renderPauseModal("Dive Paused", "Resume Dive", settings) : "";
 
       this.layerEl.innerHTML = `
         <div class="kd-hud-tl">
@@ -701,23 +963,285 @@ export class HudOverlay {
       return;
     }
 
-    // Night Sushi Bar placeholder stub for Slice 2B (sushi_prep / sushi_service / night_summary / gameover)
-    const pantryEntries = Object.entries(state.meta.pantry);
-    const totalFillets = pantryEntries.reduce((sum, [, qty]) => sum + qty, 0);
+    // Night Sushi Bar — Menu Prep screen
+    if (state.phase === "sushi_prep" && su) {
+      const totalServings = getTotalMenuServings(su);
+      const totalFillets = Object.values(state.meta.pantry).reduce((sum, qty) => sum + qty, 0);
+      const durationSec = Math.round(su.totalTicks / SIM_TICK_HZ);
+      const slotsHtml = su.menu
+        .map((slot) => {
+          const rec = getRecipeById(slot.recipeId);
+          if (!rec) {
+            return `
+              <div class="kd-menu-slot empty">
+                <span style="color:#a8a29e;font-size:12px;">Slot ${slot.slotIndex + 1} · Empty — pick fish from cold pantry</span>
+              </div>
+            `;
+          }
+          const reserveFillets = state.meta.pantry[rec.speciesId] ?? 0;
+          const canInc = reserveFillets >= rec.filletsPerServing;
+          return `
+            <div class="kd-menu-slot">
+              <div class="kd-menu-info">
+                <div class="kd-menu-title">
+                  <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>
+                  <strong>${escapeHtml(rec.name)}</strong>
+                </div>
+                <div class="kd-menu-meta">
+                  <span style="color:#fde047;">${slot.unitPriceGold}g</span> · Taste ${slot.tasteValue} · Reserve ${reserveFillets} fillet${reserveFillets === 1 ? "" : "s"}
+                </div>
+              </div>
+              <div class="kd-menu-controls">
+                <button type="button" class="kd-btn kd-btn-sm" data-action="menu_delta" data-slot="${slot.slotIndex}" data-delta="-1">−</button>
+                <span class="kd-menu-qty">${slot.stockedServings}</span>
+                <button type="button" class="kd-btn kd-btn-sm" data-action="menu_delta" data-slot="${slot.slotIndex}" data-delta="1" ${!canInc ? "disabled" : ""}>+</button>
+                <button type="button" class="kd-btn kd-btn-sm" data-action="menu_max" data-slot="${slot.slotIndex}" ${!canInc ? "disabled" : ""}>Max</button>
+                <button type="button" class="kd-btn kd-btn-sm ${slot.autoSupply ? "kd-auto-on" : ""}" data-action="menu_toggle_auto" data-slot="${slot.slotIndex}">Auto ${slot.autoSupply ? "ON" : "OFF"}</button>
+                <button type="button" class="kd-btn kd-btn-sm" data-action="menu_clear" data-slot="${slot.slotIndex}" title="Remove">×</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      const stockedRecipes = SUSHI_RECIPES.filter(
+        (r) => (state.meta.pantry[r.speciesId] ?? 0) > 0 || su.menu.some((m) => m.recipeId === r.id),
+      ).sort((a, b) => b.basePriceGold - a.basePriceGold);
+
+      const pantryHtml =
+        stockedRecipes.length > 0
+          ? stockedRecipes
+              .map((rec) => {
+                const fillets = state.meta.pantry[rec.speciesId] ?? 0;
+                const lv = getRecipeLevel(state.meta, rec.id);
+                const price = getRecipePrice(rec, lv);
+                const taste = getRecipeTaste(rec, lv);
+                const canAdd = fillets >= rec.filletsPerServing;
+                return `
+                  <div class="kd-pantry-card">
+                    <div class="kd-row">
+                      <span style="font-weight:800;font-size:12px;">
+                        <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>${escapeHtml(rec.name)}
+                      </span>
+                      <span style="color:#fde047;font-weight:800;font-size:12px;">${price}g</span>
+                    </div>
+                    <div class="kd-row" style="font-size:11px;color:#d6d3d1;margin-top:4px;">
+                      <span>Taste ${taste} · ${rec.cookDurationSec.toFixed(1)}s · ${rec.filletsPerServing} fillet</span>
+                      <span>Stock: <strong>${fillets}</strong></span>
+                    </div>
+                    <button type="button" class="kd-btn kd-btn-sm kd-btn-warm" style="width:100%;margin-top:6px;" data-action="menu_add_recipe" data-recipe="${rec.id}" ${!canAdd ? "disabled" : ""}>
+                      ${canAdd ? "+ Add Serving" : "In Menu / Empty"}
+                    </button>
+                  </div>
+                `;
+              })
+              .join("")
+          : `<div class="kd-notice" style="grid-column:1/-1;margin:0;">Your cold pantry is empty today! Skip evening to return to morning dive and harvest fresh Shallows fish.</div>`;
+
+      this.layerEl.innerHTML = `
+        <div class="kd-boat-shell">
+          <div class="kd-topbar">
+            <div class="kd-chip-group">
+              <div class="kd-chip kd-chip-warm">Day ${state.day} · Tide Lantern Sushi</div>
+              <div class="kd-chip kd-chip-gold">${state.meta.gold}g Bank</div>
+              <div class="kd-chip kd-chip-warm">Rank: ${capitalize(state.meta.reputation.rank)} (${state.meta.reputation.likes} ♥)</div>
+              <div class="kd-chip">Pantry: ${totalFillets} fillets</div>
+            </div>
+            <div class="kd-chip-group">
+              ${muteBtnHtml}
+              <button type="button" class="kd-btn kd-btn-sm" data-action="next_day">Skip to Morning</button>
+            </div>
+          </div>
+
+          <div class="kd-panel kd-izakaya-panel kd-prep-card">
+            <div class="kd-row" style="margin-bottom:10px;">
+              <div>
+                <div class="kd-kicker" style="color:#fbbf24;margin-bottom:2px;">Evening Menu Prep · Chef Kuro</div>
+                <h2 style="margin:0;font-size:20px;color:#fef3c7;">Tonight&apos;s Board (${totalServings} serving${totalServings === 1 ? "" : "s"} queued)</h2>
+              </div>
+              <div class="kd-chip-group">
+                <button type="button" class="kd-btn kd-btn-sm" data-action="menu_auto_fill" ${totalFillets + totalServings === 0 ? "disabled" : ""}>Auto-Fill Best Menu</button>
+                <button type="button" class="kd-btn kd-btn-primary" data-action="open_service" ${totalServings <= 0 ? "disabled" : ""}>Open Service (${durationSec}s) →</button>
+              </div>
+            </div>
+            <div class="kd-prep-columns">
+              <div>
+                <div class="kd-prep-heading">Menu Slots (1–5) · Toggle Auto to refill from pantry</div>
+                <div class="kd-menu-list">${slotsHtml}</div>
+              </div>
+              <div>
+                <div class="kd-prep-heading">Cold Pantry · Fresh Shallows Catch</div>
+                <div class="kd-pantry-grid">${pantryHtml}</div>
+              </div>
+            </div>
+            <div class="kd-keys-strip" style="color:#fde68a;margin-top:10px;text-align:center;">
+              A/D: Move Along Bar · Shift: Dash-Serve (No Spill!) · Space / E: Pick Up, Serve, Pour Green Tea, Grate Wasabi &amp; Bus Plates · X: Discard
+            </div>
+          </div>
+        </div>
+        ${toastHtml}
+        ${fpsHtml}
+      `;
+      return;
+    }
+
+    // Night Sushi Bar — Live active service HUD
+    if (state.phase === "sushi_service" && su) {
+      const clockPct = Math.max(0, Math.min(100, (su.remainingTicks / Math.max(1, su.totalTicks)) * 100));
+      const wasabiPct = Math.max(0, Math.min(100, (su.wasabiCharges / Math.max(1, su.maxWasabiCharges)) * 100));
+      const wasabiCls = su.wasabiCharges <= 0 ? "urgent" : su.wasabiLowWarning ? "warn" : "";
+      const stamPct = Math.max(0, Math.min(100, (su.server.stamina / Math.max(1, su.server.maxStamina)) * 100));
+      const stamCls = su.server.moveMode === "exhausted" ? "urgent" : stamPct < 30 ? "warn" : "";
+      const combo = computeServiceCombo(su);
+      const waitingTea = su.customers.filter((c) => c.state === "waiting_drink").length;
+      const trayText =
+        su.server.tray.length > 0
+          ? su.server.tray.map((item) => getRecipeById(item.recipeOrDrinkId)?.shortName ?? item.recipeOrDrinkId).join(" + ")
+          : "Empty";
+
+      let bottomHtml = "";
+      if (su.activeQte?.kind === "pour_drink") {
+        const pct = Math.max(0, Math.min(100, su.activeQte.fillRatio * 100));
+        const inSweet = su.activeQte.fillRatio >= TUNING.sushi.pourSweetMin && su.activeQte.fillRatio <= TUNING.sushi.pourSweetMax;
+        bottomHtml = `
+          <div class="kd-qte-card kd-qte-warm" style="width:360px;">
+            <div class="kd-qte-title">🍵 GREEN TEA POUR · ${Math.round(pct)}%</div>
+            <div class="kd-pour-track">
+              <div class="kd-pour-good"></div>
+              <div class="kd-pour-sweet"></div>
+              <div class="kd-pour-fill ${inSweet ? "sweet" : ""}" style="width:${pct.toFixed(1)}%;"></div>
+            </div>
+            <div style="font-size:11px;color:#fef3c7;margin-top:5px;">
+              ${su.activeQte.released ? "Checking cup balance…" : "HOLD SPACE / CLICK / S TO POUR — RELEASE IN GREEN (72%–88%)!"}
+            </div>
+          </div>
+        `;
+      } else if (su.activeQte?.kind === "grate_wasabi") {
+        const pct = Math.max(0, Math.min(100, su.activeQte.progress * 100));
+        bottomHtml = `
+          <div class="kd-qte-card kd-qte-warm" style="width:360px;">
+            <div class="kd-qte-title">🌿 WASABI GRATER · ${su.wasabiCharges}% / ${su.maxWasabiCharges}%</div>
+            <div class="kd-bar-track" style="height:14px;">
+              <div class="kd-bar-fill kd-bar-wasabi" style="width:${pct.toFixed(1)}%;"></div>
+            </div>
+            <div style="font-size:11px;color:#dcfce7;margin-top:5px;">
+              ${su.activeQte.completed ? "Fresh mound ready!" : "TAP SPACE / W–S (OR HOLD SPACE) TO GRIND FRESH WASABI!"}
+            </div>
+          </div>
+        `;
+      } else {
+        const prompt = describeSushiContextPrompt(su);
+        if (su.wasabiCharges <= 0) {
+          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ WASABI EMPTY — HEAD FAR LEFT TO GRIND!</div>`;
+        }
+        if (prompt) {
+          bottomHtml += `<div class="kd-prompt-pill kd-prompt-warm">${escapeHtml(prompt.label)}</div>`;
+        } else {
+          bottomHtml += `<div class="kd-station-hint">Wasabi [Left] · Chef Kuro Pass (${su.passPlates.length} ready) · Tea Urn (${waitingTea} waiting) · Seats 1–6 · Bus [Space] · Dash [Shift]</div>`;
+        }
+      }
+
+      const pauseHtml = state.paused ? this.renderPauseModal("Service Paused", "Resume Service", settings) : "";
+
+      this.layerEl.innerHTML = `
+        <div class="kd-hud-tl">
+          <div class="kd-meter-box kd-meter-warm ${su.lastSpurtActive ? "urgent" : ""}">
+            <div class="kd-meter-head">
+              <span style="color:#fef08a;">${su.lastSpurtActive ? "🔥 LAST SPURT" : `NIGHT ${state.day} SERVICE`}</span>
+              <span>${formatClock(su.remainingTicks)}</span>
+            </div>
+            <div class="kd-bar-track">
+              <div class="kd-bar-fill ${su.lastSpurtActive ? "kd-bar-o2 urgent" : "kd-bar-clock"}" style="width:${clockPct.toFixed(1)}%;"></div>
+            </div>
+            <div class="kd-mini-meters">
+              <div>
+                <div class="kd-mini-head"><span>WASABI</span><span>${su.wasabiCharges}%</span></div>
+                <div class="kd-bar-track" style="height:8px;">
+                  <div class="kd-bar-fill kd-bar-wasabi ${wasabiCls}" style="width:${wasabiPct.toFixed(1)}%;"></div>
+                </div>
+              </div>
+              <div>
+                <div class="kd-mini-head"><span>${su.server.moveMode === "exhausted" ? "TIRED" : "STAMINA"}</span><span>${Math.round(su.server.stamina)}%</span></div>
+                <div class="kd-bar-track" style="height:8px;">
+                  <div class="kd-bar-fill kd-bar-o2 ${stamCls}" style="width:${stamPct.toFixed(1)}%;"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="kd-hud-tr">
+          <div class="kd-meter-box kd-meter-warm">
+            <div class="kd-meter-head">
+              <span style="color:#fde047;">REGISTER · ${su.revenueGold + su.tipsGold}g</span>
+              <span class="kd-combo-pill">×${combo.multiplier.toFixed(1)}</span>
+            </div>
+            <div class="kd-row" style="font-size:11px;color:#fef3c7;">
+              <span>Sales ${su.revenueGold}g</span>
+              <span style="color:#86efac;">Tips +${su.tipsGold}g</span>
+              <span>Dishes ${su.dishesServed}</span>
+            </div>
+            <div class="kd-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
+              <span>Tea ${su.drinksServed}${su.perfectPours > 0 ? ` (${su.perfectPours}★)` : ""}</span>
+              <span>Tray: ${escapeHtml(trayText)}</span>
+            </div>
+          </div>
+          <div class="kd-chip-group">
+            ${muteBtnHtml}
+            <button type="button" class="kd-btn kd-btn-sm" data-action="ack_summary">Close Early</button>
+          </div>
+        </div>
+
+        <div class="kd-hud-bc">${bottomHtml}</div>
+        ${toastHtml}
+        ${pauseHtml}
+        ${fpsHtml}
+      `;
+      return;
+    }
+
+    // End-of-Night Payout Ledger (`night_summary`)
+    if (state.phase === "night_summary") {
+      const sum = state.meta.lastNightSummary;
+      const profit = sum?.netProfitGold ?? 0;
+      const rankedUp = sum && sum.rankAfter !== sum.rankBefore;
+      this.layerEl.innerHTML = `
+        <div class="kd-center" style="height:100%;">
+          <div class="kd-panel kd-izakaya-panel kd-summary-card">
+            <div class="kd-kicker" style="color:#fbbf24;">Day ${sum?.day ?? state.day} · End-of-Night Payout Ledger</div>
+            <h2 style="margin:0 0 6px;color:#fef3c7;">Tide Lantern Closing Register</h2>
+            ${rankedUp ? `<div class="kd-notice">Reputation Rank Up! ${capitalize(sum.rankBefore)} → <strong>${capitalize(sum.rankAfter)}</strong></div>` : ""}
+            <div class="kd-summary-grid">
+              <div class="kd-stat-tile kd-stat-warm"><div class="kd-stat-label">Sales Revenue</div><div class="kd-stat-val" style="color:#fde047;">+${sum?.revenueGold ?? 0}g</div></div>
+              <div class="kd-stat-tile kd-stat-warm"><div class="kd-stat-label">Tips &amp; Combo</div><div class="kd-stat-val" style="color:#86efac;">+${sum?.tipsGold ?? 0}g</div></div>
+              <div class="kd-stat-tile kd-stat-warm"><div class="kd-stat-label">Net Profit</div><div class="kd-stat-val" style="color:${profit >= 0 ? "#fde047" : "#fda4af"};">${profit >= 0 ? "+" : ""}${profit}g</div></div>
+            </div>
+            <div class="kd-catch-rows">
+              <div class="kd-catch-row"><span>Dishes Served</span><strong>${sum?.dishesServed ?? 0}</strong></div>
+              <div class="kd-catch-row"><span>Green Teas Poured</span><strong>${sum?.drinksServed ?? 0} (${sum?.perfectPours ?? 0} perfect)</strong></div>
+              <div class="kd-catch-row"><span>Satisfied / Walkouts</span><strong>${sum?.customersSatisfied ?? 0} happy · ${sum?.customersWalkedOut ?? 0} left</strong></div>
+              <div class="kd-catch-row"><span>Wasted Portions</span><strong>${sum?.dishesWasted ?? 0}</strong></div>
+              <div class="kd-catch-row"><span>Operating Expense</span><strong style="color:#fda4af;">−${sum?.operatingExpenseGold ?? 0}g</strong></div>
+              <div class="kd-catch-row"><span>Likes Earned · Rank</span><strong style="color:#fb7185;">+${sum?.likesEarned ?? 0} ♥ · ${capitalize(state.meta.reputation.rank)}</strong></div>
+            </div>
+            <div class="kd-row">
+              <span style="font-size:13px;color:#fef3c7;">Saved Bank: <strong style="color:#fde047;">${state.meta.gold}g</strong></span>
+              <button type="button" class="kd-btn kd-btn-primary" data-action="next_day">Start Day ${state.day + 1} Morning →</button>
+            </div>
+          </div>
+        </div>
+        ${fpsHtml}
+      `;
+      return;
+    }
+
+    // Fallback (`gameover` recovery screen)
     this.layerEl.innerHTML = `
       <div class="kd-center" style="height:100%;">
         <div class="kd-panel kd-summary-card" style="text-align:center;">
-          <div class="kd-kicker">Day ${state.day} · Evening Intermission</div>
-          <h2 style="margin:0 0 8px;color:#fef08a;">Night Sushi Bar (Slice 2B Stub)</h2>
-          <p class="kd-sub" style="margin-bottom:14px;">
-            Full evening counter service, drink pouring, wasabi grating, and staff management arrive in Slice 2B.
-            Today&apos;s catch has been appraised at dockside (<strong style="color:#fde047;">${state.meta.gold}g</strong> banked) and stored fresh in cold pantry.
-          </p>
-          <div class="kd-stat-tile" style="margin-bottom:16px;">
-            <div class="kd-stat-label">Cold Pantry Stock</div>
-            <div class="kd-stat-val">${totalFillets} fillets across ${pantryEntries.length} species</div>
-          </div>
-          <button type="button" class="kd-btn kd-btn-primary" data-action="next_day">Advance to Next Day (Day ${state.day + 1})</button>
+          <div class="kd-kicker">Day ${state.day}</div>
+          <h2 style="margin:0 0 8px;color:#fef08a;">Returning to Harbor Deck</h2>
+          <button type="button" class="kd-btn kd-btn-primary" data-action="ack_summary">Continue on Boat</button>
         </div>
       </div>
       ${fpsHtml}

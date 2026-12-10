@@ -2,8 +2,8 @@
  * Canonical fixed-timestep 50 Hz simulation transition kernel:
  *   stepSim(state: SimState, input: InputFrame) -> StepResult
  *
- * Strictly pure, DOM-free, zero Math.random(). Night Sushi Bar phases are
- * cleanly stubbed for Slice 2B with a single transition to the next morning.
+ * Strictly pure, DOM-free, zero Math.random(). Drives both Blue Hole Shallows
+ * diving and the full Night Sushi Bar prep/service/ledger phases.
  */
 import {
   createInitialSimState,
@@ -16,6 +16,14 @@ import {
 import { stepDive } from "./dive.js";
 import { advanceToNextDay, applyBuyGearUpgrade } from "./meta.js";
 import { DeterministicRng, finalizeSimState } from "./prng.js";
+import {
+  applySetMenuSlot,
+  closeSushiService,
+  createSushiPrepState,
+  openSushiService,
+  refundMenuStockToPantry,
+  stepSushiService,
+} from "./sushi.js";
 import { createDiveState } from "./worldGen.js";
 
 function handleMenuCommand(
@@ -66,7 +74,7 @@ function handleMenuCommand(
     case "launch_dive": {
       if (state.phase !== "boat") return null;
       if (state.timeOfDay === "evening") {
-        // Slice 2A: redirect evening boat launch cleanly into the Night Sushi stub
+        // Redirect evening boat launch straight into Night Sushi Menu Prep
         events.push({ type: "phase_changed", tick: nextTick, from: "boat", to: "sushi_prep" });
         events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm" });
         return {
@@ -84,7 +92,7 @@ function handleMenuCommand(
           paused: false,
           hitstopTicks: 0,
           dive: null,
-          sushi: null,
+          sushi: createSushiPrepState(state.day, state.nightDiveUsedToday),
           meta: state.meta,
         };
       }
@@ -133,15 +141,45 @@ function handleMenuCommand(
         paused: false,
         hitstopTicks: 0,
         dive: null,
-        sushi: null,
+        sushi: createSushiPrepState(state.day, state.nightDiveUsedToday),
         meta: state.meta,
       };
     }
 
     case "open_sushi_service": {
-      // Slice 2A placeholder: Night Sushi service advances cleanly into next morning
-      if (state.phase !== "sushi_prep") return null;
-      return advanceToNextDay(state, nextTick, events);
+      return openSushiService(state, nextTick, events);
+    }
+
+    case "set_menu_slot": {
+      if ((state.phase !== "sushi_prep" && state.phase !== "sushi_service") || !state.sushi) return null;
+      const updated = applySetMenuSlot(
+        state.meta,
+        state.sushi,
+        command.slotIndex,
+        command.recipeId,
+        command.servings,
+        command.autoSupply,
+        nextTick,
+        events,
+      );
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: updated.sushi,
+        meta: updated.meta,
+      };
     }
 
     case "acknowledge_summary": {
@@ -164,11 +202,18 @@ function handleMenuCommand(
           paused: false,
           hitstopTicks: 0,
           dive: null,
-          sushi: null,
+          sushi: dest === "sushi_prep" ? createSushiPrepState(state.day, state.nightDiveUsedToday) : null,
           meta: state.meta,
         };
       }
-      if (state.phase === "sushi_prep" || state.phase === "sushi_service" || state.phase === "night_summary") {
+      if (state.phase === "sushi_prep") {
+        const refundedMeta = refundMenuStockToPantry(state.meta, state.sushi);
+        return advanceToNextDay({ ...state, meta: refundedMeta }, nextTick, events);
+      }
+      if (state.phase === "sushi_service" && state.sushi) {
+        return closeSushiService(state, state.sushi, state.meta, state.rngState, nextTick, events);
+      }
+      if (state.phase === "night_summary") {
         return advanceToNextDay(state, nextTick, events);
       }
       if (state.phase === "gameover") {
@@ -272,8 +317,7 @@ function handleMenuCommand(
       };
     }
 
-    // Slice 2B sushi commands are cleanly ignored as deterministic no-ops in Slice 2A
-    case "set_menu_slot":
+    // Future Wave meta commands remain deterministic no-ops in Slice 2B
     case "enhance_recipe":
     case "research_recipe":
     case "recruit_staff":
@@ -296,7 +340,9 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
     }
   }
 
-  if (input.pausePressed && state.phase === "dive") {
+  const canPause =
+    state.phase === "dive" || (state.phase === "sushi_service" && state.sushi?.activeQte === null);
+  if (input.pausePressed && canPause) {
     const nextPaused = !state.paused;
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.5 });
     return {
@@ -315,7 +361,7 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
         paused: nextPaused,
         hitstopTicks: state.hitstopTicks,
         dive: state.dive,
-        sushi: null,
+        sushi: state.sushi,
         meta: state.meta,
       }),
       events,
@@ -339,7 +385,7 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
         paused: true,
         hitstopTicks: state.hitstopTicks,
         dive: state.dive,
-        sushi: null,
+        sushi: state.sushi,
         meta: state.meta,
       }),
       events,
@@ -363,7 +409,7 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
         paused: false,
         hitstopTicks: state.hitstopTicks - 1,
         dive: state.dive,
-        sushi: null,
+        sushi: state.sushi,
         meta: state.meta,
       }),
       events,
@@ -372,6 +418,11 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
 
   if (state.phase === "dive" && state.dive) {
     const nextBase = stepDive(state, state.dive, input, nextTick, events);
+    return { state: finalizeSimState(nextBase), events };
+  }
+
+  if (state.phase === "sushi_service" && state.sushi) {
+    const nextBase = stepSushiService(state, state.sushi, input, nextTick, events);
     return { state: finalizeSimState(nextBase), events };
   }
 
@@ -391,7 +442,7 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
       paused: false,
       hitstopTicks: 0,
       dive: null,
-      sushi: null,
+      sushi: state.phase === "sushi_prep" ? state.sushi : null,
       meta: state.meta,
     }),
     events,

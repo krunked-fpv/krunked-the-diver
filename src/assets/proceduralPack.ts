@@ -582,6 +582,287 @@ function drawWeaponOrPickup(s: PixelSurface, key: string, frame: number): void {
   s.outline(0x06121e);
 }
 
+function drawSushiAsset(s: PixelSurface, key: string, frame: number, totalFrames: number): void {
+  const phase = (frame / Math.max(1, totalFrames)) * Math.PI * 2;
+  const bob = Math.round(Math.sin(phase) * 1.1);
+
+  if (key === "sushi_server_idle" || key === "sushi_server_walk" || key === "sushi_server_sprint") {
+    const isWalk = key === "sushi_server_walk";
+    const isSprint = key === "sushi_server_sprint";
+    const cx = Math.floor(s.w * 0.5) + (isSprint ? 2 : 0);
+    const lean = isSprint ? 3 : 0;
+    const stride = isSprint ? Math.round(Math.sin(phase) * 6) : isWalk ? Math.round(Math.sin(phase) * 4) : 0;
+    const bounce = isSprint ? Math.abs(Math.round(Math.cos(phase) * 2)) : isWalk ? Math.abs(bob) : (frame % 2 === 0 ? 0 : 1);
+
+    // Trailing golden hachimaki headband tails
+    const tailWave = Math.round(Math.sin(phase * 1.5) * (isSprint ? 3 : 1));
+    s.line(cx - 5 + lean, 12 + bounce, cx - (isSprint ? 15 : 10), 14 + bounce + tailWave, 0xfacc15, 2.4);
+    s.line(cx - 5 + lean, 14 + bounce, cx - (isSprint ? 13 : 9), 18 + bounce - tailWave, 0xf59e0b, 1.8);
+
+    // Legs & dark reef boots
+    s.rect(cx - 5 - stride, 36 + bounce, 4, 8, 0x1e293b);
+    s.rect(cx + 1 + stride, 36 + bounce, 4, 8, 0x0f172a);
+    s.rect(cx - 6 - stride, 43, 6, 3, 0x0284c7);
+    s.rect(cx + 1 + stride, 43, 6, 3, 0x0369a1);
+
+    // Sturdy diver torso in teal izakaya happi & warm cream apron
+    s.ellipse(cx + lean * 0.5, 29 + bounce, 8.8, 9.2, 0x0f766e);
+    s.ellipse(cx + lean * 0.5 + 1, 29 + bounce, 6.2, 8.2, 0x14b8a6);
+    s.rect(cx - 5 + lean * 0.5, 25 + bounce, 11, 13, 0xfef3c7);
+    s.rect(cx - 7 + lean * 0.5, 25 + bounce, 14, 3, 0xb45309); // obi sash
+    s.rect(cx - 3 + lean * 0.5, 29 + bounce, 6, 5, 0xfde68a); // front pocket
+
+    // Extended serving forearm & wooden lacquer tray
+    const trayX = cx + 7 + lean;
+    const trayY = 23 + bounce;
+    s.line(cx + 3 + lean * 0.5, 26 + bounce, trayX + 2, trayY + 2, 0xf1c27d, 3);
+    s.rect(trayX - 2, trayY, 10, 2, 0x7c2d12);
+    s.rect(trayX - 1, trayY - 1, 8, 1, 0xfbbf24);
+
+    // Head, warm beard stubble, tousled dark hair & golden hachimaki band
+    const hx = cx + lean;
+    const hy = 14 + bounce;
+    s.ellipse(hx, hy, 7.2, 6.8, 0xf1c27d);
+    s.ellipse(hx, hy + 3.4, 6.4, 3.3, 0x92400e, 145); // cheerful diver beard
+    s.ellipse(hx - 0.5, hy - 3.6, 7.4, 4.1, 0x1c1917);
+    s.rect(hx - 7, hy - 3, 14, 3, 0xfacc15); // hachimaki
+    s.rect(hx + 2, hy - 3, 3, 3, 0xfef08a);
+    s.px(hx + 3, hy, 0x0f172a);
+    s.px(hx + 3, hy + 1, 0x0f172a);
+    s.px(hx + 5, hy, 0x0f172a);
+    s.rect(hx + 2, hy + 3, 3, 1, 0xfffbeb); // confident smile
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_chef_work") {
+    const chop = frame === 1 ? 5 : frame === 2 ? 2 : frame === 3 ? -1 : 0;
+    const cx = 20;
+    // Broad stoic Chef Kuro silhouette in dark cedar kitchen coat & ivory kimono lapels
+    s.rect(cx - 10, 22, 20, 22, 0xf8fafc);
+    s.rect(cx - 10, 32, 20, 12, 0x1e293b); // charcoal waist apron
+    s.rect(cx - 10, 31, 20, 3, 0xd97706); // amber sash cord
+    s.line(cx - 6, 22, cx + 1, 31, 0x334155, 2);
+    s.line(cx + 6, 22, cx - 1, 31, 0x334155, 2);
+    s.px(cx + 3, 25, 0x0f172a);
+    s.px(cx + 3, 28, 0x0f172a);
+
+    // Shoulders & head with dark skin tone, stark white hachimaki headband & gleaming shades
+    s.ellipse(cx, 13, 7.4, 7.2, 0x6f432a);
+    s.ellipse(cx, 8.8, 7.5, 3.2, 0x1c1917);
+    s.rect(cx - 8, 8, 16, 3, 0xf8fafc); // crisp white headband
+    s.rect(cx + 7, 9, 4, 2, 0xe2e8f0);
+    // Iconic reflective chef sunglasses
+    s.rect(cx - 6, 11, 5, 3, 0x090d16);
+    s.rect(cx + 1, 11, 5, 3, 0x090d16);
+    s.px(cx, 12, 0x94a3b8);
+    s.px(cx - 5, 11, 0x7dd3fc);
+    s.px(cx + 2, 11, 0x7dd3fc);
+    s.rect(cx - 2, 17, 4, 1, 0x3b1f12);
+
+    // Arms & gleaming yanagiba sashimi blade chopping rhythmically
+    s.line(cx - 8, 25, cx - 4, 33, 0x6f432a, 3.2);
+    s.line(cx + 8, 25, cx + 11, 29 + chop * 0.5, 0x6f432a, 3.2);
+    s.line(cx + 11, 29 + chop * 0.5, cx + 18, 24 + chop, 0xe2e8f0, 2.5);
+    s.line(cx + 12, 28 + chop * 0.5, cx + 18, 23 + chop, 0xffffff, 1);
+    s.rect(cx + 9, 28 + Math.round(chop * 0.5), 3, 3, 0x92400e);
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_staff_hall" || key === "sushi_guest_a" || key === "sushi_guest_b") {
+    const cx = 17;
+    const isStaff = key === "sushi_staff_hall";
+    const isGuestA = key === "sushi_guest_a";
+    const coat = isStaff ? 0xdc2626 : isGuestA ? 0x1d4ed8 : 0xd97706;
+    const coatHi = isStaff ? 0xf87171 : isGuestA ? 0x3b82f6 : 0xfbbf24;
+    const skin = isGuestA ? 0xe8b48a : 0xf5cfa8;
+    const hair = isStaff ? 0x1c1917 : isGuestA ? 0x334155 : 0x451a03;
+    const stride = frame % 2 === 0 ? 2 : -2;
+
+    s.rect(cx - 5 - stride * 0.5, 34, 4, 9, 0x1e293b);
+    s.rect(cx + 1 + stride * 0.5, 34, 4, 9, 0x0f172a);
+    s.ellipse(cx, 27 + bob, 8.2, 8.8, coat);
+    s.ellipse(cx - 1.2, 26 + bob, 5.2, 6.8, coatHi);
+    if (isStaff) {
+      s.rect(cx - 5, 25 + bob, 10, 11, 0xfef3c7);
+    } else if (isGuestA) {
+      s.rect(cx - 6, 22 + bob, 12, 3, 0xf8fafc); // striped collar scarf
+      s.rect(cx - 4, 29 + bob, 8, 2, 0x93c5fd);
+    } else {
+      s.rect(cx - 6, 22 + bob, 12, 3, 0xfef08a); // warm saffron kimono collar
+      s.rect(cx - 7, 29 + bob, 14, 3, 0x9f1239); // crimson obi
+    }
+    s.ellipse(cx, 13 + bob, 6.6, 6.4, skin);
+    s.ellipse(cx, 9 + bob, 6.8, 3.8, hair);
+    if (isGuestA) {
+      // Cozy knit harbor beanie
+      s.ellipse(cx, 7.2 + bob, 6.4, 3.6, 0x0f766e);
+      s.rect(cx - 7, 9 + bob, 14, 2, 0x2dd4bf);
+    } else if (!isStaff) {
+      // Hair bun with jade pin
+      s.ellipse(cx, 4.5 + bob, 3.2, 2.8, hair);
+      s.line(cx - 4, 4 + bob, cx + 4, 5 + bob, 0x34d399, 1);
+    }
+    s.px(cx - 3, 13 + bob, 0x0f172a);
+    s.px(cx + 2, 13 + bob, 0x0f172a);
+    s.px(cx - 4, 15 + bob, 0xfb7185, 160);
+    s.px(cx + 3, 15 + bob, 0xfb7185, 160);
+    s.rect(cx - 2, 16 + bob, 3, 1, 0x7c2d12);
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_counter_tile") {
+    // Rich varnished hinoki cypress countertop + recessed cedar slatted front panel
+    s.rect(0, 0, 32, 3, 0xfde68a); // sunlit warm lip sheen
+    s.rect(0, 3, 32, 7, 0xd99b52); // thick cypress slab
+    s.rect(0, 5, 32, 1, 0xc2803a);
+    s.rect(frame === 0 ? 4 : 14, 7, 10, 1, 0xe8b572);
+    s.rect(0, 10, 32, 3, 0x6b3a19); // counter overhang drop shadow
+    s.rect(0, 13, 32, 16, 0x4b2611); // rich walnut backing
+    for (let sx = 1; sx < 32; sx += 5) {
+      s.rect(sx, 14, 3, 14, 0x7c431f);
+      s.rect(sx, 14, 1, 14, 0x925229);
+    }
+    s.rect(0, 13, 32, 1, 0xf59e0b, 120); // brass trim line
+    s.rect(0, 29, 32, 3, 0x2b1509); // dark baseboard kickplate
+    return;
+  }
+
+  if (key === "sushi_wasabi_station") {
+    const shift = frame === 1 ? 2 : 0;
+    // Bamboo tray mat
+    s.rect(3, 25, 34, 8, 0x854d0e);
+    s.rect(4, 26, 32, 5, 0xca8a04);
+    for (let x = 7; x < 34; x += 5) s.rect(x, 26, 1, 5, 0xa16207);
+    // Traditional tilted wooden oroshigane grater paddle
+    s.tri(8, 26, 20, 8, 30, 12, 0xd6b27c);
+    s.tri(8, 26, 30, 12, 20, 29, 0xb88f55);
+    s.tri(12, 24, 20, 12, 26, 15, 0xe2e8f0); // fine steel/sharkskin teeth
+    // Fresh bright emerald mound of grated wasabi paste
+    s.ellipse(17, 23, 6.2, 4.4, 0x22c55e);
+    s.ellipse(16, 21.6, 4.4, 3.0, 0x86efac);
+    s.px(15, 20, 0xdcfce7);
+    // Gnarled green wasabi rhizome held against paddle
+    s.line(23 + shift, 19 - shift, 33 + shift, 10 - shift, 0x15803d, 5.2);
+    s.line(23 + shift, 18 - shift, 32 + shift, 10 - shift, 0x4ade80, 2.4);
+    s.rect(32 + shift, 7 - shift, 3, 3, 0x166534);
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_tea_dispenser") {
+    const glow = frame === 0 ? 0x34d399 : 0xfde047;
+    // Cedar stand plinth
+    s.rect(5, 35, 26, 6, 0x5c2e14);
+    s.rect(6, 35, 24, 2, 0xa16207);
+    // Ceramic yunomi drip saucer under spout
+    s.rect(22, 31, 8, 4, 0xe7e5e4);
+    s.rect(23, 30, 6, 2, 0x22c55e);
+    // Hammered iron tetsubin green-tea urn body
+    s.ellipse(16, 24, 10.5, 12, 0x1f2937);
+    s.ellipse(14, 23, 7.2, 10, 0x374151);
+    s.rect(6, 20, 20, 6, 0x047857); // emerald lacquer band
+    s.rect(6, 19, 20, 1, 0xf59e0b);
+    s.rect(6, 26, 20, 1, 0xf59e0b);
+    s.ellipse(16, 23, 2.4, 2.4, glow); // warm brew indicator gem
+    // Brass lid, finial knob & curved pouring spout
+    s.ellipse(16, 12, 8.5, 3.2, 0xb45309);
+    s.ellipse(16, 8.8, 3.0, 2.4, 0xfacc15);
+    s.line(25, 21, 29, 25, 0xf59e0b, 3);
+    s.line(29, 25, 27, 29, 0x22c55e, frame === 1 ? 2 : 0.9);
+    // Side arch handle
+    s.line(6, 17, 3, 24, 0x9ca3af, 2);
+    s.line(3, 24, 6, 30, 0x9ca3af, 2);
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_beer_tap") {
+    s.rect(8, 34, 20, 7, 0x451a03);
+    s.rect(14, 14, 8, 21, 0xd97706);
+    s.rect(15, 14, 3, 21, 0xfde047);
+    s.rect(12, 11, 14, 5, 0xb45309);
+    s.line(18, 11, 21, 4, 0x1e293b, 2.6);
+    s.ellipse(21, 4, 2.4, 2.4, 0xfef08a);
+    s.rect(24, 15, 3, 6, 0xf59e0b);
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_plate_nigiri") {
+    const toppings = [0xfb7185, 0xfacc15, 0x60a5fa, 0xef4444];
+    const highlights = [0xffe4e6, 0xfef9c3, 0xdbeafe, 0xfca5a5];
+    const top = toppings[frame % toppings.length]!;
+    const hi = highlights[frame % highlights.length]!;
+    // Dark lacquer geta wood serving slab
+    s.rect(2, 10, 20, 4, 0x292524);
+    s.rect(3, 10, 18, 1, 0xf59e0b);
+    s.rect(5, 14, 3, 2, 0x1c1917);
+    s.rect(16, 14, 3, 2, 0x1c1917);
+    // Twin plump nigiri pieces
+    for (const nx of [8, 16]) {
+      s.ellipse(nx, 8.8, 3.6, 2.4, 0xfffbeb);
+      s.ellipse(nx, 6.8, 4.1, 2.1, top);
+      s.rect(nx - 2, 5, 4, 1, hi);
+      s.rect(nx - 1, 5, 2, 6, 0x052e16); // crisp nori ribbon
+    }
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_plate_special") {
+    const accents = [0xfb7185, 0xfbbf24, 0x38bdf8, 0xe11d48];
+    const hiAcc = [0xffedd5, 0xfef9c3, 0xe0f2fe, 0xfda4af];
+    const cMain = accents[frame % accents.length]!;
+    const cHi = hiAcc[frame % hiAcc.length]!;
+    // Ornate gold-trimmed sashimi boat platter
+    s.tri(1, 10, 6, 15, 6, 10, 0x1c1917);
+    s.rect(6, 10, 16, 5, 0x1c1917);
+    s.tri(22, 10, 22, 15, 27, 10, 0x1c1917);
+    s.rect(3, 10, 22, 1, 0xfacc15);
+    // Green shiso garnish leaf + fanned jewel sashimi slices + wasabi gem
+    s.ellipse(11, 8, 5.2, 3.2, 0x15803d);
+    s.ellipse(10, 7, 3.8, 2.6, cMain);
+    s.ellipse(15, 6.4, 4.1, 2.8, cMain);
+    s.ellipse(19.5, 7.4, 3.4, 2.4, cMain);
+    s.rect(9, 5, 2, 1, cHi);
+    s.rect(14, 4, 3, 1, cHi);
+    s.ellipse(22, 8.8, 2.0, 1.5, 0x4ade80);
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_cup_tea") {
+    s.ellipse(8, 11, 5.2, 5.8, 0xd6d3d1);
+    s.rect(3, 6, 10, 9, 0x78716c);
+    s.rect(4, 9, 8, 3, 0xa8a29e);
+    s.ellipse(8, 5.6, 5.0, 2.2, 0x22c55e); // glowing jade matcha surface
+    s.ellipse(7, 5.2, 2.4, 1.0, 0xbbf7d0);
+    s.outline(0x140c08);
+    return;
+  }
+
+  if (key === "sushi_mug_beer") {
+    s.rect(4, 6, 9, 13, 0xf59e0b);
+    s.rect(5, 8, 3, 9, 0xfde047);
+    s.line(13, 9, 16, 12, 0xe2e8f0, 2);
+    s.line(16, 12, 13, 16, 0xe2e8f0, 2);
+    s.ellipse(8.5, 5.5, 5.0, 2.8, 0xfffbeb);
+    s.outline(0x140c08);
+    return;
+  }
+
+  // sushi_trash_plate
+  s.ellipse(11, 10.5, 8.6, 2.4, 0x57534e);
+  s.ellipse(10.5, 8.2, 7.6, 2.2, 0x78716c);
+  s.ellipse(12, 6.2, 6.2, 1.8, 0xa8a29e);
+  s.line(4, 5, 19, 8, 0xd97706, 1.3);
+  s.line(5, 7, 19, 5, 0xb45309, 1.2);
+  s.outline(0x140c08);
+}
+
 function rasterizeEntryFrame(entry: SpriteManifestEntry, frame: number): PixelSurface {
   const s = new PixelSurface(entry.width, entry.height);
   if (entry.category === "diver") {
@@ -590,6 +871,12 @@ function rasterizeEntryFrame(entry: SpriteManifestEntry, frame: number): PixelSu
     drawFish(s, entry.key, frame, entry.frames);
   } else if (entry.category === "environment" || entry.category === "boat") {
     drawEnvironmentOrProp(s, entry.key, frame);
+  } else if (
+    entry.category === "sushi_character" ||
+    entry.category === "sushi_station" ||
+    entry.category === "sushi_food"
+  ) {
+    drawSushiAsset(s, entry.key, frame, entry.frames);
   } else {
     drawWeaponOrPickup(s, entry.key, frame);
   }

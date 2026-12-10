@@ -16,7 +16,9 @@ import {
   type GearUpgradeKey,
   type MetaState,
   type PixelScaleOption,
+  type RecipeProgress,
   type RenderSettings,
+  type ReputationRank,
   type SaveData,
   type SaveDataPayload,
   type SimState,
@@ -48,6 +50,7 @@ const VALID_FPS = new Set<TargetFps>([30, 60, 120]);
 const VALID_PALETTE = new Set<ColorblindPalette>(["none", "deuteranopia", "protanopia", "tritanopia"]);
 const VALID_PIXEL_SCALE = new Set<PixelScaleOption>(["auto", 1, 2, 3, 4]);
 const VALID_PACK = new Set<AssetPackMode>(["builtin", "custom"]);
+const VALID_RANK = new Set<ReputationRank>(["coal", "bronze", "silver", "gold", "platinum", "diamond"]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -179,12 +182,36 @@ function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData }
       ? gearRaw["equippedFirearmId"]
       : null;
 
+  const recipes: RecipeProgress[] = [];
+  if (Array.isArray(metaRaw["recipes"])) {
+    for (const entry of metaRaw["recipes"]) {
+      if (!isRecord(entry) || typeof entry["recipeId"] !== "string" || entry["recipeId"].length === 0) continue;
+      recipes.push({
+        recipeId: entry["recipeId"],
+        unlocked: Boolean(entry["unlocked"]),
+        level: Math.floor(finiteNumber(entry["level"], 1, 1, 10)),
+        timesServed: Math.floor(finiteNumber(entry["timesServed"], 0, 0, 1_000_000)),
+      });
+    }
+  }
+
+  const repRaw = isRecord(metaRaw["reputation"]) ? metaRaw["reputation"] : {};
+  const rankCandidate = repRaw["rank"] as ReputationRank;
+  const reputation = {
+    rank: VALID_RANK.has(rankCandidate) ? rankCandidate : baseMeta.reputation.rank,
+    likes: Math.floor(finiteNumber(repRaw["likes"], 0, 0, 10_000_000)),
+    highestDishTaste: Math.floor(finiteNumber(repRaw["highestDishTaste"], 0, 0, 10_000)),
+    researchedRecipeCount: Math.floor(finiteNumber(repRaw["researchedRecipeCount"], 0, 0, 1_000)),
+    bestNightRevenueGold: Math.floor(finiteNumber(repRaw["bestNightRevenueGold"], 0, 0, 100_000_000)),
+  };
+
   const lifeRaw = metaRaw["lifetime"];
   const meta: MetaState = {
     ...baseMeta,
     gold: Math.floor(finiteNumber(metaRaw["gold"], 0, 0, 100_000_000)),
     pearlTokens: Math.floor(finiteNumber(metaRaw["pearlTokens"], 0, 0, 1_000_000)),
     pantry,
+    recipes,
     gear: {
       o2TankLevel: clampGear("o2TankLevel", gearRaw["o2TankLevel"]),
       divingSuitLevel: clampGear("divingSuitLevel", gearRaw["divingSuitLevel"]),
@@ -197,6 +224,7 @@ function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData }
       weaponBlueprints: {},
     },
     discoveredSpecies,
+    reputation,
     lifetime: {
       totalDives: Math.floor(finiteNumber(lifeRaw["totalDives"], 0, 0, 1_000_000)),
       failedDives: Math.floor(finiteNumber(lifeRaw["failedDives"], 0, 0, 1_000_000)),

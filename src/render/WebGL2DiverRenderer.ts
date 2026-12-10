@@ -13,8 +13,10 @@ import type { AtlasFrameRect, SpriteAtlasData } from "../assets/packLoader.js";
 import type {
   DiveCreature,
   RenderSettings,
+  ServiceCustomer,
   SimEvent,
   SimState,
+  SushiServiceState,
 } from "../contracts/index.js";
 import {
   MAX_PARTICLES,
@@ -60,6 +62,27 @@ const SPECIES_RENDER_MAP: Readonly<Record<string, SpeciesRenderDesc>> = {
   razor_barracuda: { key: "fish_razor_barracuda", w: 3.1, h: 1.12 },
   ember_moray: { key: "fish_ember_eel", w: 3.2, h: 1.12 },
   crimson_saw_shark: { key: "fish_crimson_shark", w: 5.7, h: 2.62 },
+};
+
+const DEFAULT_PLATE_DESC: { readonly key: string; readonly frame: number; readonly w: number; readonly h: number } = {
+  key: "sushi_plate_nigiri",
+  frame: 0,
+  w: 1.05,
+  h: 0.72,
+};
+
+const RECIPE_PLATE_MAP: Readonly<Record<string, { readonly key: string; readonly frame: number; readonly w: number; readonly h: number }>> = {
+  sushi_cobalt_sardine: { key: "sushi_plate_nigiri", frame: 2, w: 1.02, h: 0.68 },
+  sushi_coral_clown: { key: "sushi_plate_nigiri", frame: 0, w: 1.02, h: 0.68 },
+  sushi_sunburst_tang: { key: "sushi_plate_nigiri", frame: 1, w: 1.04, h: 0.7 },
+  sushi_amber_snapper: { key: "sushi_plate_nigiri", frame: 0, w: 1.08, h: 0.72 },
+  sushi_glass_jelly: { key: "sushi_plate_special", frame: 2, w: 1.18, h: 0.78 },
+  sushi_silver_reef_cod: { key: "sushi_plate_nigiri", frame: 2, w: 1.08, h: 0.72 },
+  sushi_reef_lionfish: { key: "sushi_plate_special", frame: 0, w: 1.2, h: 0.78 },
+  sushi_razor_barracuda: { key: "sushi_plate_special", frame: 1, w: 1.2, h: 0.78 },
+  sushi_ember_moray: { key: "sushi_plate_special", frame: 1, w: 1.2, h: 0.78 },
+  sushi_skipjack_tuna: { key: "sushi_plate_nigiri", frame: 3, w: 1.12, h: 0.75 },
+  sushi_crimson_saw_shark: { key: "sushi_plate_special", frame: 3, w: 1.28, h: 0.84 },
 };
 
 const MAX_SPRITES = 768;
@@ -519,6 +542,274 @@ export class WebGL2DiverRenderer {
     return null;
   }
 
+  private findPrevCustomer(prevList: readonly ServiceCustomer[], id: number): ServiceCustomer | null {
+    for (let i = 0; i < prevList.length; i++) {
+      const c = prevList[i]!;
+      if (c.id === id) return c;
+    }
+    return null;
+  }
+
+  private renderIzakayaScene(
+    prevSushi: SushiServiceState | null,
+    sushi: SushiServiceState | null,
+    alpha: number,
+    t: number,
+    reducedMotion: boolean,
+  ): void {
+    const passX = sushi ? sushi.kitchenPassX : -8.1;
+    const wasabiX = sushi ? sushi.wasabiStationX : -10.5;
+    const drinkX = sushi ? sushi.drinkStationX : -5.6;
+    const trashX = sushi ? sushi.trashBinX : 10.4;
+    const animScale = reducedMotion ? 0.35 : 1.0;
+
+    // 1. Subtle recessed backbar sake flask silhouettes catching amber lantern sheen
+    for (let bx = -11.4; bx <= 11.2; bx += 2.35) {
+      const tint = Math.abs(Math.sin(bx * 1.7));
+      this.pushPrimQuad(bx, -0.42, 0.24, 0.56, 0, 0.28 + tint * 0.24, 0.24 + tint * 0.12, 0.20, 0.62, PARTICLE_SOLID);
+      this.pushPrimQuad(bx, -0.74, 0.1, 0.14, 0, 0.78, 0.62, 0.38, 0.52, PARTICLE_SOLID);
+    }
+
+    // 2. Chef Kuro behind the left kitchen pass chopping rhythmically
+    const isCooking = sushi !== null && sushi.cookingSlots.some((cs) => cs.recipeId !== null);
+    const wasabiBlocked =
+      sushi !== null &&
+      sushi.wasabiCharges <= 0 &&
+      sushi.cookingSlots.some((cs) => cs.recipeId !== null && cs.progressSec >= cs.durationSec - 0.01);
+    const chefRate = isCooking && !wasabiBlocked ? 10.5 : 2.2;
+    const chefFlash = wasabiBlocked ? -(0.22 + 0.22 * Math.sin(t * 14 * animScale)) : 0;
+    this.pushPrimQuad(passX, -0.25, 4.4, 3.6, 0, 1.0, 0.72, 0.34, 0.16, PARTICLE_ORB);
+    this.pushSprite(
+      passX,
+      -0.02,
+      2.65,
+      3.02,
+      this.getFrame("sushi_chef_work", Math.floor(t * chefRate * animScale)),
+      false,
+      0,
+      1,
+      1,
+      1,
+      1,
+      chefFlash,
+      0,
+    );
+
+    // 3. Back-side wooden stool cushions visible at every service seat
+    if (sushi) {
+      for (let i = 0; i < sushi.seats.length; i++) {
+        const seat = sushi.seats[i]!;
+        this.pushPrimQuad(seat.x, 0.52, 1.18, 0.26, 0, 0.45, 0.20, 0.11, 0.92, PARTICLE_SOLID);
+      }
+
+      // 4. Walking & seated customers behind the hinoki bar counter
+      for (let i = 0; i < sushi.customers.length; i++) {
+        const c = sushi.customers[i]!;
+        const pc = prevSushi ? this.findPrevCustomer(prevSushi.customers, c.id) : null;
+        const cx = pc ? lerp(pc.x, c.x, alpha) : c.x;
+        const walking = c.state === "entering" || c.state === "leaving_happy" || c.state === "leaving_angry";
+        const eating = c.state === "eating";
+        const waitFrac = c.maxWaitSec > 0 ? Math.max(0, Math.min(1, 1 - c.stateTimerSec / c.maxWaitSec)) : 1;
+        const impatient = (c.state === "waiting_drink" || c.state === "waiting_food") && waitFrac < 0.32;
+        const spriteKey = c.archetypeId === "guest_b" ? "sushi_guest_b" : "sushi_guest_a";
+        const rate = walking ? 8.5 : eating ? 6.0 : 2.1;
+        const flip = c.state === "leaving_happy" || c.state === "leaving_angry";
+        const bobY = walking ? Math.abs(Math.sin(t * 11 * animScale + c.id)) * -0.16 : eating ? Math.sin(t * 8 * animScale + c.id) * -0.05 : 0;
+        const flash = impatient ? -(0.18 + 0.24 * (0.5 + 0.5 * Math.sin(t * 14))) : 0;
+        this.pushSprite(
+          cx,
+          -0.02 + bobY,
+          2.12,
+          2.88,
+          this.getFrame(spriteKey, Math.floor(t * rate * animScale + c.id)),
+          flip,
+          0,
+          1,
+          c.state === "leaving_angry" ? 0.72 : 1,
+          c.state === "leaving_angry" ? 0.68 : 1,
+          1,
+          flash,
+          0,
+        );
+
+        // Diegetic above-head order plaque frame + color-graded patience gauge (icons flush post-prim)
+        if (c.state === "waiting_drink" || c.state === "waiting_food") {
+          const by = -2.18 + Math.sin(t * 3.4 * animScale + c.id) * 0.06;
+          this.pushPrimQuad(cx, by, 1.56, 1.24, 0, 0.98, 0.94, 0.84, 0.94, PARTICLE_SOLID);
+          this.pushPrimQuad(cx, by, 1.44, 1.12, 0, 0.14, 0.09, 0.06, 0.94, PARTICLE_SOLID);
+          this.pushPrimQuad(cx, by + 0.68, 0.26, 0.22, Math.PI * 0.25, 0.98, 0.94, 0.84, 0.94, PARTICLE_SOLID);
+          const pr = waitFrac > 0.55 ? 0.22 : waitFrac > 0.28 ? 0.98 : 0.96;
+          const pg = waitFrac > 0.55 ? 0.88 : waitFrac > 0.28 ? 0.76 : 0.24;
+          const pb = waitFrac > 0.55 ? 0.48 : waitFrac > 0.28 ? 0.18 : 0.28;
+          this.pushBar(cx, by - 0.82, 1.48, 0.2, waitFrac, pr, pg, pb);
+        } else if (c.state === "eating") {
+          const eatFrac = Math.max(0, Math.min(1, c.stateTimerSec / 3.6));
+          this.pushBar(cx, -1.68, 1.22, 0.15, eatFrac, 0.98, 0.84, 0.30);
+        }
+      }
+    }
+
+    // 5. Continuous varnished hinoki cypress bar counter spanning the full dining hall
+    const tileW = 2.04;
+    const tileH = 2.04;
+    const counterY = 1.48;
+    for (let idx = 0; idx < 13; idx++) {
+      const tx = -12.2 + idx * tileW;
+      this.pushSprite(tx, counterY, tileW + 0.04, tileH, this.getFrame("sushi_counter_tile", idx % 2), false, 0, 1, 1, 1, 1, 0, 0);
+    }
+    // Soft counter grounding drop shadow across the walnut dining floor
+    this.pushPrimQuad(0, 2.66, 26.5, 0.44, 0, 0.02, 0.01, 0.005, 0.52, PARTICLE_SOLID);
+    // Warm golden lacquer runner strip marking Chef Kuro's kitchen pass
+    this.pushPrimQuad(passX, 0.62, 3.0, 0.22, 0, 0.96, 0.72, 0.22, 0.78, PARTICLE_SOLID);
+
+    // 6. Interactive counter stations (Wasabi grater, Green Tea kettle, Brass tap, Bus bin)
+    const wasabiRatio = sushi ? sushi.wasabiCharges / Math.max(1, sushi.maxWasabiCharges) : 1;
+    const wasabiUrgent = sushi !== null && (sushi.wasabiCharges <= 0 || sushi.wasabiLowWarning);
+    const grindingNow = sushi !== null && sushi.activeQte?.kind === "grate_wasabi";
+    if (wasabiUrgent || grindingNow) {
+      const pulse = 0.55 + 0.45 * Math.sin(t * 10 * animScale);
+      const hr = sushi && sushi.wasabiCharges <= 0 ? 1.0 : 0.34;
+      const hg = sushi && sushi.wasabiCharges <= 0 ? 0.24 : 0.96;
+      const hb = sushi && sushi.wasabiCharges <= 0 ? 0.24 : 0.42;
+      this.pushPrimQuad(wasabiX, 0.06, 2.9, 2.6, 0, hr, hg, hb, 0.28 + pulse * 0.26, PARTICLE_ORB);
+    }
+    this.pushSprite(
+      wasabiX,
+      0.08,
+      2.02,
+      1.82,
+      this.getFrame("sushi_wasabi_station", grindingNow ? Math.floor(t * 14) % 2 : 0),
+      false,
+      0,
+      1,
+      1,
+      1,
+      1,
+      wasabiBlocked ? -0.3 : 0,
+      0,
+    );
+    if (sushi) {
+      const wr = wasabiRatio <= 0 ? 0.98 : wasabiRatio <= 0.25 ? 0.98 : 0.28;
+      const wg = wasabiRatio <= 0 ? 0.22 : wasabiRatio <= 0.25 ? 0.72 : 0.92;
+      const wb = wasabiRatio <= 0 ? 0.26 : wasabiRatio <= 0.25 ? 0.2 : 0.42;
+      this.pushBar(wasabiX, -1.16, 1.92, 0.24, Math.max(wasabiRatio > 0 ? 0.05 : 0, wasabiRatio), wr, wg, wb);
+    }
+
+    // Cast-iron Green Tea dispenser urn
+    const teaWanted = sushi !== null && sushi.customers.some((c) => c.state === "waiting_drink");
+    const pouringNow = sushi !== null && sushi.activeQte?.kind === "pour_drink" && sushi.activeQte.pouring;
+    if (teaWanted || pouringNow) {
+      const pulse = 0.55 + 0.45 * Math.sin(t * 6.5 * animScale);
+      this.pushPrimQuad(drinkX, -0.05, 2.8, 2.8, 0, 0.28, 0.94, 0.58, 0.22 + pulse * 0.2, PARTICLE_ORB);
+    }
+    this.pushSprite(
+      drinkX,
+      -0.08,
+      1.78,
+      2.18,
+      this.getFrame("sushi_tea_dispenser", teaWanted || pouringNow ? 1 : 0),
+      false,
+      0,
+      1,
+      1,
+      1,
+      1,
+      0,
+      0,
+    );
+    // Companion brass tap prop framing the drink zone
+    this.pushSprite(drinkX + 1.48, -0.05, 1.45, 1.78, this.getFrame("sushi_beer_tap", 0), false, 0, 0.92, 0.9, 0.86, 0.95, 0, 0);
+
+    // Compact wooden dish-scrap hamper at the far right end of the bar
+    this.pushPrimQuad(trashX, 0.34, 1.24, 0.76, 0, 0.24, 0.14, 0.09, 0.96, PARTICLE_SOLID);
+    this.pushPrimQuad(trashX, 0.02, 1.38, 0.16, 0, 0.78, 0.58, 0.32, 0.96, PARTICLE_SOLID);
+    if (sushi && sushi.server.tray.length > 0) {
+      this.pushSprite(trashX, -0.34, 0.92, 0.58, this.getFrame("sushi_trash_plate", 0), false, 0, 1, 0.92, 0.88, 0.85, 0, 0);
+    }
+
+    if (sushi) {
+      // Chef cooking slot progress bars right above the kitchen pass
+      for (let i = 0; i < sushi.cookingSlots.length; i++) {
+        const cs = sushi.cookingSlots[i]!;
+        if (!cs.recipeId) continue;
+        const frac = cs.durationSec > 0 ? Math.min(1, cs.progressSec / cs.durationSec) : 0;
+        const stalled = sushi.wasabiCharges <= 0 && frac >= 0.99;
+        const by = -1.78 - i * 0.42;
+        this.pushBar(passX, by, 2.05, 0.23, frac, stalled ? 0.98 : 1.0, stalled ? 0.24 : 0.80, stalled ? 0.24 : 0.22);
+      }
+
+      // Ready plated dishes queued on Chef Kuro's kitchen pass
+      for (let i = 0; i < sushi.passPlates.length; i++) {
+        const plate = sushi.passPlates[i]!;
+        const px = passX - 0.95 + i * 0.68;
+        const py = 0.28;
+        const desc = RECIPE_PLATE_MAP[plate.recipeId] ?? DEFAULT_PLATE_DESC;
+        this.pushPrimQuad(px, py, 1.35, 1.0, 0, 1.0, 0.86, 0.42, 0.24, PARTICLE_ORB);
+        this.pushSprite(px, py, desc.w, desc.h, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
+      }
+
+      // Active dining plates / teacups / dirty dishes resting in front of counter seats
+      for (let i = 0; i < sushi.customers.length; i++) {
+        const c = sushi.customers[i]!;
+        if (c.drinkServedGrade && (c.state === "ordering" || c.state === "waiting_food" || c.state === "eating")) {
+          this.pushSprite(c.x + 0.54, 0.24, 0.54, 0.62, this.getFrame("sushi_cup_tea", 0), false, 0, 1, 1, 1, 1, 0, 0);
+        }
+        if (c.state === "eating" && c.orderedRecipeId) {
+          const desc = RECIPE_PLATE_MAP[c.orderedRecipeId] ?? DEFAULT_PLATE_DESC;
+          this.pushSprite(c.x - 0.1, 0.30, desc.w * 0.92, desc.h * 0.92, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
+        }
+      }
+      for (let i = 0; i < sushi.seats.length; i++) {
+        const seat = sushi.seats[i]!;
+        if (!seat.hasTrash) continue;
+        this.pushPrimQuad(seat.x, 0.26, 1.4, 0.9, 0, 0.42, 0.88, 1.0, 0.2, PARTICLE_ORB);
+        this.pushSprite(seat.x, 0.28, 1.08, 0.68, this.getFrame("sushi_trash_plate", 0), false, 0, 1, 1, 1, 1, 0, 0);
+        if (seat.cleanProgressSec > 0.01) {
+          this.pushBar(seat.x, -0.35, 1.38, 0.2, seat.cleanProgressSec / 0.85, 0.26, 0.92, 1.0);
+        }
+      }
+
+      // 7. Foreground diver-server gliding smoothly along the izakaya walkway
+      const sx = prevSushi ? lerp(prevSushi.server.x, sushi.server.x, alpha) : sushi.server.x;
+      const sy = 2.02;
+      const mode = sushi.server.moveMode;
+      const sKey =
+        mode === "sprint"
+          ? "sushi_server_sprint"
+          : mode === "walk" || mode === "exhausted"
+            ? "sushi_server_walk"
+            : "sushi_server_idle";
+      const sW = mode === "sprint" ? 2.66 : 2.38;
+      const sH = 3.16;
+      const sRate = mode === "sprint" ? 13.5 : mode === "walk" ? 8.5 : mode === "exhausted" ? 4.2 : 3.2;
+      const flip = sushi.server.facing === -1;
+      const sFlash = mode === "exhausted" ? -(0.2 + 0.15 * Math.sin(t * 10)) : 0;
+
+      // Ground contact oval shadow
+      this.pushPrimQuad(sx, 3.5, 2.25, 0.56, 0, 0.02, 0.01, 0.005, 0.62, PARTICLE_ORB);
+      this.pushSprite(sx, sy, sW, sH, this.getFrame(sKey, Math.floor(t * sRate * animScale)), flip, 0, 1, 1, 1, 1, sFlash, 0);
+
+      // Carried plates balanced crisply atop the server's outstretched lacquer tray
+      const handX = sx + sushi.server.facing * (mode === "sprint" ? 0.96 : 0.76);
+      for (let i = 0; i < sushi.server.tray.length; i++) {
+        const item = sushi.server.tray[i]!;
+        const py = sy - 0.18 - i * 0.56;
+        const desc = RECIPE_PLATE_MAP[item.recipeOrDrinkId] ?? DEFAULT_PLATE_DESC;
+        this.pushPrimQuad(handX, py, 1.25, 0.9, 0, 1.0, 0.9, 0.46, 0.22, PARTICLE_ORB);
+        this.pushSprite(handX, py, desc.w, desc.h, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
+      }
+
+      // Diegetic stamina gauge directly beneath the diver-server
+      const stamRatio = sushi.server.stamina / Math.max(1, sushi.server.maxStamina);
+      if (sushi.isOpen && (stamRatio < 0.99 || mode === "exhausted")) {
+        const sr = mode === "exhausted" ? 0.98 : stamRatio < 0.3 ? 0.98 : 0.24;
+        const sg = mode === "exhausted" ? 0.24 : stamRatio < 0.3 ? 0.72 : 0.88;
+        const sb = mode === "exhausted" ? 0.30 : stamRatio < 0.3 ? 0.18 : 1.0;
+        this.pushBar(sx, 3.88, 2.05, 0.22, stamRatio, sr, sg, sb);
+      }
+    }
+  }
+
   render(
     prev: SimState,
     curr: SimState,
@@ -532,23 +823,37 @@ export class WebGL2DiverRenderer {
     this.animTime += frameDt;
     const alpha = settings.classicTickSnap ? 1 : Math.max(0, Math.min(1, rawAlpha));
 
+    const isSushiPhase =
+      curr.phase === "sushi_prep" || curr.phase === "sushi_service" || curr.phase === "night_summary";
     const aspect = this.widthPx / Math.max(1, this.heightPx);
-    const baseHalfH = curr.phase === "dive" ? 7.8 : 7.4;
+    const baseHalfH = curr.phase === "dive" ? 7.8 : isSushiPhase ? 6.15 : 7.4;
     this.halfH = baseHalfH;
     this.halfW = Math.max(8.5, Math.min(17.5, baseHalfH * aspect));
 
     let targetCamX = 0;
-    let targetCamY = -0.5;
+    let targetCamY = isSushiPhase ? -0.25 : -0.5;
     let maxDepth = 50;
     let danger = 0;
     const dive = curr.dive;
     const prevDive = prev.dive;
+    const sushi = curr.sushi;
+    const prevSushi = prev.sushi;
 
     let diverX = 0;
     let diverY = 1.5;
     let diverAim = 0;
 
-    if (curr.phase === "dive" && dive) {
+    if (isSushiPhase) {
+      if (sushi) {
+        const sx = prevSushi ? lerp(prevSushi.server.x, sushi.server.x, alpha) : sushi.server.x;
+        const maxPan = Math.max(0, 12.6 - this.halfW);
+        targetCamX = Math.max(-maxPan, Math.min(maxPan, sx * 0.58));
+        if (sushi.lastSpurtActive) danger = 0.65;
+        else if (sushi.wasabiCharges <= 0) danger = 0.42;
+      } else {
+        targetCamX = -1.2;
+      }
+    } else if (curr.phase === "dive" && dive) {
       maxDepth = dive.worldMaxDepthMeters;
       const sameDive = prevDive !== null && prevDive.layoutSeed === dive.layoutSeed;
       diverX = sameDive ? lerp(prevDive.diver.x, dive.diver.x, alpha) : dive.diver.x;
@@ -567,7 +872,8 @@ export class WebGL2DiverRenderer {
     }
 
     const follow = Math.min(1, frameDt * 8.5);
-    if (curr.phase === "dive" && prev.phase !== "dive") {
+    const wasSushi = prev.phase === "sushi_prep" || prev.phase === "sushi_service" || prev.phase === "night_summary";
+    if ((curr.phase === "dive" && prev.phase !== "dive") || (isSushiPhase && !wasSushi)) {
       this.camX = targetCamX;
       this.camY = targetCamY;
     } else {
@@ -590,8 +896,9 @@ export class WebGL2DiverRenderer {
     }
 
     const t = this.animTime;
-    const mood =
-      curr.phase === "sushi_prep" || curr.phase === "sushi_service" || curr.phase === "night_summary" || curr.timeOfDay === "evening"
+    const mood = isSushiPhase
+      ? 3.0
+      : curr.timeOfDay === "evening"
         ? 2.0
         : curr.weather === "rain" || curr.weather === "heavy_rain" || curr.weather === "fog"
           ? 0.95
@@ -616,15 +923,21 @@ export class WebGL2DiverRenderer {
     this.spriteCount = 0;
     this.primCount = 0;
 
-    // Surface Krunked dive trawler hull bobbing cleanly on wave crest
-    const boatBob = Math.sin(t * 1.9) * (settings.reducedMotion ? 0.04 : 0.16);
-    const boatTilt = Math.cos(t * 1.45) * (settings.reducedMotion ? 0.005 : 0.022);
-    const boatY = curr.phase === "dive" ? -2.45 + boatBob : -2.1 + boatBob;
-    if (boatY > drawCamY - this.halfH - 5 && boatY < drawCamY + this.halfH + 5) {
-      this.pushSprite(0, boatY, 13.8, 5.2, this.getFrame("boat_deck_hull", 0), false, boatTilt, 1, 1, 1, 1, 0, 0);
+    // Surface Krunked dive trawler hull bobbing cleanly on wave crest (ocean scenes only)
+    if (isSushiPhase) {
+      this.renderIzakayaScene(prevSushi, sushi, alpha, t, settings.reducedMotion);
+    } else {
+      const boatBob = Math.sin(t * 1.9) * (settings.reducedMotion ? 0.04 : 0.16);
+      const boatTilt = Math.cos(t * 1.45) * (settings.reducedMotion ? 0.005 : 0.022);
+      const boatY = curr.phase === "dive" ? -2.45 + boatBob : -2.1 + boatBob;
+      if (boatY > drawCamY - this.halfH - 5 && boatY < drawCamY + this.halfH + 5) {
+        this.pushSprite(0, boatY, 13.8, 5.2, this.getFrame("boat_deck_hull", 0), false, boatTilt, 1, 1, 1, 1, 0, 0);
+      }
     }
 
-    if (curr.phase !== "dive" || !dive) {
+    if (isSushiPhase) {
+      // Izakaya sprite batch populated above
+    } else if (curr.phase !== "dive" || !dive) {
       // Lively sunlit ambient fish cruising gracefully under the trawler hull on Title / Boat screens
       const kelpFrame = Math.floor(t * 3.0);
       this.pushSprite(-9.4, 5.4, 1.8, 4.6, this.getFrame("prop_kelp_frond", kelpFrame), false, 0, 1, 1, 1, 0.9, 0, 0.14);
@@ -1038,6 +1351,44 @@ export class WebGL2DiverRenderer {
         this.primCount * 4 * PRIM_STRIDE,
       );
       gl.drawElements(gl.TRIANGLES, this.primCount * 6, gl.UNSIGNED_SHORT, 0);
+    }
+
+    // 5. Flush izakaya order-bubble icons after primitive plaques so icons are never occluded
+    if (isSushiPhase && sushi) {
+      const animScale = settings.reducedMotion ? 0.35 : 1.0;
+      this.spriteCount = 0;
+      for (let i = 0; i < sushi.customers.length; i++) {
+        const c = sushi.customers[i]!;
+        if (c.state !== "waiting_drink" && c.state !== "waiting_food") continue;
+        const pc = prevSushi ? this.findPrevCustomer(prevSushi.customers, c.id) : null;
+        const cx = pc ? lerp(pc.x, c.x, alpha) : c.x;
+        const by = -2.18 + Math.sin(t * 3.4 * animScale + c.id) * 0.06;
+        if (c.state === "waiting_drink") {
+          this.pushSprite(cx, by - 0.04, 0.82, 0.92, this.getFrame("sushi_cup_tea", 0), false, 0, 1, 1, 1, 1, 0, 0);
+        } else {
+          const pDesc = (c.orderedRecipeId ? RECIPE_PLATE_MAP[c.orderedRecipeId] : undefined) ?? DEFAULT_PLATE_DESC;
+          this.pushSprite(cx, by - 0.02, pDesc.w * 1.08, pDesc.h * 1.08, this.getFrame(pDesc.key, pDesc.frame), false, 0, 1, 1, 1, 1, 0, 0);
+        }
+      }
+      if (this.spriteCount > 0) {
+        gl.useProgram(this.spriteProg);
+        gl.bindVertexArray(this.spriteVao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+        gl.uniform4f(this.uSpCam, drawCamX, drawCamY, invHalfW, invHalfH);
+        gl.uniform1i(this.uSpAtlas, 0);
+        gl.uniform3f(this.uSpFog, fogR, fogG, fogB);
+        gl.uniform1i(this.uSpCb, cbMode);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteVbo);
+        gl.bufferSubData(
+          gl.ARRAY_BUFFER,
+          0,
+          this.spriteVerts,
+          0,
+          this.spriteCount * 4 * SPRITE_STRIDE,
+        );
+        gl.drawElements(gl.TRIANGLES, this.spriteCount * 6, gl.UNSIGNED_SHORT, 0);
+      }
     }
 
     gl.bindVertexArray(null);

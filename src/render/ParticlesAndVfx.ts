@@ -137,6 +137,177 @@ export class ParticlesAndVfx {
   }
 
   ingestEvents(state: SimState, events: readonly SimEvent[], reducedMotion: boolean): void {
+    const sushi = state.sushi;
+    if (sushi) {
+      const findSeatX = (customerId: number): number => {
+        for (let j = 0; j < sushi.customers.length; j++) {
+          const c = sushi.customers[j]!;
+          if (c.id === customerId) return c.x;
+        }
+        return sushi.server.x;
+      };
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i]!;
+        switch (ev.type) {
+          case "phase_changed":
+            this.shakeTrauma = 0;
+            break;
+          case "dish_ready": {
+            const count = reducedMotion ? 3 : 8;
+            for (let k = 0; k < count; k++) {
+              this.spawn(
+                sushi.kitchenPassX + (this.rand() - 0.5) * 1.2,
+                0.15,
+                (this.rand() - 0.5) * 0.7,
+                -1.1 - this.rand() * 1.1,
+                0.28 + this.rand() * 0.22,
+                0.75 + this.rand() * 0.4,
+                1.0,
+                0.96,
+                0.86,
+                0.62,
+                PARTICLE_ORB,
+                0,
+                0.8,
+                -0.6,
+              );
+            }
+            break;
+          }
+          case "dish_served": {
+            const sx = findSeatX(ev.customerId);
+            const count = reducedMotion ? 5 : 15;
+            for (let k = 0; k < count; k++) {
+              const a = this.rand() * Math.PI * 2;
+              const spd = 1.4 + this.rand() * 3.8;
+              const rose = ev.liked && k % 3 === 0;
+              this.spawn(
+                sx,
+                -0.35,
+                Math.cos(a) * spd,
+                Math.sin(a) * spd - 1.5,
+                0.18 + this.rand() * 0.14,
+                0.55 + this.rand() * 0.3,
+                1.0,
+                rose ? 0.42 : 0.88,
+                rose ? 0.58 : 0.24,
+                0.96,
+                PARTICLE_ORB,
+                0,
+                2.0,
+                2.2,
+              );
+            }
+            break;
+          }
+          case "drink_poured": {
+            const sx = findSeatX(ev.customerId);
+            const perfect = ev.grade === "perfect";
+            const count = reducedMotion ? 4 : perfect ? 16 : 9;
+            for (let k = 0; k < count; k++) {
+              const a = (k / count) * Math.PI * 2;
+              const spd = perfect ? 2.4 + this.rand() * 2.6 : 1.3 + this.rand() * 1.8;
+              const gold = perfect && k % 2 === 0;
+              this.spawn(
+                sx,
+                -0.25,
+                Math.cos(a) * spd,
+                Math.sin(a) * spd - 1.0,
+                perfect ? 0.24 : 0.17,
+                0.55 + this.rand() * 0.25,
+                gold ? 1.0 : ev.grade === "bad" ? 0.92 : 0.28,
+                gold ? 0.9 : ev.grade === "bad" ? 0.46 : 0.94,
+                gold ? 0.32 : ev.grade === "bad" ? 0.34 : 0.56,
+                0.94,
+                PARTICLE_ORB,
+                0,
+                2.2,
+                0.8,
+              );
+            }
+            break;
+          }
+          case "wasabi_refilled": {
+            const count = reducedMotion ? 4 : 14;
+            for (let k = 0; k < count; k++) {
+              const a = this.rand() * Math.PI * 2;
+              const spd = 1.2 + this.rand() * 3.1;
+              this.spawn(
+                sushi.wasabiStationX,
+                -0.05,
+                Math.cos(a) * spd,
+                Math.sin(a) * spd - 1.2,
+                0.19 + this.rand() * 0.14,
+                0.5 + this.rand() * 0.28,
+                0.38,
+                0.96,
+                0.44,
+                0.92,
+                PARTICLE_ORB,
+                0,
+                2.4,
+                -0.5,
+              );
+            }
+            break;
+          }
+          case "table_cleaned": {
+            const seat = sushi.seats[ev.seatIndex];
+            const sx = seat ? seat.x : sushi.server.x;
+            const count = reducedMotion ? 3 : 10;
+            for (let k = 0; k < count; k++) {
+              const a = (k / count) * Math.PI * 2;
+              this.spawn(
+                sx,
+                0.28,
+                Math.cos(a) * 2.2,
+                Math.sin(a) * 2.0 - 0.8,
+                0.18,
+                0.44,
+                0.48,
+                0.96,
+                1.0,
+                0.92,
+                PARTICLE_ORB,
+                0,
+                2.6,
+                -0.4,
+              );
+            }
+            break;
+          }
+          case "customer_left": {
+            const sx = findSeatX(ev.customerId);
+            if (!ev.satisfied) {
+              this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.22);
+              for (let k = 0; k < (reducedMotion ? 3 : 9); k++) {
+                this.spawn(
+                  sx + (this.rand() - 0.5) * 0.7,
+                  -0.65,
+                  (this.rand() - 0.5) * 1.6,
+                  -1.8 - this.rand() * 1.6,
+                  0.24,
+                  0.48,
+                  1.0,
+                  0.32,
+                  0.26,
+                  0.88,
+                  PARTICLE_ORB,
+                  0,
+                  1.4,
+                  -0.8,
+                );
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+      return;
+    }
+
     const dive = state.dive;
     if (!dive) {
       for (let i = 0; i < events.length; i++) {
@@ -465,37 +636,129 @@ export class ParticlesAndVfx {
       }
     }
 
-    // Subtle sunlit plankton dust floating underwater across camera frustum
-    const moteRate = settings.reducedMotion ? 0.22 : 0.08;
-    this.moteAccum += dt;
-    while (this.moteAccum >= moteRate) {
-      this.moteAccum -= moteRate;
-      const my = camY + (this.rand() - 0.5) * 16;
-      if (my > 0.8) {
+    const isSushiPhase =
+      state.phase === "sushi_prep" || state.phase === "sushi_service" || state.phase === "night_summary";
+
+    if (isSushiPhase) {
+      const sushi = state.sushi;
+      if (sushi && !state.paused) {
+        // Gentle fragrant steam rising from cast-iron green tea urn & active kitchen pass
+        this.breatheAccum += dt;
+        const steamRate = settings.reducedMotion ? 0.36 : 0.14;
+        while (this.breatheAccum >= steamRate) {
+          this.breatheAccum -= steamRate;
+          this.spawn(
+            sushi.drinkStationX + 0.28 + (this.rand() - 0.5) * 0.28,
+            -0.65,
+            (this.rand() - 0.5) * 0.24,
+            -0.85 - this.rand() * 0.55,
+            0.22 + this.rand() * 0.18,
+            1.05 + this.rand() * 0.45,
+            0.94,
+            0.99,
+            0.92,
+            0.38,
+            PARTICLE_ORB,
+            0,
+            0.5,
+            -0.35,
+          );
+          const cookingActive = sushi.cookingSlots.some((c) => c.recipeId !== null);
+          if (cookingActive || sushi.passPlates.length > 0) {
+            this.spawn(
+              sushi.kitchenPassX + (this.rand() - 0.5) * 1.1,
+              0.05,
+              (this.rand() - 0.5) * 0.3,
+              -0.95 - this.rand() * 0.65,
+              0.24 + this.rand() * 0.2,
+              0.95 + this.rand() * 0.4,
+              1.0,
+              0.95,
+              0.84,
+              0.42,
+              PARTICLE_ORB,
+              0,
+              0.6,
+              -0.35,
+            );
+          }
+          if (sushi.server.moveMode === "sprint") {
+            this.spawn(
+              sushi.server.x - sushi.server.facing * 0.65,
+              3.32,
+              -sushi.server.facing * (1.2 + this.rand() * 0.9),
+              -0.35 - this.rand() * 0.4,
+              0.24 + this.rand() * 0.12,
+              0.32,
+              0.98,
+              0.88,
+              0.68,
+              0.48,
+              PARTICLE_ORB,
+              0,
+              3.2,
+              -0.2,
+            );
+          }
+        }
+      }
+
+      // Cozy floating golden lantern dust motes
+      const moteRate = settings.reducedMotion ? 0.36 : 0.16;
+      this.moteAccum += dt;
+      while (this.moteAccum >= moteRate) {
+        this.moteAccum -= moteRate;
         this.spawn(
-          camX + (this.rand() - 0.5) * 28,
-          my,
-          (this.rand() - 0.5) * 0.45,
-          -0.25 - this.rand() * 0.3,
-          0.09 + this.rand() * 0.08,
-          2.1 + this.rand() * 1.6,
-          0.86,
-          0.99,
-          0.94,
-          0.42,
+          camX + (this.rand() - 0.5) * 22,
+          camY + (this.rand() - 0.5) * 9.5,
+          (this.rand() - 0.5) * 0.32,
+          -0.18 - this.rand() * 0.22,
+          0.11 + this.rand() * 0.08,
+          2.2 + this.rand() * 1.4,
+          1.0,
+          0.84,
+          0.46,
+          0.36,
           PARTICLE_ORB,
           0,
-          0.2,
+          0.15,
           0,
         );
+      }
+    } else {
+      // Subtle sunlit plankton dust floating underwater across camera frustum
+      const moteRate = settings.reducedMotion ? 0.22 : 0.08;
+      this.moteAccum += dt;
+      while (this.moteAccum >= moteRate) {
+        this.moteAccum -= moteRate;
+        const my = camY + (this.rand() - 0.5) * 16;
+        if (my > 0.8) {
+          this.spawn(
+            camX + (this.rand() - 0.5) * 28,
+            my,
+            (this.rand() - 0.5) * 0.45,
+            -0.25 - this.rand() * 0.3,
+            0.09 + this.rand() * 0.08,
+            2.1 + this.rand() * 1.6,
+            0.86,
+            0.99,
+            0.94,
+            0.42,
+            PARTICLE_ORB,
+            0,
+            0.2,
+            0,
+          );
+        }
       }
     }
 
     // Integrate active slots in place
+    const topClipY = isSushiPhase ? -8.5 : 0.05;
     for (let i = 0; i < MAX_PARTICLES; i++) {
       if (this.active[i] === 0) continue;
       const nextLife = (this.life[i] ?? 0) - dt;
-      if (nextLife <= 0 || (this.y[i] ?? 0) < 0.05) {
+      if (nextLife <= 0 || (this.y[i] ?? 0) < topClipY) {
         this.active[i] = 0;
         continue;
       }

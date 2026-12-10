@@ -28,7 +28,7 @@ out vec4 fragColor;
 uniform vec4 uCam;          // camX, camY, halfW, halfH
 uniform float uTime;
 uniform float uMaxDepth;
-uniform float uMood;        // 0 = sunny day, 1 = rain/overcast, 2 = evening lantern dusk
+uniform float uMood;        // 0 = sunny day, 1 = rain/overcast, 2 = evening lantern dusk, 3 = warm night izakaya interior
 uniform float uDanger;      // 0..1 combined pressure & urgent O2 pulse
 uniform float uReduced;     // 0 = full animation, 1 = reduced motion
 uniform int uColorblind;    // 0 none, 1 deuteranopia, 2 protanopia, 3 tritanopia
@@ -85,7 +85,144 @@ void main() {
 
   vec3 col;
 
-  if (worldY < wave) {
+  if (uMood >= 2.5) {
+    // Warm lantern-lit coastal night izakaya interior with parallax twilight harbor view
+    float pxFar = worldX - uCam.x * 0.56;
+    float pxMid = worldX - uCam.x * 0.24;
+    float lanternSpacing = 4.2;
+    float cellIdx = floor((pxMid + lanternSpacing * 0.5) / lanternSpacing);
+    float lx = mod(pxMid + lanternSpacing * 0.5, lanternSpacing) - lanternSpacing * 0.5;
+    float sway = sin(t * 1.45 + cellIdx * 1.7) * 0.08;
+    float ly = -3.45 + cos(lx * 0.72) * 0.14;
+    vec2 lVec = vec2((lx - sway) * 1.28, (worldY - ly) * 0.92);
+    float lDist = length(lVec);
+
+    if (worldY < -4.25) {
+      // Dark espresso cedar ceiling eaves and cross-rafters
+      col = vec3(0.085, 0.045, 0.032);
+      float rafter = smoothstep(0.18, 0.04, abs(fract(pxMid * 0.36 + 0.5) - 0.5));
+      col = mix(col, vec3(0.15, 0.08, 0.05), rafter * 0.75);
+      float eavesShadow = smoothstep(-6.4, -4.25, worldY);
+      col *= 0.62 + 0.38 * eavesShadow;
+    } else if (worldY < -0.95) {
+      // Shoji lattice panels alternating with moonlit night harbor ocean windows
+      float panelCoord = pxFar * 0.16;
+      float panelFrac = fract(panelCoord);
+      bool isWindow = panelFrac > 0.26 && panelFrac < 0.76;
+      if (isWindow) {
+        float wy = clamp((worldY + 4.25) / 3.3, 0.0, 1.0);
+        if (wy < 0.62) {
+          vec3 nightTop = vec3(0.035, 0.065, 0.155);
+          vec3 nightHoriz = vec3(0.14, 0.21, 0.38);
+          col = mix(nightTop, nightHoriz, pow(wy / 0.62, 0.85));
+          // Twinkling distant harbor stars
+          float starCell = hash11(floor(pxFar * 3.6) * 19.3 + floor(worldY * 3.6) * 41.7);
+          if (starCell > 0.968) {
+            float tw = 0.55 + 0.45 * sin(t * 3.2 + starCell * 90.0);
+            col += vec3(0.95, 0.96, 1.0) * tw * 0.75;
+          }
+          // Glowing warm moon disc framing the center bay window
+          vec2 moonPos = vec2(uCam.x * 0.44 + 1.8, -3.15);
+          float md = length(vec2(worldX, worldY) - moonPos);
+          col += vec3(1.0, 0.92, 0.74) * exp(-md * 1.15) * 0.48;
+          col = mix(col, vec3(1.0, 0.96, 0.84), smoothstep(0.54, 0.38, md));
+        } else {
+          // Moonlit midnight sea shimmer rippling beyond the counter glass
+          float sy = (wy - 0.62) / 0.38;
+          col = mix(vec3(0.06, 0.16, 0.30), vec3(0.03, 0.09, 0.19), sy);
+          float shimmerX = worldX - (uCam.x * 0.44 + 1.8);
+          float ripple = sin(worldY * 26.0 - t * 3.4 + sin(worldX * 2.1)) * 0.5 + 0.5;
+          col += vec3(0.98, 0.84, 0.56) * exp(-abs(shimmerX) * 0.68) * pow(ripple, 2.2) * 0.48;
+        }
+        // Subtle vertical kumiko window mullions
+        float mullionX = smoothstep(0.035, 0.01, abs(fract(pxFar * 0.64) - 0.5));
+        float mullionY = smoothstep(0.04, 0.012, abs(worldY + 2.18));
+        col = mix(col, vec3(0.14, 0.075, 0.042), max(mullionX, mullionY) * 0.88);
+      } else {
+        // Warm illuminated rice-paper shoji wall panels
+        float wy = clamp((worldY + 4.25) / 3.3, 0.0, 1.0);
+        col = mix(vec3(0.42, 0.25, 0.13), vec3(0.28, 0.16, 0.085), wy);
+        float paperGrain = ridge(pxFar * 2.4, 1.2, floor(worldY * 5.0)) * 0.04;
+        col += vec3(paperGrain, paperGrain * 0.75, paperGrain * 0.4);
+        float gx = smoothstep(0.06, 0.015, abs(fract(pxFar * 1.28) - 0.5));
+        float gy = smoothstep(0.07, 0.018, abs(fract(worldY * 1.15) - 0.5));
+        col = mix(col, vec3(0.16, 0.082, 0.042), max(gx, gy) * 0.84);
+      }
+      // Thick framing cedar pillars dividing panels
+      float pillar = smoothstep(0.045, 0.015, abs(panelFrac - 0.26))
+                   + smoothstep(0.045, 0.015, abs(panelFrac - 0.76));
+      col = mix(col, vec3(0.15, 0.075, 0.038), clamp(pillar, 0.0, 1.0));
+      // Fluttering indigo noren valance across upper eaves
+      float norenBottom = -3.72 + sin(pxMid * 2.1 + t * 1.8) * 0.045;
+      float norenSlit = step(0.06, fract(pxMid * 0.62));
+      if (worldY < norenBottom && norenSlit > 0.5) {
+        vec3 indigo = mix(vec3(0.09, 0.14, 0.30), vec3(0.15, 0.23, 0.44), smoothstep(-4.25, norenBottom, worldY));
+        float hem = smoothstep(0.08, 0.02, norenBottom - worldY);
+        col = mix(indigo, vec3(0.95, 0.84, 0.62), hem * 0.45);
+      }
+    } else if (worldY < 2.2) {
+      // Cozy plastered amber-cedar kitchen backwall + backlit sake shelf ledge
+      float by = clamp((worldY + 0.95) / 3.15, 0.0, 1.0);
+      col = mix(vec3(0.25, 0.135, 0.074), vec3(0.155, 0.082, 0.044), by);
+      float slat = sin(pxMid * 11.5) * 0.5 + 0.5;
+      col *= 0.92 + 0.11 * slat;
+      // Glowing recessed wall shelf strip with subtle warm amber indirect strip light
+      float shelfGlow = exp(-abs(worldY + 0.38) * 6.5);
+      col += vec3(0.46, 0.26, 0.09) * shelfGlow * 0.68;
+      if (abs(worldY + 0.12) < 0.09) {
+        col = vec3(0.13, 0.064, 0.032);
+      }
+      // Subtle top wooden beam trim separating windows from backwall
+      if (worldY < -0.78) {
+        col = vec3(0.16, 0.082, 0.042);
+      }
+    } else {
+      // Rich varnished walnut plank floor catching flickering golden lantern pools
+      float fy = clamp((worldY - 2.2) / 4.2, 0.0, 1.0);
+      col = mix(vec3(0.125, 0.068, 0.038), vec3(0.068, 0.036, 0.020), fy);
+      float plankY = smoothstep(0.06, 0.01, abs(fract(pow(fy, 0.78) * 6.2) - 0.5));
+      float plankX = smoothstep(0.025, 0.005, abs(fract(worldX * 0.24 + floor(fy * 6.0) * 0.37) - 0.5));
+      col *= 1.0 - max(plankY * 0.42, plankX * 0.28);
+      // Warm glossy specular puddle directly below each hanging chochin lantern
+      float sheen = exp(-pow((lx - sway * 0.5) * 0.78, 2.0)) * (0.24 + 0.05 * sin(t * 3.1 + cellIdx));
+      col += vec3(0.88, 0.50, 0.18) * sheen * (1.0 - fy * 0.42);
+    }
+
+    // Horizontal lantern cord line draped gracefully beneath eaves
+    float cordY = -4.08 + cos(lx * 0.72) * 0.16;
+    col = mix(col, vec3(0.06, 0.03, 0.02), smoothstep(0.055, 0.015, abs(worldY - cordY)) * 0.85);
+
+    // Wide atmospheric radial warm lantern glow bathing the whole izakaya
+    float flicker = 0.94 + 0.06 * sin(t * 4.7 + cellIdx * 2.3);
+    vec3 glowTint = uDanger > 0.01
+      ? mix(vec3(1.0, 0.60, 0.22), vec3(1.0, 0.34, 0.20), uDanger * (0.5 + 0.5 * sin(t * 5.8)))
+      : vec3(1.0, 0.62, 0.24);
+    col += glowTint * exp(-lDist * 0.48) * 0.44 * flicker;
+    col += vec3(1.0, 0.86, 0.52) * exp(-lDist * 1.45) * 0.40 * flicker;
+
+    // Crisp ribbed vermilion-amber chochin paper lantern silhouette
+    if (lDist < 0.46) {
+      float rib = 0.88 + 0.12 * cos((worldY - ly) * 26.0);
+      vec3 core = vec3(1.0, 0.94, 0.68);
+      vec3 rim = mod(cellIdx, 2.0) < 1.0 ? vec3(0.94, 0.31, 0.14) : vec3(0.96, 0.56, 0.14);
+      vec3 lCol = mix(core, rim, smoothstep(0.08, 0.44, lDist)) * rib * flicker;
+      col = mix(col, lCol, smoothstep(0.46, 0.39, lDist));
+    }
+    // Lacquer wooden lantern end-caps
+    bool capBand = abs(lx - sway) < 0.17 && (abs(worldY - (ly - 0.47)) < 0.065 || abs(worldY - (ly + 0.47)) < 0.065);
+    if (capBand) {
+      col = vec3(0.11, 0.05, 0.03);
+    }
+
+    // Warm intimate framing vignette (subtle crimson-amber rush tint during Last Spurt)
+    vec2 centered = vUv * 2.0 - 1.0;
+    float edge = smoothstep(0.62, 1.44, length(centered));
+    col *= 1.0 - edge * 0.38;
+    if (uDanger > 0.001) {
+      float pulse = 0.55 + 0.45 * sin(uTime * 6.0);
+      col = mix(col, vec3(0.82, 0.18, 0.14), edge * uDanger * pulse * 0.35);
+    }
+  } else if (worldY < wave) {
     // Above-water sunlit sky / dusk horizon
     float skyH = clamp((wave - worldY) / 11.5, 0.0, 1.0);
     vec3 dayHoriz = vec3(0.76, 0.95, 1.00);

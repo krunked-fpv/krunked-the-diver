@@ -19,7 +19,13 @@ import {
 import { buildProceduralAtlas } from "../../src/assets/proceduralPack.js";
 import { ASSET_MANIFEST } from "../../src/assets/manifest.js";
 import { SHALLOWS_SPECIES } from "../../src/data/index.js";
-import { hashSimState, stepSim, verifyShallowsReachability } from "../../src/sim/index.js";
+import {
+  createSeededDebugSushiService,
+  finalizeSimState,
+  hashSimState,
+  stepSim,
+  verifyShallowsReachability,
+} from "../../src/sim/index.js";
 
 function verifyArchitectureBoundaries(): void {
   const root = process.cwd();
@@ -94,6 +100,33 @@ function runDeterminismSoak(seed: number, ticks: number): string {
   return state.stateHash;
 }
 
+function runSushiDeterminismSoak(seed: number, ticks: number): string {
+  const base = createInitialSimState(seed);
+  const seeded = createSeededDebugSushiService(base.meta, 1, false);
+  let state = finalizeSimState({
+    ...base,
+    phase: "sushi_service",
+    timeOfDay: "evening",
+    dive: null,
+    sushi: seeded.sushi,
+    meta: seeded.meta,
+  });
+  for (let i = 0; i < ticks; i++) {
+    state = stepSim(state, {
+      ...createNeutralInputFrame(state.tick + 1),
+      moveX: i % 80 < 40 ? 1 : -1,
+      dashHeld: i % 50 < 15,
+      interactPressed: i % 19 === 3,
+      interactHeld: i % 25 < 10,
+      pourHeld: i % 55 < 25,
+      grateDelta: i % 11 === 0 ? 1 : 0,
+    }).state;
+    assert.equal(state.stateHash, hashSimState(state), `Sushi hash drift at tick ${state.tick}`);
+    assert.equal(state.dive, null, "dive must stay null during sushi phase");
+  }
+  return state.stateHash;
+}
+
 function main(): void {
   assert.equal(CONTRACT_VERSION, 1);
   assert.equal(SAVE_SCHEMA_VERSION, 1);
@@ -136,15 +169,18 @@ function main(): void {
   const atlas = buildProceduralAtlas();
   assert.equal(atlas.frames.size, ASSET_MANIFEST.length);
 
-  // Verify bit-for-bit 600-tick headless replay determinism
+  // Verify bit-for-bit 600-tick Dive + 300-tick Night Sushi replay determinism
   const hA = runDeterminismSoak(0x4b524e4b, 600);
   const hB = runDeterminismSoak(0x4b524e4b, 600);
   assert.equal(hA, hB, "600-tick soak hash must match bit-for-bit");
+  const sA = runSushiDeterminismSoak(0x4b524e4b, 300);
+  const sB = runSushiDeterminismSoak(0x4b524e4b, 300);
+  assert.equal(sA, sB, "300-tick sushi soak hash must match bit-for-bit");
 
   console.log(
-    `[verify:sim] PASS (Slice 2A) — ${SIM_TICK_HZ} Hz (${SIM_FIXED_DT} s), ` +
+    `[verify:sim] PASS (Slice 2B) — ${SIM_TICK_HZ} Hz (${SIM_FIXED_DT} s), ` +
       `${SHALLOWS_SPECIES.length} Shallows fauna, ${atlas.frames.size} atlas sprites, ` +
-      `10-seed BFS reachability OK, 600-tick replay hash=${hA}, 3-file renderer boundary OK.`,
+      `10-seed BFS reachability OK, dive=${hA} sushi=${sA}, 3-file renderer boundary OK.`,
   );
 }
 

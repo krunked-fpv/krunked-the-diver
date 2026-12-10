@@ -315,6 +315,13 @@ export class InputDriver {
     let secondaryPressed = this.mousePressedRight || wasPressed("KeyK") || this.touchSecondaryPressed;
     let interactHeld = isDown(kb["interact"]) || isDown("KeyE") || this.touchInteractHeld;
     let interactPressed = wasPressed(kb["interact"]) || wasPressed("KeyE") || this.touchInteractPressed;
+    const discardHeld = isDown(kb["discard"]) || isDown("KeyX");
+    const grateDelta =
+      wasPressed(kb["moveUp"]) || wasPressed("ArrowUp")
+        ? 1
+        : wasPressed(kb["moveDown"]) || wasPressed("ArrowDown")
+          ? -1
+          : 0;
     let reloadPressed = wasPressed(kb["reload"]);
     let weaponSwapPressed =
       wasPressed(kb["weaponSwap"]) ||
@@ -453,11 +460,14 @@ export class InputDriver {
       secondaryPressed,
       interactHeld,
       interactPressed,
+      discardHeld,
       reloadPressed,
       weaponSwapPressed,
       qteTapPressed: primaryPressed || interactPressed,
       qteLeftPressed,
       qteRightPressed,
+      pourHeld: interactHeld || primaryHeld || isDown(kb["moveDown"]) || isDown("ArrowDown"),
+      grateDelta,
       pausePressed,
       confirmPressed: interactPressed || wasPressed("Enter"),
       cancelPressed: wasPressed("Escape"),
