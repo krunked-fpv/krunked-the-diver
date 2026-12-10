@@ -108,10 +108,63 @@ interface SpeciesRenderDesc {
   readonly b?: number;
 }
 
+export type AdaptiveCameraMode = "dive" | "surface" | "sushi";
+
+export interface AdaptiveCameraFraming {
+  readonly fovDeg: number;
+  readonly camZ: number;
+  readonly halfW: number;
+  readonly halfH: number;
+}
+
 const CAMERA_FOV_DEG = 40;
+const CAMERA_REF_ASPECT = 16 / 9;
+const CAMERA_ULTRAWIDE_ASPECT = 21 / 9;
 const DIVE_CAMERA_Z = 28.5;
 const SURFACE_CAMERA_Z = 22.8;
 const SUSHI_CAMERA_Z = 18.6;
+
+/**
+ * Deterministic aspect-adaptive perspective framing for Dive, Surface, and Sushi Bar scenes.
+ * Keeps the exact 16:9 baseline (40 deg FOV, base Z) unchanged for 16:9 through 21:9 desktop
+ * layouts, widens FOV modestly and pulls camera Z back below 16:9 so portrait phones and
+ * 4:3 tablets keep clear horizontal framing, and adds clamped Z headroom beyond 21:9 so
+ * ultrawide monitors never over-crop vertical landmarks.
+ */
+export function computeAdaptiveCamera(mode: AdaptiveCameraMode, rawAspect: number): AdaptiveCameraFraming {
+  const aspect = clamp(Number.isFinite(rawAspect) && rawAspect > 0 ? rawAspect : CAMERA_REF_ASPECT, 0.35, 4.5);
+  const baseZ = mode === "dive" ? DIVE_CAMERA_Z : mode === "sushi" ? SUSHI_CAMERA_Z : SURFACE_CAMERA_Z;
+  const baseTan = Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV_DEG * 0.5));
+  const baseHalfH = baseZ * baseTan;
+
+  if (Math.abs(aspect - CAMERA_REF_ASPECT) <= 1e-4) {
+    return { fovDeg: CAMERA_FOV_DEG, camZ: baseZ, halfW: baseHalfH * aspect, halfH: baseHalfH };
+  }
+
+  if (aspect < CAMERA_REF_ASPECT) {
+    const baseHalfW = baseHalfH * CAMERA_REF_ASPECT;
+    const narrowRatio = CAMERA_REF_ASPECT / aspect;
+    const narrowT = clamp(Math.log(narrowRatio) / Math.log(CAMERA_REF_ASPECT / 0.45), 0, 1);
+    const maxFovDeg = mode === "sushi" ? 48 : 50;
+    const horExponent = mode === "dive" ? 0.48 : mode === "surface" ? 0.42 : 0.36;
+    const fovDeg = lerp(CAMERA_FOV_DEG, maxFovDeg, Math.pow(narrowT, 0.85));
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(fovDeg * 0.5));
+    const targetHalfW = baseHalfW * Math.pow(aspect / CAMERA_REF_ASPECT, horExponent);
+    const targetHalfH = targetHalfW / aspect;
+    const camZ = Math.min(mode === "sushi" ? 44 : 58, targetHalfH / tanHalf);
+    const halfH = camZ * tanHalf;
+    return { fovDeg, camZ, halfW: halfH * aspect, halfH };
+  }
+
+  if (aspect > CAMERA_ULTRAWIDE_ASPECT) {
+    const wideScale = Math.min(1.22, Math.pow(aspect / CAMERA_ULTRAWIDE_ASPECT, 0.32));
+    const camZ = baseZ * wideScale;
+    const halfH = camZ * baseTan;
+    return { fovDeg: CAMERA_FOV_DEG, camZ, halfW: halfH * aspect, halfH };
+  }
+
+  return { fovDeg: CAMERA_FOV_DEG, camZ: baseZ, halfW: baseHalfH * aspect, halfH: baseHalfH };
+}
 
 const DEFAULT_SPECIES_DESC: SpeciesRenderDesc = { key: "fish_sunburst_tang", w: 1.38, h: 1.04 };
 
@@ -1078,6 +1131,11 @@ export class WebGL2DiverRenderer {
 
   // Scratch vectors/colors (zero per-frame heap allocation)
   private readonly projScratch = new THREE.Vector3();
+  private readonly rayOriginScratch = new THREE.Vector3();
+  private readonly rayTargetScratch = new THREE.Vector3();
+  private readonly rayDirScratch = new THREE.Vector3();
+  private readonly aimPlaneOut = { x: 0, y: 0 };
+  private readonly aimDirOut = { x: 1, y: 0 };
   private readonly tmpFogCol = new THREE.Color();
   private readonly tmpTopCol = new THREE.Color();
   private readonly tmpBotCol = new THREE.Color();
@@ -1116,6 +1174,10 @@ export class WebGL2DiverRenderer {
   private animTime = 0;
   private diverScreenX = 0.5;
   private diverScreenY = 0.5;
+  private lastDiverSimX = 0;
+  private lastDiverSimY = 1.5;
+  private lastCameraMode: AdaptiveCameraMode = "surface";
+  private lastRenderAspect = CAMERA_REF_ASPECT;
   private widthPx = 1280;
   private heightPx = 720;
 
@@ -1132,7 +1194,7 @@ export class WebGL2DiverRenderer {
     });
     this.gl = rawGl;
 
-    this.camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 16 / 9, 0.5, 160);
+    this.camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, CAMERA_REF_ASPECT, 0.5, 220);
     this.camera.position.set(0, 1.4, SURFACE_CAMERA_Z);
 
     // Procedural repeating surface textures
@@ -1284,7 +1346,7 @@ export class WebGL2DiverRenderer {
     this.oceanScene.background = COL_SHALLOW_MID.clone();
 
     this.oceanBackdropMat = createOceanBackdropMaterial();
-    this.oceanBackdrop = new THREE.Mesh(new THREE.PlaneGeometry(240, 130, 1, 1), this.oceanBackdropMat);
+    this.oceanBackdrop = new THREE.Mesh(new THREE.PlaneGeometry(340, 190, 1, 1), this.oceanBackdropMat);
     this.oceanBackdrop.position.set(0, 0, -64);
     this.oceanBackdrop.renderOrder = -20;
     this.oceanScene.add(this.oceanBackdrop);
@@ -1344,8 +1406,8 @@ export class WebGL2DiverRenderer {
     this.sushiScene.fog = new THREE.FogExp2(0x0c1b2e, 0.0085);
 
     this.nightBayBackdropMat = createNightBayBackdropMaterial();
-    this.nightBayBackdrop = new THREE.Mesh(new THREE.PlaneGeometry(140, 48), this.nightBayBackdropMat);
-    this.nightBayBackdrop.position.set(0, 5.2, -46);
+    this.nightBayBackdrop = new THREE.Mesh(new THREE.PlaneGeometry(210, 130), this.nightBayBackdropMat);
+    this.nightBayBackdrop.position.set(0, 12.0, -46);
     this.nightBayBackdrop.renderOrder = -20;
     this.sushiScene.add(this.nightBayBackdrop);
 
@@ -1642,6 +1704,61 @@ export class WebGL2DiverRenderer {
     return this.diverScreenY;
   }
 
+  /** Unprojects normalized viewport coords (0..1 top-left origin) onto the z = 0 sim aim plane (Y-down). */
+  screenToWorldOnAimPlane(normX: number, normY: number): { readonly x: number; readonly y: number } | null {
+    const ndcX = normX * 2 - 1;
+    const ndcY = 1 - normY * 2;
+    this.rayOriginScratch.copy(this.camera.position);
+    this.rayTargetScratch.set(ndcX, ndcY, 0.5).unproject(this.camera);
+    this.rayDirScratch.subVectors(this.rayTargetScratch, this.rayOriginScratch);
+    if (Math.abs(this.rayDirScratch.z) < 1e-5) return null;
+    const t = -this.rayOriginScratch.z / this.rayDirScratch.z;
+    if (t <= 0) return null;
+    this.aimPlaneOut.x = this.rayOriginScratch.x + this.rayDirScratch.x * t;
+    this.aimPlaneOut.y = -(this.rayOriginScratch.y + this.rayDirScratch.y * t);
+    return this.aimPlaneOut;
+  }
+
+  /** Computes normalized sim-space aim vector from the active diver position to normalized viewport coords on z = 0. */
+  getAimDirectionFromScreen(normX: number, normY: number): { readonly x: number; readonly y: number } | null {
+    const hit = this.screenToWorldOnAimPlane(normX, normY);
+    if (!hit) return null;
+    const dx = hit.x - this.lastDiverSimX;
+    const dy = hit.y - this.lastDiverSimY;
+    const len = Math.hypot(dx, dy);
+    if (len <= 0.08) return null;
+    this.aimDirOut.x = dx / len;
+    this.aimDirOut.y = dy / len;
+    return this.aimDirOut;
+  }
+
+  private applyCameraProjection(mode: AdaptiveCameraMode, aspect: number): AdaptiveCameraFraming {
+    const framing = computeAdaptiveCamera(mode, aspect);
+    let dirty = false;
+    if (Math.abs(this.camera.aspect - aspect) > 0.0005) {
+      this.camera.aspect = aspect;
+      dirty = true;
+    }
+    if (Math.abs(this.camera.fov - framing.fovDeg) > 0.005) {
+      this.camera.fov = framing.fovDeg;
+      dirty = true;
+    }
+    if (dirty) {
+      this.camera.updateProjectionMatrix();
+    }
+    this.halfH = framing.halfH;
+    this.halfW = framing.halfW;
+    return framing;
+  }
+
+  private refreshDiverScreenAnchor(diverX: number, diverY: number): void {
+    this.lastDiverSimX = diverX;
+    this.lastDiverSimY = diverY;
+    this.projScratch.set(diverX, -diverY, 0.34).project(this.camera);
+    this.diverScreenX = (this.projScratch.x + 1) * 0.5;
+    this.diverScreenY = (1 - this.projScratch.y) * 0.5;
+  }
+
   uploadAtlas(atlas: SpriteAtlasData): void {
     this.atlas = atlas;
     this.atlasTex.image = {
@@ -1671,11 +1788,11 @@ export class WebGL2DiverRenderer {
 
   resize(): void {
     const rect = this.canvas.getBoundingClientRect();
-    const cssW = Math.max(320, rect.width || this.canvas.width || 1280);
-    const cssH = Math.max(200, rect.height || this.canvas.height || 720);
+    const cssW = Math.max(240, rect.width || this.canvas.width || 1280);
+    const cssH = Math.max(180, rect.height || this.canvas.height || 720);
     const dpr = Math.min((typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1, 2);
-    const w = Math.max(320, Math.round(cssW * dpr));
-    const h = Math.max(200, Math.round(cssH * dpr));
+    const w = Math.max(240, Math.round(cssW * dpr));
+    const h = Math.max(180, Math.round(cssH * dpr));
     if (w !== this.widthPx || h !== this.heightPx || this.canvas.width !== w || this.canvas.height !== h) {
       this.widthPx = w;
       this.heightPx = h;
@@ -1688,9 +1805,15 @@ export class WebGL2DiverRenderer {
       }
     }
     const aspect = this.widthPx / Math.max(1, this.heightPx);
-    if (Math.abs(this.camera.aspect - aspect) > 0.0005) {
-      this.camera.aspect = aspect;
-      this.camera.updateProjectionMatrix();
+    const aspectChanged = Math.abs(aspect - this.lastRenderAspect) > 0.005;
+    const framing = this.applyCameraProjection(this.lastCameraMode, aspect);
+    if (aspectChanged) {
+      this.camZ = framing.camZ;
+      this.camera.position.z = framing.camZ;
+      this.camera.updateMatrixWorld();
+      if (this.lastCameraMode === "dive") {
+        this.refreshDiverScreenAnchor(this.lastDiverSimX, this.lastDiverSimY);
+      }
     }
   }
 
@@ -2715,6 +2838,10 @@ export class WebGL2DiverRenderer {
     const floor = new THREE.Mesh(new THREE.BoxGeometry(36, 0.36, 17.5), floorMat);
     floor.position.set(0, -3.55, 4.75);
     scene.add(floor);
+    // Extended foreground apron & side wings visible only when pulled back on portrait/ultrawide screens
+    const floorApron = new THREE.Mesh(new THREE.BoxGeometry(58, 0.36, 22), floorMat);
+    floorApron.position.set(0, -3.555, 24.45);
+    scene.add(floorApron);
 
     // Soft 1D falloff ramp shared by floor contact shadows & amber lantern reflections (alphaMap uses G)
     const rampPx = new Uint8Array(32 * 32 * 4);
@@ -4567,7 +4694,10 @@ export class WebGL2DiverRenderer {
       this.tmpBotCol.lerp(COL_NIGHT_BOT, nightMix);
     }
 
-    const fogDensity = lerp(lerp(0.0155, 0.020, tMed), 0.0215, tDeep) + (isNightDive ? 0.0035 : 0);
+    const refCamZ = curr.phase === "dive" ? DIVE_CAMERA_Z : SURFACE_CAMERA_Z;
+    const pullbackFogScale = this.camZ > refCamZ ? lerp(1, refCamZ / this.camZ, 0.78) : 1;
+    const fogDensity =
+      (lerp(lerp(0.0155, 0.020, tMed), 0.0215, tDeep) + (isNightDive ? 0.0035 : 0)) * pullbackFogScale;
     this.oceanFog.color.copy(this.tmpFogCol);
     this.oceanFog.density = fogDensity;
     if (this.oceanScene.background instanceof THREE.Color) {
@@ -4763,11 +4893,13 @@ export class WebGL2DiverRenderer {
     const wasSushi =
       prev.phase === "sushi_prep" || prev.phase === "sushi_service" || prev.phase === "night_summary";
 
-    const targetCamZ = curr.phase === "dive" ? DIVE_CAMERA_Z : isSushiPhase ? SUSHI_CAMERA_Z : SURFACE_CAMERA_Z;
-    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    const cameraMode: AdaptiveCameraMode = curr.phase === "dive" ? "dive" : isSushiPhase ? "sushi" : "surface";
+    this.lastCameraMode = cameraMode;
     const aspect = this.widthPx / Math.max(1, this.heightPx);
-    this.halfH = targetCamZ * tanHalfFov;
-    this.halfW = this.halfH * aspect;
+    const aspectChanged = Math.abs(aspect - this.lastRenderAspect) > 0.005;
+    this.lastRenderAspect = aspect;
+    const framing = this.applyCameraProjection(cameraMode, aspect);
+    const targetCamZ = framing.camZ;
 
     let targetCamX = 0;
     let targetCamY = isSushiPhase ? -0.35 : curr.phase === "boat" ? -0.45 : -0.75;
@@ -4827,6 +4959,7 @@ export class WebGL2DiverRenderer {
     }
 
     const snapCam =
+      aspectChanged ||
       (curr.phase === "dive" && prev.phase !== "dive") ||
       (curr.phase !== "dive" && prev.phase === "dive") ||
       (isSushiPhase && !wasSushi) ||
@@ -4853,9 +4986,7 @@ export class WebGL2DiverRenderer {
     this.camera.updateMatrixWorld();
 
     if (curr.phase === "dive") {
-      this.projScratch.set(diverX, -diverY, 0.34).project(this.camera);
-      this.diverScreenX = (this.projScratch.x + 1) * 0.5;
-      this.diverScreenY = (1 - this.projScratch.y) * 0.5;
+      this.refreshDiverScreenAnchor(diverX, diverY);
     }
 
     // Reset & populate shared dynamic sprite/primitive overlay batches

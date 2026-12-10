@@ -85,6 +85,7 @@ export function shouldAutoSave(prev: SimState, next: SimState, events: readonly 
 }
 
 export class GameApp {
+  private readonly wrapper: HTMLDivElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly audio = new SynthAudioEngine();
   private readonly packLoader = new AssetPackLoader(undefined, () => this.audio.getDecodeContext());
@@ -125,6 +126,7 @@ export class GameApp {
 
     const wrapper = document.createElement("div");
     wrapper.className = "kd-root";
+    this.wrapper = wrapper;
     this.canvas = document.createElement("canvas");
     this.canvas.className = "kd-canvas";
     wrapper.appendChild(this.canvas);
@@ -138,6 +140,22 @@ export class GameApp {
         onCommand: (cmd) => {
           this.unlockAudio();
           this.input.enqueueCommand(cmd);
+        },
+        onSelectWeaponSlot: (slot, reloadIfActive) => {
+          this.unlockAudio();
+          this.input.requestWeaponSlot(slot, reloadIfActive);
+        },
+        onTriggerDroneExtract: () => {
+          this.unlockAudio();
+          this.input.requestDroneExtract();
+        },
+        onBeginPromptInteract: (pointerId) => {
+          this.unlockAudio();
+          this.input.beginPromptInteract(pointerId);
+        },
+        onTriggerQteDirection: (side) => {
+          this.unlockAudio();
+          this.input.triggerQteDirection(side);
         },
         onUpdateSettings: (partial) => this.updateRenderSettings(partial),
         onSelectAssetPack: (mode) => {
@@ -176,6 +194,10 @@ export class GameApp {
       devMode,
     );
     this.input.attachTouchOverlay(this.hud.getTouchOverlayElement());
+    this.input.setOnTouchActiveChange((active) => {
+      this.wrapper.classList.toggle("kd-touch-active", active);
+      this.renderNow(1, SIM_FIXED_DT);
+    });
     this.hud.setSaveStatus(
       loaded.hasExistingSave,
       loaded.recovered ? `Corrupt save recovered cleanly (${loaded.reason ?? "invalid data"}).` : null,
@@ -195,6 +217,9 @@ export class GameApp {
     window.addEventListener("pointerdown", this.onUnlockAudio, { once: true });
     window.addEventListener("keydown", this.onUnlockAudio, { once: true });
     window.addEventListener("resize", this.onResize);
+    window.addEventListener("orientationchange", this.onResize);
+    window.visualViewport?.addEventListener("resize", this.onResize);
+    window.visualViewport?.addEventListener("scroll", this.onResize);
 
     this.exposeDebugBridge();
     this.lastRafMs = performance.now();
@@ -216,6 +241,7 @@ export class GameApp {
 
   private readonly onResize = (): void => {
     this.renderer.resize();
+    this.renderNow(1, 0);
   };
 
   private readonly onDevKeyDown = (e: KeyboardEvent): void => {
@@ -275,7 +301,19 @@ export class GameApp {
     return { state: this.state, events: res.events };
   }
 
+  private syncInputState(): void {
+    this.input.syncGameState(
+      this.state.phase,
+      this.state.paused,
+      this.state.dive?.exitReason === "oxygen_depleted",
+      this.state.dive?.activeSlot ?? null,
+    );
+  }
+
   private renderNow(alpha: number, frameDt: number): void {
+    const touchActive = this.input.isTouchActive();
+    this.wrapper.classList.toggle("kd-touch-active", touchActive);
+    this.syncInputState();
     this.audio.updateAmbience(this.state, this.renderSettings, frameDt);
     this.renderer.render(
       this.prevState,
@@ -286,7 +324,7 @@ export class GameApp {
       this.getObstaclesForState(this.state),
       this.input.isAimActive(),
     );
-    this.hud.render(this.state, this.renderSettings, this.packReport, this.measuredFps);
+    this.hud.render(this.state, this.renderSettings, this.packReport, this.measuredFps, touchActive);
   }
 
   private readonly loop = (nowMs: number): void => {
@@ -297,6 +335,7 @@ export class GameApp {
     this.accumulator += clampedDt;
 
     while (this.accumulator >= SIM_FIXED_DT) {
+      this.syncInputState();
       const frame = this.input.sample(this.state.tick + 1);
       this.applyStep(frame);
       this.accumulator -= SIM_FIXED_DT;
@@ -556,6 +595,9 @@ export class GameApp {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener("keydown", this.onDevKeyDown);
     window.removeEventListener("resize", this.onResize);
+    window.removeEventListener("orientationchange", this.onResize);
+    window.visualViewport?.removeEventListener("resize", this.onResize);
+    window.visualViewport?.removeEventListener("scroll", this.onResize);
     this.hud.dispose();
     this.input.dispose();
     this.audio.dispose();

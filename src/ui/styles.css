@@ -1,3 +1,10 @@
+:root {
+  --sat: env(safe-area-inset-top, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+}
+
 *,
 *::before,
 *::after {
@@ -10,20 +17,26 @@ body,
   margin: 0;
   padding: 0;
   width: 100%;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   background: #041322;
   color: #f1f5f9;
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .kd-root {
   position: relative;
   width: 100%;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .kd-canvas {
@@ -32,6 +45,10 @@ body,
   height: 100%;
   image-rendering: auto;
   touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .kd-layer {
@@ -44,7 +61,19 @@ body,
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
+  padding: calc(20px + var(--sat)) calc(20px + var(--sar)) calc(20px + var(--sab)) calc(20px + var(--sal));
+}
+
+.kd-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(2, 8, 18, 0.62);
+  z-index: 25;
+}
+
+.kd-rescue-backdrop {
+  background: rgba(15, 4, 10, 0.78);
+  z-index: 30;
 }
 
 .kd-panel {
@@ -55,11 +84,27 @@ body,
   box-shadow: 0 20px 50px rgba(2, 8, 18, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   backdrop-filter: blur(8px);
   padding: 22px 26px;
-  max-width: 92vw;
+  max-width: min(92vw, calc(100vw - var(--sal) - var(--sar) - 16px));
+}
+
+.kd-pause-card {
+  width: min(368px, calc(100vw - var(--sal) - var(--sar) - 20px));
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - var(--sat) - var(--sab) - 24px);
+  overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
 }
 
 .kd-title-card {
   width: 470px;
+  max-height: calc(100vh - 28px);
+  max-height: calc(100dvh - var(--sat) - var(--sab) - 28px);
+  overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   text-align: center;
   margin-top: 12vh;
 }
@@ -190,8 +235,9 @@ body,
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  gap: 10px;
   height: 100%;
-  padding: 16px 20px;
+  padding: calc(16px + var(--sat)) calc(20px + var(--sar)) calc(16px + var(--sab)) calc(20px + var(--sal));
 }
 
 .kd-topbar {
@@ -229,13 +275,32 @@ body,
 }
 
 .kd-boat-dock {
-  width: min(860px, 95vw);
+  width: min(860px, calc(100vw - var(--sal) - var(--sar) - 24px));
+  max-height: calc(100vh - 96px);
+  max-height: calc(100dvh - var(--sat) - var(--sab) - 96px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   margin: 0 auto;
   padding: 16px 20px;
 }
 
+.kd-dock-head {
+  margin-bottom: 10px;
+  flex-shrink: 0;
+}
+
+.kd-boat-body-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
 .kd-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 12px;
 }
@@ -290,7 +355,11 @@ body,
   grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
   gap: 8px;
   max-height: 205px;
+  min-height: 0;
   overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
 }
 
 .kd-ledger-item {
@@ -452,14 +521,77 @@ body,
   background: rgba(127, 29, 29, 0.92);
 }
 
+.kd-prompt-interactive {
+  pointer-events: auto;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  min-height: 44px;
+  padding: 10px 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: transform 70ms ease, filter 100ms ease, box-shadow 120ms ease;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(103, 232, 249, 0.28);
+}
+
+.kd-prompt-interactive.kd-prompt-warm {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.54), 0 0 0 1px rgba(251, 191, 36, 0.34);
+}
+
+.kd-prompt-interactive:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
+}
+
+.kd-prompt-interactive.is-holding {
+  background: linear-gradient(
+    90deg,
+    rgba(34, 211, 238, 0.48) var(--hold-pct, 0%),
+    rgba(6, 22, 39, 0.92) var(--hold-pct, 0%)
+  );
+  border-color: #bae6fd;
+}
+
 .kd-qte-card {
-  width: 300px;
+  width: min(300px, 100%);
   background: rgba(5, 18, 32, 0.94);
   border: 2px solid #facc15;
   border-radius: 12px;
   padding: 10px 14px;
   text-align: center;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.kd-qte-wide {
+  width: min(360px, 100%);
+}
+
+.kd-qte-touch-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.kd-qte-touch-btn {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 8px;
+  font-size: 13px;
+  padding: 8px 12px;
+  touch-action: none;
+}
+
+.kd-qte-touch-row .kd-qte-touch-btn {
+  margin-top: 0;
 }
 
 .kd-qte-title {
@@ -522,7 +654,16 @@ body,
 
 /* Summary / Night Stub / Pause modals */
 .kd-summary-card {
-  width: 540px;
+  width: min(540px, calc(100vw - var(--sal) - var(--sar) - 20px));
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - var(--sat) - var(--sab) - 24px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
 }
 
 .kd-summary-grid {
@@ -556,7 +697,11 @@ body,
 
 .kd-catch-rows {
   max-height: 190px;
+  min-height: 0;
   overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -597,7 +742,8 @@ body,
 }
 
 /* Strictly touch-activated mobile overlay (hidden attribute kept authoritative) */
-.kd-touch[hidden] {
+.kd-touch[hidden],
+.kd-touch[data-phase-hidden="true"] {
   display: none !important;
 }
 
@@ -605,51 +751,235 @@ body,
   position: absolute;
   inset: 0;
   pointer-events: none;
+  z-index: 16;
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.kd-touch-group {
+  display: none;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.kd-touch[data-touch-mode="dive"] .kd-touch-dive {
+  display: block;
+}
+
+.kd-touch[data-touch-mode="sushi"] .kd-touch-sushi {
+  display: block;
 }
 
 .kd-touch-stick {
   pointer-events: auto;
   position: absolute;
-  left: 26px;
-  bottom: 28px;
-  width: 118px;
-  height: 118px;
+  left: max(16px, calc(var(--sal) + 12px));
+  bottom: max(18px, calc(var(--sab) + 14px));
+  width: 116px;
+  height: 116px;
   border-radius: 50%;
-  border: 2px solid rgba(224, 242, 254, 0.8);
-  background: rgba(8, 28, 48, 0.45);
+  border: 2px solid rgba(186, 230, 253, 0.72);
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(10, 36, 56, var(--kd-touch-bg-alpha, 0.36)),
+    rgba(4, 18, 30, 0.62)
+  );
+  box-shadow: 0 8px 24px rgba(2, 10, 18, 0.45), inset 0 0 0 1px rgba(224, 242, 254, 0.16);
   display: flex;
   align-items: center;
   justify-content: center;
   touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+.kd-touch-stick-ring {
+  position: absolute;
+  inset: 18px;
+  border-radius: 50%;
+  border: 1px dashed rgba(186, 230, 253, 0.34);
+  pointer-events: none;
+}
+
+.kd-touch-stick.is-pressed {
+  border-color: #67e8f9;
+  box-shadow: 0 0 18px rgba(103, 232, 249, 0.38), inset 0 0 12px rgba(34, 211, 238, 0.18);
 }
 
 .kd-touch-knob {
   width: 48px;
   height: 48px;
   border-radius: 50%;
-  background: rgba(186, 230, 253, 0.85);
+  background: radial-gradient(circle at 35% 30%, rgba(240, 249, 255, 0.94), rgba(125, 211, 252, 0.82));
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 4px 14px rgba(2, 10, 18, 0.5);
+  pointer-events: none;
+  will-change: transform;
 }
 
-.kd-touch-actions {
+/* Ergonomic non-overlapping Dive right-thumb arc (strict AABB separation at every size) */
+.kd-touch-actions-dive {
   position: absolute;
-  right: 22px;
-  bottom: 24px;
-  display: grid;
-  grid-template-columns: repeat(2, 64px);
-  gap: 10px;
+  right: max(14px, calc(var(--sar) + 10px));
+  bottom: max(18px, calc(var(--sab) + 14px));
+  width: 184px;
+  height: 176px;
+  pointer-events: none;
 }
 
 .kd-touch-btn {
   pointer-events: auto;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(224, 242, 254, 0.78);
+  background: rgba(6, 24, 40, calc(var(--kd-touch-bg-alpha, 0.36) + 0.2));
+  box-shadow: 0 6px 18px rgba(2, 10, 18, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.05;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: transform 60ms ease, filter 80ms ease, border-color 80ms ease;
+}
+
+.kd-touch-btn.is-pressed {
+  transform: scale(0.92);
+  filter: brightness(1.25);
+}
+
+.kd-touch-fire {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 82px;
+  height: 82px;
+  border-width: 2.5px;
+  border-color: rgba(253, 224, 71, 0.94);
+  background: radial-gradient(circle at 35% 30%, rgba(217, 119, 6, 0.72), rgba(120, 53, 15, 0.78));
+  color: #fef9c3;
+  box-shadow: 0 8px 22px rgba(2, 10, 18, 0.55), 0 0 16px rgba(250, 204, 21, 0.28);
+}
+
+.kd-touch-fire-label {
+  font-size: 15px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+}
+
+.kd-touch-fire-sub {
+  font-size: 7.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #fde68a;
+  opacity: 0.9;
+  margin-top: 2px;
+}
+
+.kd-touch-dash {
+  position: absolute;
+  left: 20px;
+  bottom: 10px;
+  width: 60px;
+  height: 60px;
+  border-color: rgba(103, 232, 249, 0.9);
+  background: radial-gradient(circle at 35% 30%, rgba(14, 116, 144, 0.68), rgba(6, 40, 58, 0.76));
+  color: #ecfeff;
+}
+
+.kd-touch-knife {
+  position: absolute;
+  left: 44px;
+  top: 22px;
+  width: 58px;
+  height: 58px;
+  border-color: rgba(253, 186, 116, 0.88);
+  background: radial-gradient(circle at 35% 30%, rgba(154, 52, 18, 0.62), rgba(58, 22, 14, 0.74));
+  color: #ffedd5;
+}
+
+.kd-touch-swap {
+  position: absolute;
+  right: 8px;
+  top: 4px;
+  width: 54px;
+  height: 54px;
+  font-size: 10px;
+  border-color: rgba(186, 230, 253, 0.82);
+  background: rgba(12, 38, 60, 0.72);
+  color: #e0f2fe;
+}
+
+/* Night Sushi Bar warm lantern-lit dual-thumb controls */
+.kd-touch-dpad {
+  pointer-events: auto;
+  position: absolute;
+  left: max(14px, calc(var(--sal) + 10px));
+  bottom: max(18px, calc(var(--sab) + 14px));
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  touch-action: none;
+}
+
+.kd-touch-dir {
+  width: 68px;
+  height: 64px;
+  border-radius: 18px;
+  font-size: 22px;
+  border-color: rgba(251, 191, 36, 0.84);
+  background: radial-gradient(circle at 35% 28%, rgba(68, 36, 18, 0.78), rgba(28, 15, 8, 0.84));
+  color: #fef3c7;
+  pointer-events: none;
+}
+
+.kd-touch-actions-sushi {
+  position: absolute;
+  right: max(14px, calc(var(--sar) + 10px));
+  bottom: max(18px, calc(var(--sab) + 14px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.kd-touch-sushi-dash {
   width: 64px;
   height: 64px;
-  border-radius: 50%;
-  border: 2px solid rgba(254, 240, 138, 0.85);
-  background: rgba(8, 28, 48, 0.6);
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 800;
-  touch-action: none;
+  border-color: rgba(103, 232, 249, 0.86);
+  background: radial-gradient(circle at 35% 30%, rgba(14, 116, 144, 0.72), rgba(8, 36, 52, 0.82));
+  color: #ecfeff;
+}
+
+.kd-touch-act {
+  min-width: 100px;
+  height: 68px;
+  padding: 0 14px;
+  border-radius: 34px;
+  border-width: 2.5px;
+  border-color: rgba(253, 224, 71, 0.95);
+  background: radial-gradient(circle at 35% 30%, rgba(217, 119, 6, 0.84), rgba(120, 53, 15, 0.88));
+  color: #fef9c3;
+  font-size: 13px;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+  box-shadow: 0 8px 22px rgba(10, 4, 2, 0.58), 0 0 16px rgba(251, 191, 36, 0.3);
 }
 
 /* Dev-only F9 Playtest Drawer */
@@ -660,11 +990,14 @@ body,
 .kd-debug {
   pointer-events: auto;
   position: absolute;
-  top: 12px;
-  right: 12px;
-  width: 286px;
+  top: calc(12px + var(--sat));
+  right: calc(12px + var(--sar));
+  width: min(286px, calc(100vw - var(--sal) - var(--sar) - 24px));
   max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - var(--sat) - var(--sab) - 24px);
   overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
   background: rgba(2, 9, 18, 0.95);
   border: 1.5px solid #38bdf8;
   border-radius: 10px;
@@ -838,9 +1171,13 @@ body,
 }
 
 .kd-prep-card {
-  width: min(940px, 95vw);
+  width: min(940px, calc(100vw - var(--sal) - var(--sar) - 24px));
   max-height: calc(100vh - 96px);
+  max-height: calc(100dvh - var(--sat) - var(--sab) - 96px);
   overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   margin: 0 auto;
   padding: 16px 20px;
 }
@@ -948,6 +1285,9 @@ body,
   gap: 8px;
   max-height: 256px;
   overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
 }
 
 .kd-pantry-card {
@@ -985,7 +1325,11 @@ body,
 
 .kd-workshop-scroll {
   max-height: 290px;
+  min-height: 0;
   overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   padding-right: 2px;
 }
 
@@ -1604,6 +1948,10 @@ body,
 
 .kd-dc-slot {
   position: relative;
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  margin: 0;
   width: 78px;
   padding: 15px 6px 7px;
   border-radius: 10px;
@@ -1616,6 +1964,43 @@ body,
   justify-content: center;
   gap: 2px;
   color: #b7d2dc;
+  pointer-events: auto;
+  cursor: pointer;
+  text-align: center;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+.kd-dc-pause,
+.kd-mobile-pause-btn,
+.kd-drop-btn-mobile {
+  display: none;
+}
+
+.kd-dc-pause {
+  pointer-events: auto;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  margin-left: 6px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(116, 212, 224, 0.45);
+  background: rgba(6, 25, 36, 0.86);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(6px);
+  touch-action: none;
+}
+
+.kd-root.kd-touch-active .kd-dc-key {
+  display: none;
 }
 
 .kd-dc-slot.active {
@@ -1682,9 +2067,783 @@ body,
   color: #fde68a;
 }
 
-@media (max-width: 900px) {
+/* =========================================================================
+   Responsive & Touch-Active Layout (desktop >= 900px non-touch untouched)
+   ========================================================================= */
+
+/* Touch-active dive HUD relocation across all viewport widths */
+.kd-root.kd-touch-active .kd-drop-btn-desktop {
+  display: none;
+}
+
+.kd-root.kd-touch-active .kd-drop-btn-mobile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  max-width: 100%;
+  margin-top: 0;
+  min-height: 44px;
+  padding: 8px 14px;
+  border-radius: 999px;
+}
+
+.kd-root.kd-touch-active .kd-dc-pause,
+.kd-root.kd-touch-active .kd-mobile-pause-btn {
+  display: inline-flex;
+}
+
+.kd-root.kd-touch-active .kd-dive-bl {
+  top: max(8px, calc(var(--sat) + 6px));
+  left: max(10px, calc(var(--sal) + 8px));
+  bottom: auto;
+}
+
+.kd-root.kd-touch-active .kd-dc-dial {
+  width: 44px;
+  height: 44px;
+}
+
+.kd-root.kd-touch-active .kd-dc-o2-tag,
+.kd-root.kd-touch-active .kd-dc-o2-max {
+  display: none;
+}
+
+.kd-root.kd-touch-active .kd-dc-o2-val {
+  font-size: 13.5px;
+}
+
+.kd-root.kd-touch-active .kd-dc-readouts {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  margin-left: -12px;
+  padding: 4px 12px 4px 19px;
+  min-width: 0;
+  height: 40px;
+  border-radius: 0 999px 999px 0;
+}
+
+.kd-root.kd-touch-active .kd-dc-depth {
+  font-size: 15px;
+}
+
+.kd-root.kd-touch-active .kd-dc-depth small {
+  font-size: 10.5px;
+}
+
+.kd-root.kd-touch-active .kd-dc-zone {
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+
+.kd-root.kd-touch-active .kd-dc-weight {
+  margin-top: 0;
+  min-width: 72px;
+  gap: 2px;
+}
+
+.kd-root.kd-touch-active .kd-dc-weight-row {
+  font-size: 9px;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.kd-root.kd-touch-active .kd-dc-wt-track {
+  height: 4px;
+}
+
+.kd-root.kd-touch-active .kd-dive-br {
+  top: max(8px, calc(var(--sat) + 6px));
+  right: max(10px, calc(var(--sar) + 8px));
+  bottom: auto;
+}
+
+.kd-root.kd-touch-active .kd-dc-slots {
+  gap: 5px;
+}
+
+.kd-root.kd-touch-active .kd-dc-slot {
+  width: auto;
+  min-width: 70px;
+  min-height: 44px;
+  padding: 4px 8px;
+  border-radius: 10px;
+  gap: 1px;
+}
+
+.kd-root.kd-touch-active .kd-dc-icon {
+  width: 14px;
+  height: 14px;
+  margin-bottom: 0;
+}
+
+.kd-root.kd-touch-active .kd-dc-slot-name {
+  font-size: 8.5px;
+}
+
+.kd-root.kd-touch-active .kd-dc-slot-meta {
+  font-size: 8.5px;
+}
+
+.kd-root.kd-touch-active .kd-hud-tc,
+.kd-root.kd-touch-active .kd-toast-dive {
+  top: max(60px, calc(var(--sat) + 58px));
+}
+
+.kd-root.kd-touch-active .kd-hud-bc-dive {
+  top: auto;
+  bottom: max(210px, calc(var(--sab) + 206px));
+  max-width: min(460px, calc(100% - var(--sal) - var(--sar) - 24px));
+  padding: 0;
+}
+
+.kd-root.kd-touch-active .kd-hud-bc-sushi {
+  bottom: max(104px, calc(var(--sab) + 100px));
+  max-width: min(500px, calc(100% - var(--sal) - var(--sar) - 20px));
+  padding: 0;
+}
+
+.kd-root.kd-touch-active .kd-btn {
+  min-height: 44px;
+}
+
+.kd-root.kd-touch-active .kd-btn-sm {
+  min-height: 44px;
+  padding: 8px 11px;
+}
+
+.kd-root.kd-touch-active .kd-mobile-pause-btn {
+  min-width: 44px;
+  padding: 0 10px;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Narrow viewports (phones & portrait tablets) and short landscape phones */
+@media (max-width: 899px), (max-height: 520px) {
+  .kd-drop-btn-desktop {
+    display: none;
+  }
+
+  .kd-drop-btn-mobile {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: auto;
+    max-width: 100%;
+    margin-top: 0;
+    min-height: 44px;
+    padding: 8px 14px;
+    border-radius: 999px;
+  }
+
+  .kd-dc-pause,
+  .kd-mobile-pause-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .kd-btn,
+  .kd-btn-sm {
+    min-height: 44px;
+  }
+
+  .kd-btn-sm {
+    padding: 8px 10px;
+  }
+
+  .kd-dive-bl {
+    top: max(8px, calc(var(--sat) + 6px));
+    left: max(10px, calc(var(--sal) + 8px));
+    bottom: auto;
+  }
+
+  .kd-dc-dial {
+    width: 44px;
+    height: 44px;
+  }
+
+  .kd-dc-o2-tag,
+  .kd-dc-o2-max {
+    display: none;
+  }
+
+  .kd-dc-o2-val {
+    font-size: 13.5px;
+  }
+
+  .kd-dc-readouts {
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    margin-left: -12px;
+    padding: 4px 12px 4px 19px;
+    min-width: 0;
+    height: 40px;
+    border-radius: 0 999px 999px 0;
+  }
+
+  .kd-dc-depth {
+    font-size: 15px;
+  }
+
+  .kd-dc-depth small {
+    font-size: 10.5px;
+  }
+
+  .kd-dc-zone {
+    font-size: 9.5px;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+  }
+
+  .kd-dc-weight {
+    margin-top: 0;
+    min-width: 68px;
+    gap: 2px;
+  }
+
+  .kd-dc-weight-row {
+    font-size: 9px;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .kd-dc-wt-track {
+    height: 4px;
+  }
+
+  .kd-dive-br {
+    top: max(8px, calc(var(--sat) + 6px));
+    right: max(10px, calc(var(--sar) + 8px));
+    bottom: auto;
+  }
+
+  .kd-dc-slots {
+    gap: 5px;
+  }
+
+  .kd-dc-slot {
+    width: auto;
+    min-width: 68px;
+    min-height: 44px;
+    padding: 4px 7px;
+    border-radius: 10px;
+    gap: 1px;
+  }
+
+  .kd-dc-icon {
+    width: 14px;
+    height: 14px;
+    margin-bottom: 0;
+  }
+
+  .kd-dc-slot-name,
+  .kd-dc-slot-meta {
+    font-size: 8.5px;
+  }
+
+  .kd-hud-tc {
+    top: max(60px, calc(var(--sat) + 58px));
+    width: min(520px, calc(100% - var(--sal) - var(--sar) - 20px));
+  }
+
+  .kd-toast-dive {
+    top: max(60px, calc(var(--sat) + 58px));
+    max-width: calc(100% - var(--sal) - var(--sar) - 24px);
+  }
+
   .kd-hud-bc-dive {
-    bottom: 112px;
-    max-width: calc(100% - 32px);
+    top: auto;
+    bottom: max(210px, calc(var(--sab) + 206px));
+    max-width: min(460px, calc(100% - var(--sal) - var(--sar) - 24px));
+    padding: 0;
+  }
+
+  .kd-title-card {
+    margin-top: 0;
+    padding: 18px 18px;
+  }
+
+  .kd-logo {
+    font-size: clamp(26px, 7.2vw, 36px);
+  }
+
+  .kd-boat-shell {
+    padding: calc(10px + var(--sat)) calc(12px + var(--sar)) calc(10px + var(--sab)) calc(12px + var(--sal));
+    gap: 8px;
+  }
+
+  .kd-boat-dock {
+    width: min(740px, 100%);
+    max-height: 58vh;
+    max-height: 58dvh;
+    padding: 12px 14px;
+  }
+
+  .kd-workshop-scroll,
+  .kd-ledger-list {
+    max-height: none;
+    flex: 1 1 auto;
+  }
+
+  .kd-prep-card {
+    width: 100%;
+    max-height: calc(100vh - 84px);
+    max-height: calc(100dvh - var(--sat) - var(--sab) - 84px);
+    padding: 12px 14px;
+  }
+}
+
+/* Portrait phone 2-row Dive top dock & split half-width Sushi top HUD */
+@media (max-width: 680px) {
+  .kd-dive-bl,
+  .kd-root.kd-touch-active .kd-dive-bl {
+    left: max(8px, calc(var(--sal) + 6px));
+    right: max(8px, calc(var(--sar) + 6px));
+    top: max(8px, calc(var(--sat) + 6px));
+    align-items: stretch;
+  }
+
+  .kd-dc-cluster {
+    width: 100%;
+  }
+
+  .kd-dc-readouts,
+  .kd-root.kd-touch-active .kd-dc-readouts {
+    flex: 1 1 auto;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 10px 4px 17px;
+  }
+
+  .kd-dc-weight,
+  .kd-root.kd-touch-active .kd-dc-weight {
+    min-width: 62px;
+    max-width: 96px;
+  }
+
+  .kd-dive-br,
+  .kd-root.kd-touch-active .kd-dive-br {
+    left: max(8px, calc(var(--sal) + 6px));
+    right: max(8px, calc(var(--sar) + 6px));
+    top: max(58px, calc(var(--sat) + 56px));
+    bottom: auto;
+  }
+
+  .kd-dc-slots,
+  .kd-root.kd-touch-active .kd-dc-slots {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+    width: 100%;
+  }
+
+  .kd-dc-slot,
+  .kd-root.kd-touch-active .kd-dc-slot {
+    min-width: 0;
+    width: 100%;
+    min-height: 44px;
+    padding: 4px 3px;
+  }
+
+  .kd-hud-tc,
+  .kd-root.kd-touch-active .kd-hud-tc,
+  .kd-toast-dive,
+  .kd-root.kd-touch-active .kd-toast-dive {
+    top: max(110px, calc(var(--sat) + 108px));
+    width: calc(100% - var(--sal) - var(--sar) - 16px);
+  }
+
+  .kd-sushi-tl {
+    top: max(8px, calc(var(--sat) + 6px));
+    left: max(8px, calc(var(--sal) + 6px));
+    width: calc(50% - max(8px, calc(var(--sal) + 6px)) - 4px);
+    min-width: 0;
+    gap: 4px;
+  }
+
+  .kd-sushi-tr {
+    top: max(8px, calc(var(--sat) + 6px));
+    right: max(8px, calc(var(--sar) + 6px));
+    width: calc(50% - max(8px, calc(var(--sar) + 6px)) - 4px);
+    min-width: 0;
+    gap: 5px;
+    align-items: stretch;
+  }
+
+  .kd-sushi-tl .kd-meter-warm,
+  .kd-sushi-tr .kd-meter-warm {
+    min-width: 0;
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 10px;
+  }
+
+  .kd-sushi-tl .kd-meter-head,
+  .kd-sushi-tr .kd-meter-head {
+    font-size: 10px;
+    gap: 4px;
+    margin-bottom: 4px;
+  }
+
+  .kd-sushi-tl .kd-mini-meters {
+    gap: 8px;
+    margin-top: 5px;
+  }
+
+  .kd-sushi-tl .kd-mini-head {
+    font-size: 8.2px;
+    gap: 2px;
+  }
+
+  .kd-sushi-meta-row {
+    font-size: 9.5px !important;
+    gap: 4px;
+  }
+
+  .kd-sushi-tr .kd-tray-label {
+    max-width: 100%;
+  }
+
+  .kd-sushi-util-btns {
+    display: flex;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  .kd-sushi-util-btns .kd-btn-sm {
+    font-size: 10px;
+    padding: 0 8px;
+    min-height: 44px;
+    white-space: nowrap;
+  }
+
+  .kd-sushi-util-btns .kd-mobile-pause-btn {
+    min-width: 44px;
+    padding: 0;
+  }
+
+  .kd-toast-stack:not(.kd-toast-dive) {
+    top: max(136px, calc(var(--sat) + 132px));
+    max-width: calc(100% - 20px);
+  }
+
+  .kd-center {
+    padding: calc(10px + var(--sat)) calc(10px + var(--sar)) calc(10px + var(--sab)) calc(10px + var(--sal));
+  }
+
+  .kd-panel {
+    padding: 14px 14px;
+  }
+
+  .kd-chip {
+    font-size: 10.5px;
+    padding: 4px 9px;
+  }
+
+  .kd-chip-group {
+    gap: 5px;
+  }
+
+  .kd-topbar {
+    gap: 6px;
+  }
+
+  .kd-dock-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .kd-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+    width: 100%;
+  }
+
+  .kd-tabs .kd-btn-sm {
+    font-size: 10.5px;
+    padding: 6px 4px;
+    line-height: 1.2;
+  }
+
+  .kd-upgrade-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .kd-menu-slot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .kd-menu-controls {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .kd-menu-controls .kd-btn-sm {
+    min-width: 44px;
+  }
+
+  .kd-pantry-grid {
+    grid-template-columns: 1fr;
+    max-height: none;
+  }
+
+  .kd-summary-grid {
+    gap: 6px;
+  }
+
+  .kd-stat-val {
+    font-size: 14.5px;
+  }
+
+  .kd-touch-stick {
+    width: 112px;
+    height: 112px;
+    left: max(14px, calc(var(--sal) + 10px));
+    bottom: max(18px, calc(var(--sab) + 14px));
+  }
+
+  .kd-touch-dpad {
+    left: max(12px, calc(var(--sal) + 8px));
+    bottom: max(18px, calc(var(--sab) + 14px));
+    gap: 10px;
+  }
+
+  .kd-touch-dir {
+    width: 66px;
+    height: 62px;
+  }
+
+  .kd-touch-actions-sushi {
+    right: max(12px, calc(var(--sar) + 8px));
+    bottom: max(18px, calc(var(--sab) + 14px));
+    gap: 8px;
+  }
+
+  .kd-touch-sushi-dash {
+    width: 62px;
+    height: 62px;
+  }
+
+  .kd-touch-act {
+    min-width: 96px;
+    height: 66px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+}
+
+/* Tight landscape phones (e.g., 844x390, 667x375) */
+@media (max-height: 520px) {
+  .kd-center {
+    padding: calc(8px + var(--sat)) calc(12px + var(--sar)) calc(8px + var(--sab)) calc(12px + var(--sal));
+  }
+
+  .kd-title-card {
+    padding: 12px 16px;
+    width: min(460px, 100%);
+  }
+
+  .kd-logo {
+    font-size: 26px;
+  }
+
+  .kd-sub {
+    margin: 5px 0 10px;
+    font-size: 11.5px;
+  }
+
+  .kd-pack-bar {
+    margin-top: 8px;
+    padding: 7px 10px;
+  }
+
+  .kd-keys-strip {
+    margin-top: 8px;
+    font-size: 10px;
+  }
+
+  .kd-boat-shell {
+    padding: calc(6px + var(--sat)) calc(10px + var(--sar)) calc(6px + var(--sab)) calc(10px + var(--sal));
+    gap: 6px;
+  }
+
+  .kd-chip {
+    font-size: 10.5px;
+    padding: 4px 8px;
+  }
+
+  .kd-boat-dock {
+    max-height: calc(100vh - 64px);
+    max-height: calc(100dvh - var(--sat) - var(--sab) - 64px);
+    padding: 10px 12px;
+  }
+
+  .kd-prep-card {
+    max-height: calc(100vh - 62px);
+    max-height: calc(100dvh - var(--sat) - var(--sab) - 62px);
+    padding: 10px 12px;
+  }
+
+  .kd-dock-head {
+    margin-bottom: 6px;
+  }
+
+  .kd-upgrade-grid {
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px;
+  }
+
+  .kd-summary-card {
+    padding: 12px 14px;
+  }
+
+  .kd-catch-rows {
+    flex: 1 1 auto;
+    max-height: 115px;
+    margin: 6px 0 8px;
+  }
+
+  .kd-hud-bc-dive,
+  .kd-root.kd-touch-active .kd-hud-bc-dive {
+    top: max(58px, calc(var(--sat) + 56px));
+    bottom: auto;
+    max-width: min(420px, calc(100% - var(--sal) - var(--sar) - 32px));
+    padding: 0;
+  }
+
+  .kd-hud-bc-sushi,
+  .kd-root.kd-touch-active .kd-hud-bc-sushi {
+    bottom: max(14px, calc(var(--sab) + 12px));
+    max-width: calc(100% - var(--sal) - var(--sar) - 348px);
+    padding: 0;
+  }
+
+  .kd-sushi-tl {
+    top: max(6px, calc(var(--sat) + 4px));
+    left: max(10px, calc(var(--sal) + 8px));
+    min-width: 0;
+  }
+
+  .kd-sushi-tr {
+    top: max(6px, calc(var(--sat) + 4px));
+    right: max(10px, calc(var(--sar) + 8px));
+    min-width: 0;
+    gap: 4px;
+  }
+
+  .kd-sushi-tl .kd-meter-warm,
+  .kd-sushi-tr .kd-meter-warm {
+    min-width: 205px;
+    padding: 6px 9px;
+  }
+
+  .kd-touch-stick {
+    width: 100px;
+    height: 100px;
+    left: max(14px, calc(var(--sal) + 10px));
+    bottom: max(12px, calc(var(--sab) + 10px));
+  }
+
+  .kd-touch-knob {
+    width: 42px;
+    height: 42px;
+  }
+
+  .kd-touch-actions-dive {
+    width: 156px;
+    height: 148px;
+    right: max(14px, calc(var(--sar) + 10px));
+    bottom: max(12px, calc(var(--sab) + 10px));
+  }
+
+  .kd-touch-fire {
+    width: 70px;
+    height: 70px;
+  }
+
+  .kd-touch-fire-label {
+    font-size: 13px;
+  }
+
+  .kd-touch-fire-sub {
+    font-size: 6.5px;
+  }
+
+  .kd-touch-dash {
+    left: 16px;
+    bottom: 8px;
+    width: 52px;
+    height: 52px;
+    font-size: 10px;
+  }
+
+  .kd-touch-knife {
+    left: 36px;
+    top: 18px;
+    width: 50px;
+    height: 50px;
+    font-size: 9.5px;
+  }
+
+  .kd-touch-swap {
+    right: 6px;
+    top: 4px;
+    width: 46px;
+    height: 46px;
+    font-size: 9px;
+  }
+
+  .kd-touch-dpad {
+    left: max(14px, calc(var(--sal) + 10px));
+    bottom: max(12px, calc(var(--sab) + 10px));
+    gap: 8px;
+  }
+
+  .kd-touch-dir {
+    width: 60px;
+    height: 56px;
+    font-size: 19px;
+  }
+
+  .kd-touch-actions-sushi {
+    right: max(14px, calc(var(--sar) + 10px));
+    bottom: max(12px, calc(var(--sab) + 10px));
+    gap: 8px;
+  }
+
+  .kd-touch-sushi-dash {
+    width: 56px;
+    height: 56px;
+    font-size: 10px;
+  }
+
+  .kd-touch-act {
+    min-width: 92px;
+    height: 58px;
+    padding: 0 12px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 680px) and (max-height: 520px) {
+  .kd-hud-bc-dive,
+  .kd-root.kd-touch-active .kd-hud-bc-dive {
+    top: max(108px, calc(var(--sat) + 106px));
+  }
+
+  .kd-hud-bc-sushi,
+  .kd-root.kd-touch-active .kd-hud-bc-sushi {
+    bottom: max(82px, calc(var(--sab) + 78px));
+    max-width: calc(100% - 20px);
   }
 }

@@ -9,14 +9,25 @@ import {
   DEFAULT_CONTROLS_PROFILE,
   createNeutralInputFrame,
   type ControlsProfile,
+  type GamePhase,
   type InputFrame,
   type MenuCommand,
+  type WeaponSlot,
 } from "../contracts/index.js";
 import { AxisBaselineCalibrator } from "./axisBaseline.js";
 
 export interface DiverScreenAnchor {
   getDiverNormalizedScreenX(): number;
   getDiverNormalizedScreenY(): number;
+  getAimDirectionFromScreen?(normX: number, normY: number): { readonly x: number; readonly y: number } | null;
+}
+
+function tryCapturePointer(el: HTMLElement, pointerId: number): void {
+  try {
+    el.setPointerCapture?.(pointerId);
+  } catch {
+    // Ignore NotFoundError for pointers already cancelled by the browser or synthetic test events
+  }
 }
 
 export class InputDriver {
@@ -24,10 +35,17 @@ export class InputDriver {
   private readonly anchor: DiverScreenAnchor;
   private readonly calibrator = new AxisBaselineCalibrator();
   private profile: ControlsProfile;
+  private onTouchActiveChange: ((active: boolean) => void) | null = null;
 
   private readonly keysDown = new Set<string>();
   private readonly keysPressed = new Set<string>();
   private readonly commandQueue: MenuCommand[] = [];
+
+  private currentPhase: GamePhase = "title";
+  private currentWeaponSlot: WeaponSlot | null = null;
+  private desiredWeaponSlot: WeaponSlot | null = null;
+  private desiredWeaponTicksLeft = 0;
+  private touchOverlayActiveForPhase = false;
 
   private mouseDownLeft = false;
   private mousePressedLeft = false;
@@ -54,18 +72,53 @@ export class InputDriver {
   // Strictly false at desktop boot — flipped only by real touch gestures
   private touchActive = false;
   private touchOverlayEl: HTMLElement | null = null;
+  private touchStickKnobEl: HTMLElement | null = null;
+  private touchPadLeftEl: HTMLElement | null = null;
+  private touchPadRightEl: HTMLElement | null = null;
+  private touchFireBtnEl: HTMLElement | null = null;
+  private touchDashBtnEl: HTMLElement | null = null;
+  private touchSushiDashBtnEl: HTMLElement | null = null;
+  private touchActBtnEl: HTMLElement | null = null;
+
   private touchStickId: number | null = null;
   private touchOriginX = 0;
   private touchOriginY = 0;
+  private touchStickMaxR = 44;
   private touchMoveX = 0;
   private touchMoveY = 0;
+  private prevTouchStickSide: -1 | 0 | 1 = 0;
+
+  private touchPadPointerId: number | null = null;
+  private touchPadMoveX = 0;
+
+  private touchFireId: number | null = null;
+  private touchFireOriginX = 0;
+  private touchFireOriginY = 0;
+  private touchFireDragAiming = false;
+  private touchFireAimX = 1;
+  private touchFireAimY = 0;
+
+  private touchCanvasAimId: number | null = null;
+  private touchCanvasNormX = 0.7;
+  private touchCanvasNormY = 0.5;
+
+  private touchDashId: number | null = null;
   private touchDashHeld = false;
+  private touchSushiDashId: number | null = null;
+  private touchSushiDashHeld = false;
+  private touchActId: number | null = null;
   private touchPrimaryHeld = false;
   private touchPrimaryPressed = false;
   private touchSecondaryPressed = false;
   private touchInteractHeld = false;
   private touchInteractPressed = false;
+  private touchPromptPointerId: number | null = null;
+  private touchPromptInteractHeld = false;
   private touchSwapPressed = false;
+  private touchReloadPressed = false;
+  private touchDronePressed = false;
+  private touchQteLeftPressed = false;
+  private touchQteRightPressed = false;
 
   constructor(
     targetEl: HTMLElement,
@@ -78,6 +131,10 @@ export class InputDriver {
     this.bindEvents();
   }
 
+  setOnTouchActiveChange(listener: ((active: boolean) => void) | null): void {
+    this.onTouchActiveChange = listener;
+  }
+
   isTouchActive(): boolean {
     return this.touchActive;
   }
@@ -88,32 +145,105 @@ export class InputDriver {
 
   setProfile(profile: ControlsProfile): void {
     this.profile = profile;
-    if (this.touchOverlayEl) {
-      this.touchOverlayEl.style.opacity = String(profile.touchOverlayOpacity);
-    }
+    this.applyTouchOverlayStyle();
   }
 
   enqueueCommand(cmd: MenuCommand): void {
     this.commandQueue.push(cmd);
   }
 
+  /** Keeps phase-specific touch visibility and target-slot weapon selection aligned with immutable SimState. */
+  syncGameState(
+    phase: GamePhase,
+    paused: boolean,
+    rescueModalOpen: boolean,
+    activeSlot: WeaponSlot | null,
+  ): void {
+    const phaseChanged = phase !== this.currentPhase;
+    this.currentPhase = phase;
+    this.currentWeaponSlot = activeSlot;
+    if (this.desiredWeaponSlot !== null && (phase !== "dive" || activeSlot === this.desiredWeaponSlot)) {
+      this.desiredWeaponSlot = null;
+      this.desiredWeaponTicksLeft = 0;
+    }
+
+    const playable = (phase === "dive" || phase === "sushi_service") && !paused && !rescueModalOpen;
+    if ((phaseChanged || !playable) && this.touchOverlayActiveForPhase !== playable) {
+      this.releaseAllTouchControls();
+    } else if (phaseChanged) {
+      this.releaseAllTouchControls();
+    }
+    this.touchOverlayActiveForPhase = playable;
+
+    if (this.touchOverlayEl) {
+      this.touchOverlayEl.hidden = !this.touchActive;
+      this.touchOverlayEl.setAttribute?.("data-touch-mode", phase === "sushi_service" ? "sushi" : "dive");
+      this.touchOverlayEl.setAttribute?.("data-phase-hidden", playable ? "false" : "true");
+    }
+  }
+
+  /** Steps weaponSwapPressed cleanly across 50 Hz ticks until `slot` is equipped (zero sim mutation). */
+  requestWeaponSlot(slot: WeaponSlot, triggerReloadIfActive = false): void {
+    if (this.currentPhase !== "dive") return;
+    if (this.currentWeaponSlot === slot) {
+      this.desiredWeaponSlot = null;
+      this.desiredWeaponTicksLeft = 0;
+      if (triggerReloadIfActive) this.touchReloadPressed = true;
+      return;
+    }
+    this.desiredWeaponSlot = slot;
+    this.desiredWeaponTicksLeft = 8;
+  }
+
+  requestDroneExtract(): void {
+    if (this.currentPhase !== "dive") return;
+    this.touchDronePressed = true;
+  }
+
+  /** Begins a resilient press-and-hold interaction tracked by pointerId on window across HUD innerHTML updates. */
+  beginPromptInteract(pointerId: number): void {
+    this.touchPromptPointerId = pointerId;
+    this.touchPromptInteractHeld = true;
+    this.touchInteractPressed = true;
+  }
+
+  triggerQteDirection(side: -1 | 1): void {
+    if (side === -1) this.touchQteLeftPressed = true;
+    else this.touchQteRightPressed = true;
+  }
+
+  private applyTouchOverlayStyle(): void {
+    const el = this.touchOverlayEl;
+    if (!el) return;
+    const bgAlpha = Math.max(0.24, Math.min(0.75, this.profile.touchOverlayOpacity));
+    el.style.setProperty?.("--kd-touch-bg-alpha", bgAlpha.toFixed(2));
+    el.style.setProperty?.("--kd-touch-scale", String(this.profile.touchOverlayScale));
+    el.style.opacity = "0.94";
+  }
+
   attachTouchOverlay(el: HTMLElement): void {
     this.touchOverlayEl = el;
     el.hidden = !this.touchActive;
-    el.style.opacity = String(this.profile.touchOverlayOpacity);
+    el.setAttribute?.("data-touch-mode", this.currentPhase === "sushi_service" ? "sushi" : "dive");
+    el.setAttribute?.("data-phase-hidden", this.touchOverlayActiveForPhase ? "false" : "true");
+    this.applyTouchOverlayStyle();
 
     const stickZone = el.querySelector<HTMLElement>("[data-touch-stick]");
     const stickKnob = el.querySelector<HTMLElement>("[data-touch-knob]");
+    this.touchStickKnobEl = stickKnob;
     if (stickZone) {
       stickZone.addEventListener("pointerdown", (e) => {
         if (e.pointerType !== "touch") return;
         e.preventDefault();
+        e.stopPropagation?.();
         this.activateTouch();
-        stickZone.setPointerCapture(e.pointerId);
+        tryCapturePointer(stickZone, e.pointerId);
         this.touchStickId = e.pointerId;
         const r = stickZone.getBoundingClientRect();
         this.touchOriginX = r.left + r.width * 0.5;
         this.touchOriginY = r.top + r.height * 0.5;
+        this.touchStickMaxR = Math.max(28, Math.min(48, Math.min(r.width, r.height) * 0.39));
+        stickZone.classList?.add("is-pressed");
         this.updateTouchStick(e.clientX, e.clientY, stickKnob);
       });
       stickZone.addEventListener("pointermove", (e) => {
@@ -123,40 +253,219 @@ export class InputDriver {
       });
       const endStick = (e: PointerEvent) => {
         if (e.pointerId !== this.touchStickId) return;
-        this.touchStickId = null;
-        this.touchMoveX = 0;
-        this.touchMoveY = 0;
-        if (stickKnob) stickKnob.style.transform = "translate(0px, 0px)";
+        stickZone.classList?.remove("is-pressed");
+        this.resetTouchStick();
       };
       stickZone.addEventListener("pointerup", endStick);
       stickZone.addEventListener("pointercancel", endStick);
     }
 
-    const bindHold = (sel: string, setHeld: (v: boolean) => void, onPress?: () => void) => {
+    // Sushi bar horizontal slide-friendly left/right movement pad
+    const dpad = el.querySelector<HTMLElement>("[data-touch-dpad]");
+    this.touchPadLeftEl = el.querySelector<HTMLElement>("[data-touch-left]");
+    this.touchPadRightEl = el.querySelector<HTMLElement>("[data-touch-right]");
+    if (dpad) {
+      const updateDpad = (clientX: number) => {
+        const r = dpad.getBoundingClientRect();
+        if (r.width <= 0) return;
+        const rel = (clientX - r.left) / r.width;
+        const dir = rel < 0.48 ? -1 : rel > 0.52 ? 1 : this.touchPadMoveX || (rel < 0.5 ? -1 : 1);
+        this.touchPadMoveX = dir;
+        this.touchPadLeftEl?.classList?.toggle("is-pressed", dir < 0);
+        this.touchPadRightEl?.classList?.toggle("is-pressed", dir > 0);
+      };
+      dpad.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "touch") return;
+        e.preventDefault();
+        e.stopPropagation?.();
+        this.activateTouch();
+        tryCapturePointer(dpad, e.pointerId);
+        this.touchPadPointerId = e.pointerId;
+        updateDpad(e.clientX);
+      });
+      dpad.addEventListener("pointermove", (e) => {
+        if (e.pointerId !== this.touchPadPointerId) return;
+        e.preventDefault();
+        updateDpad(e.clientX);
+      });
+      const endDpad = (e: PointerEvent) => {
+        if (e.pointerId !== this.touchPadPointerId) return;
+        this.resetTouchPad();
+      };
+      dpad.addEventListener("pointerup", endDpad);
+      dpad.addEventListener("pointercancel", endDpad);
+    }
+
+    // Primary Dive FIRE button with optional drag-to-aim directly from thumb press origin
+    const fireBtn = el.querySelector<HTMLElement>("[data-touch-fire]");
+    this.touchFireBtnEl = fireBtn;
+    if (fireBtn) {
+      fireBtn.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "touch") return;
+        e.preventDefault();
+        e.stopPropagation?.();
+        this.activateTouch();
+        tryCapturePointer(fireBtn, e.pointerId);
+        this.touchFireId = e.pointerId;
+        this.touchFireOriginX = typeof e.clientX === "number" ? e.clientX : 0;
+        this.touchFireOriginY = typeof e.clientY === "number" ? e.clientY : 0;
+        this.touchFireDragAiming = false;
+        this.touchPrimaryHeld = true;
+        this.touchPrimaryPressed = true;
+        fireBtn.classList?.add("is-pressed");
+      });
+      fireBtn.addEventListener("pointermove", (e) => {
+        if (e.pointerId !== this.touchFireId) return;
+        e.preventDefault();
+        const dx = e.clientX - this.touchFireOriginX;
+        const dy = e.clientY - this.touchFireOriginY;
+        const dist = Math.hypot(dx, dy);
+        if (dist >= 10) {
+          this.touchFireDragAiming = true;
+          this.touchFireAimX = dx / dist;
+          this.touchFireAimY = dy / dist;
+        }
+      });
+      const releaseFire = (e: PointerEvent) => {
+        if (this.touchFireId !== null && e.pointerId !== undefined && e.pointerId !== this.touchFireId) return;
+        this.resetTouchFire();
+      };
+      fireBtn.addEventListener("pointerup", releaseFire);
+      fireBtn.addEventListener("pointercancel", releaseFire);
+    }
+
+    const bindHold = (
+      sel: string,
+      getId: () => number | null,
+      setId: (id: number | null) => void,
+      setHeld: (v: boolean) => void,
+      onPress?: () => void,
+    ): HTMLElement | null => {
+      const btn = el.querySelector<HTMLElement>(sel);
+      if (!btn) return null;
+      btn.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "touch") return;
+        e.preventDefault();
+        e.stopPropagation?.();
+        this.activateTouch();
+        tryCapturePointer(btn, e.pointerId);
+        setId(e.pointerId);
+        setHeld(true);
+        btn.classList?.add("is-pressed");
+        onPress?.();
+      });
+      const release = (e: PointerEvent) => {
+        const activeId = getId();
+        if (activeId !== null && e.pointerId !== undefined && e.pointerId !== activeId) return;
+        setId(null);
+        setHeld(false);
+        btn.classList?.remove("is-pressed");
+      };
+      btn.addEventListener("pointerup", release);
+      btn.addEventListener("pointercancel", release);
+      return btn;
+    };
+
+    const bindTap = (sel: string, onPress: () => void) => {
       const btn = el.querySelector<HTMLElement>(sel);
       if (!btn) return;
       btn.addEventListener("pointerdown", (e) => {
         if (e.pointerType !== "touch") return;
         e.preventDefault();
+        e.stopPropagation?.();
         this.activateTouch();
-        setHeld(true);
-        onPress?.();
+        btn.classList?.add("is-pressed");
+        onPress();
       });
-      const release = () => setHeld(false);
-      btn.addEventListener("pointerup", release);
-      btn.addEventListener("pointercancel", release);
-      btn.addEventListener("pointerleave", release);
+      const clear = () => btn.classList?.remove("is-pressed");
+      btn.addEventListener("pointerup", clear);
+      btn.addEventListener("pointercancel", clear);
+      btn.addEventListener("pointerleave", clear);
     };
 
-    bindHold("[data-touch-fire]", (v) => (this.touchPrimaryHeld = v), () => (this.touchPrimaryPressed = true));
-    bindHold("[data-touch-dash]", (v) => (this.touchDashHeld = v));
-    bindHold("[data-touch-act]", (v) => (this.touchInteractHeld = v), () => (this.touchInteractPressed = true));
-    bindHold("[data-touch-knife]", () => {}, () => (this.touchSecondaryPressed = true));
-    bindHold("[data-touch-swap]", () => {}, () => (this.touchSwapPressed = true));
+    this.touchDashBtnEl = bindHold(
+      "[data-touch-dash]",
+      () => this.touchDashId,
+      (id) => (this.touchDashId = id),
+      (v) => (this.touchDashHeld = v),
+    );
+    this.touchSushiDashBtnEl = bindHold(
+      "[data-touch-sushi-dash]",
+      () => this.touchSushiDashId,
+      (id) => (this.touchSushiDashId = id),
+      (v) => (this.touchSushiDashHeld = v),
+    );
+    this.touchActBtnEl = bindHold(
+      "[data-touch-act]",
+      () => this.touchActId,
+      (id) => (this.touchActId = id),
+      (v) => (this.touchInteractHeld = v),
+      () => (this.touchInteractPressed = true),
+    );
+    bindTap("[data-touch-knife]", () => {
+      this.touchSecondaryPressed = true;
+    });
+    bindTap("[data-touch-swap]", () => {
+      this.desiredWeaponSlot = null;
+      this.desiredWeaponTicksLeft = 0;
+      this.touchSwapPressed = true;
+    });
+  }
+
+  private resetTouchStick(): void {
+    this.touchStickId = null;
+    this.touchMoveX = 0;
+    this.touchMoveY = 0;
+    this.prevTouchStickSide = 0;
+    if (this.touchStickKnobEl) {
+      this.touchStickKnobEl.style.transform = "translate(0px, 0px)";
+    }
+  }
+
+  private resetTouchPad(): void {
+    this.touchPadPointerId = null;
+    this.touchPadMoveX = 0;
+    this.touchPadLeftEl?.classList?.remove("is-pressed");
+    this.touchPadRightEl?.classList?.remove("is-pressed");
+  }
+
+  private resetTouchFire(): void {
+    this.touchFireId = null;
+    this.touchFireDragAiming = false;
+    this.touchPrimaryHeld = false;
+    this.touchFireBtnEl?.classList?.remove("is-pressed");
+  }
+
+  private releaseAllTouchControls(): void {
+    this.resetTouchStick();
+    this.resetTouchPad();
+    this.resetTouchFire();
+    this.touchCanvasAimId = null;
+    this.touchDashId = null;
+    this.touchDashHeld = false;
+    this.touchDashBtnEl?.classList?.remove("is-pressed");
+    this.touchSushiDashId = null;
+    this.touchSushiDashHeld = false;
+    this.touchSushiDashBtnEl?.classList?.remove("is-pressed");
+    this.touchActId = null;
+    this.touchInteractHeld = false;
+    this.touchActBtnEl?.classList?.remove("is-pressed");
+    this.touchPromptPointerId = null;
+    this.touchPromptInteractHeld = false;
+    this.touchPrimaryPressed = false;
+    this.touchSecondaryPressed = false;
+    this.touchInteractPressed = false;
+    this.touchSwapPressed = false;
+    this.touchReloadPressed = false;
+    this.touchDronePressed = false;
+    this.touchQteLeftPressed = false;
+    this.touchQteRightPressed = false;
+    this.desiredWeaponSlot = null;
+    this.desiredWeaponTicksLeft = 0;
   }
 
   private updateTouchStick(cx: number, cy: number, knob: HTMLElement | null): void {
-    const maxR = 44;
+    const maxR = this.touchStickMaxR;
     const dx = cx - this.touchOriginX;
     const dy = cy - this.touchOriginY;
     const dist = Math.hypot(dx, dy);
@@ -170,13 +479,26 @@ export class InputDriver {
     }
   }
 
+  private resolveScreenAim(normX: number, normY: number): { readonly x: number; readonly y: number } | null {
+    const projected = this.anchor.getAimDirectionFromScreen?.(normX, normY);
+    if (projected) return projected;
+    const rect = this.targetEl.getBoundingClientRect();
+    const aspect = rect.width / Math.max(1, rect.height);
+    const dx = (normX - this.anchor.getDiverNormalizedScreenX()) * aspect;
+    const dy = normY - this.anchor.getDiverNormalizedScreenY();
+    const len = Math.hypot(dx, dy);
+    if (len <= 0.015) return null;
+    return { x: dx / len, y: dy / len };
+  }
+
   private activateTouch(): void {
     if (this.touchActive) return;
     this.touchActive = true;
     if (this.touchOverlayEl) {
       this.touchOverlayEl.hidden = false;
-      this.touchOverlayEl.style.opacity = String(this.profile.touchOverlayOpacity);
+      this.applyTouchOverlayStyle();
     }
+    this.onTouchActiveChange?.(true);
   }
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
@@ -202,7 +524,16 @@ export class InputDriver {
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
-    if (e.pointerType === "touch") return;
+    if (e.pointerType === "touch") {
+      if (e.pointerId === this.touchCanvasAimId) {
+        const rect = this.targetEl.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          this.touchCanvasNormX = (e.clientX - rect.left) / rect.width;
+          this.touchCanvasNormY = (e.clientY - rect.top) / rect.height;
+        }
+      }
+      return;
+    }
     const rect = this.targetEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     this.mouseNormX = (e.clientX - rect.left) / rect.width;
@@ -213,6 +544,20 @@ export class InputDriver {
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (e.pointerType === "touch") {
       this.activateTouch();
+      if (
+        e.target === this.targetEl &&
+        this.currentPhase === "dive" &&
+        this.touchOverlayActiveForPhase &&
+        this.touchCanvasAimId === null
+      ) {
+        const rect = this.targetEl.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          this.touchCanvasAimId = e.pointerId;
+          this.touchCanvasNormX = (e.clientX - rect.left) / rect.width;
+          this.touchCanvasNormY = (e.clientY - rect.top) / rect.height;
+          this.mouseAimMoved = false;
+        }
+      }
       return;
     }
     if (e.target !== this.targetEl) return;
@@ -226,10 +571,53 @@ export class InputDriver {
     }
   };
 
+  private readonly releaseTrackedPointer = (pointerId: number | undefined): void => {
+    if (pointerId === undefined) return;
+    if (pointerId === this.touchPromptPointerId) {
+      this.touchPromptPointerId = null;
+      this.touchPromptInteractHeld = false;
+    }
+    if (pointerId === this.touchCanvasAimId) {
+      this.touchCanvasAimId = null;
+    }
+    if (pointerId === this.touchStickId) {
+      this.resetTouchStick();
+    }
+    if (pointerId === this.touchPadPointerId) {
+      this.resetTouchPad();
+    }
+    if (pointerId === this.touchFireId) {
+      this.resetTouchFire();
+    }
+    if (pointerId === this.touchDashId) {
+      this.touchDashId = null;
+      this.touchDashHeld = false;
+      this.touchDashBtnEl?.classList?.remove("is-pressed");
+    }
+    if (pointerId === this.touchSushiDashId) {
+      this.touchSushiDashId = null;
+      this.touchSushiDashHeld = false;
+      this.touchSushiDashBtnEl?.classList?.remove("is-pressed");
+    }
+    if (pointerId === this.touchActId) {
+      this.touchActId = null;
+      this.touchInteractHeld = false;
+      this.touchActBtnEl?.classList?.remove("is-pressed");
+    }
+  };
+
   private readonly onPointerUp = (e: PointerEvent): void => {
+    this.releaseTrackedPointer(e.pointerId);
     if (e.pointerType === "touch") return;
     if (e.button === 0) this.mouseDownLeft = false;
     else if (e.button === 2) this.mouseDownRight = false;
+  };
+
+  private readonly onPointerCancel = (e: PointerEvent): void => {
+    this.releaseTrackedPointer(e.pointerId);
+    if (e.pointerType === "touch") return;
+    this.mouseDownLeft = false;
+    this.mouseDownRight = false;
   };
 
   private readonly onTouchStart = (): void => {
@@ -252,10 +640,7 @@ export class InputDriver {
     this.mousePressedLeft = false;
     this.mouseDownRight = false;
     this.mousePressedRight = false;
-    this.touchDashHeld = false;
-    this.touchPrimaryHeld = false;
-    this.touchPrimaryPressed = false;
-    this.touchInteractHeld = false;
+    this.releaseAllTouchControls();
     this.lastAimActive = false;
   };
 
@@ -269,6 +654,7 @@ export class InputDriver {
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerdown", this.onPointerDown);
     window.addEventListener("pointerup", this.onPointerUp);
+    window.addEventListener("pointercancel", this.onPointerCancel);
     window.addEventListener("touchstart", this.onTouchStart, { passive: true });
     window.addEventListener("wheel", this.onWheel, { passive: true });
     window.addEventListener("contextmenu", this.onContextMenu);
@@ -295,25 +681,32 @@ export class InputDriver {
     let aimActive = false;
 
     if (this.mouseAimMoved) {
-      const rect = this.targetEl.getBoundingClientRect();
-      const aspect = rect.width / Math.max(1, rect.height);
-      const dx = (this.mouseNormX - this.anchor.getDiverNormalizedScreenX()) * aspect;
-      const dy = this.mouseNormY - this.anchor.getDiverNormalizedScreenY();
-      const len = Math.hypot(dx, dy);
-      if (len > 0.015) {
-        aimX = dx / len;
-        aimY = dy / len;
+      const mouseAim = this.resolveScreenAim(this.mouseNormX, this.mouseNormY);
+      if (mouseAim) {
+        aimX = mouseAim.x;
+        aimY = mouseAim.y;
       }
     }
     if (this.mouseDownLeft || this.mouseDownRight || this.mousePressedLeft || this.mousePressedRight) {
       aimActive = true;
     }
 
-    let dashHeld = isDown(kb["dash"]) || isDown("ShiftRight") || this.touchDashHeld;
+    let directSlotSwap = false;
+    if (this.desiredWeaponSlot !== null) {
+      if (this.currentPhase !== "dive" || this.currentWeaponSlot === this.desiredWeaponSlot || this.desiredWeaponTicksLeft <= 0) {
+        this.desiredWeaponSlot = null;
+        this.desiredWeaponTicksLeft = 0;
+      } else {
+        directSlotSwap = true;
+        this.desiredWeaponTicksLeft -= 1;
+      }
+    }
+
+    let dashHeld = isDown(kb["dash"]) || isDown("ShiftRight") || this.touchDashHeld || this.touchSushiDashHeld;
     let primaryHeld = this.mouseDownLeft || this.touchPrimaryHeld;
     let primaryPressed = this.mousePressedLeft || this.touchPrimaryPressed;
     let secondaryPressed = this.mousePressedRight || wasPressed("KeyK") || this.touchSecondaryPressed;
-    let interactHeld = isDown(kb["interact"]) || isDown("KeyE") || this.touchInteractHeld;
+    let interactHeld = isDown(kb["interact"]) || isDown("KeyE") || this.touchInteractHeld || this.touchPromptInteractHeld;
     let interactPressed = wasPressed(kb["interact"]) || wasPressed("KeyE") || this.touchInteractPressed;
     const discardHeld = isDown(kb["discard"]) || isDown("KeyX");
     const grateDelta =
@@ -322,17 +715,19 @@ export class InputDriver {
         : wasPressed(kb["moveDown"]) || wasPressed("ArrowDown")
           ? -1
           : 0;
-    let reloadPressed = wasPressed(kb["reload"]);
+    let reloadPressed = wasPressed(kb["reload"]) || this.touchReloadPressed;
+    const droneExtractPressed = wasPressed(kb["droneExtract"]) || this.touchDronePressed;
     let weaponSwapPressed =
       wasPressed(kb["weaponSwap"]) ||
       wasPressed("Digit1") ||
       wasPressed("Digit2") ||
       wasPressed("Digit3") ||
       this.wheelSwapPending ||
-      this.touchSwapPressed;
+      this.touchSwapPressed ||
+      directSlotSwap;
     let pausePressed = wasPressed(kb["pause"]) || wasPressed("KeyP");
-    let qteLeftPressed = wasPressed(kb["moveLeft"]) || wasPressed("ArrowLeft");
-    let qteRightPressed = wasPressed(kb["moveRight"]) || wasPressed("ArrowRight");
+    let qteLeftPressed = wasPressed(kb["moveLeft"]) || wasPressed("ArrowLeft") || this.touchQteLeftPressed;
+    let qteRightPressed = wasPressed(kb["moveRight"]) || wasPressed("ArrowRight") || this.touchQteRightPressed;
 
     // Touch stick mixes seamlessly when active (orients aim without locking out dash)
     if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
@@ -342,6 +737,32 @@ export class InputDriver {
       aimX = moveX / tLen;
       aimY = moveY / tLen;
       this.mouseAimMoved = false;
+    }
+    const stickSide: -1 | 0 | 1 = this.touchMoveX < -0.55 ? -1 : this.touchMoveX > 0.55 ? 1 : 0;
+    if (stickSide === -1 && this.prevTouchStickSide !== -1) qteLeftPressed = true;
+    if (stickSide === 1 && this.prevTouchStickSide !== 1) qteRightPressed = true;
+    this.prevTouchStickSide = stickSide;
+
+    // Sushi bar touch horizontal directional pad
+    if (this.touchPadMoveX !== 0) {
+      moveX = this.touchPadMoveX;
+    }
+
+    // Direct canvas tap/drag aim on dive phase
+    if (this.touchCanvasAimId !== null) {
+      const canvasAim = this.resolveScreenAim(this.touchCanvasNormX, this.touchCanvasNormY);
+      if (canvasAim) {
+        aimX = canvasAim.x;
+        aimY = canvasAim.y;
+      }
+      aimActive = true;
+    }
+
+    // Drag-to-aim while pressing FIRE overrides stick/canvas direction
+    if (this.touchFireDragAiming) {
+      aimX = this.touchFireAimX;
+      aimY = this.touchFireAimY;
+      aimActive = true;
     }
     if (this.touchPrimaryHeld || this.touchPrimaryPressed) {
       aimActive = true;
@@ -445,6 +866,10 @@ export class InputDriver {
     this.touchSecondaryPressed = false;
     this.touchInteractPressed = false;
     this.touchSwapPressed = false;
+    this.touchReloadPressed = false;
+    this.touchDronePressed = false;
+    this.touchQteLeftPressed = false;
+    this.touchQteRightPressed = false;
 
     return {
       ...base,
@@ -463,6 +888,7 @@ export class InputDriver {
       discardHeld,
       reloadPressed,
       weaponSwapPressed,
+      droneExtractPressed,
       qteTapPressed: primaryPressed || interactPressed,
       qteLeftPressed,
       qteRightPressed,
@@ -481,6 +907,7 @@ export class InputDriver {
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerdown", this.onPointerDown);
     window.removeEventListener("pointerup", this.onPointerUp);
+    window.removeEventListener("pointercancel", this.onPointerCancel);
     window.removeEventListener("touchstart", this.onTouchStart);
     window.removeEventListener("wheel", this.onWheel);
     window.removeEventListener("contextmenu", this.onContextMenu);

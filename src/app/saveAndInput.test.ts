@@ -10,7 +10,7 @@ import { ASSET_MANIFEST } from "../assets/manifest.js";
 import { buildProceduralAtlas } from "../assets/proceduralPack.js";
 import { AxisBaselineCalibrator } from "../input/axisBaseline.js";
 import { InputDriver } from "../input/inputDriver.js";
-import { WebGL2DiverRenderer } from "../render/WebGL2DiverRenderer.js";
+import { WebGL2DiverRenderer, computeAdaptiveCamera } from "../render/WebGL2DiverRenderer.js";
 import { shouldAutoSave } from "./gameApp.js";
 import { SaveManager, buildSaveData, hydrateSimStateFromSave, type StorageLike } from "./saveManager.js";
 import { createDiveState, finalizeSimState, stepSim } from "../sim/index.js";
@@ -434,6 +434,116 @@ describe("WebGL2DiverRenderer Three.js perspective batch contract", () => {
       renderer.dispose();
     } finally {
       subarraySpy.mockRestore();
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+});
+
+describe("Adaptive camera framing and mobile touch helpers", () => {
+  it("preserves exact 16:9 baseline while expanding narrow horizontal coverage and ultrawide vertical headroom", () => {
+    for (const mode of ["dive", "surface", "sushi"] as const) {
+      const base = computeAdaptiveCamera(mode, 16 / 9);
+      expect(base.fovDeg).toBe(40);
+
+      const ipadPortrait = computeAdaptiveCamera(mode, 768 / 1024);
+      const phonePortrait = computeAdaptiveCamera(mode, 390 / 844);
+      expect(ipadPortrait.camZ).toBeGreaterThan(base.camZ);
+      expect(phonePortrait.camZ).toBeGreaterThan(ipadPortrait.camZ);
+      expect(phonePortrait.fovDeg).toBeGreaterThan(40);
+      expect(phonePortrait.fovDeg).toBeLessThanOrEqual(50);
+
+      // Fixed-FOV unadapted halfW would shrink by 0.462 / 1.778 = 0.26x; adaptive keeps much more playable span
+      const unadaptedHalfW = base.halfH * (390 / 844);
+      expect(phonePortrait.halfW).toBeGreaterThan(unadaptedHalfW * 1.9);
+
+      const ultrawide = computeAdaptiveCamera(mode, 3840 / 1080);
+      expect(ultrawide.fovDeg).toBe(40);
+      expect(ultrawide.halfH).toBeGreaterThan(base.halfH);
+      expect(ultrawide.halfH).toBeLessThanOrEqual(base.halfH * 1.221);
+    }
+    // Boat hull (~11.5u wide) fits comfortably inside portrait surface framing
+    expect(computeAdaptiveCamera("surface", 390 / 844).halfW).toBeGreaterThan(7.5);
+  });
+
+  it("keeps touchActive false at boot, supports FIRE drag-to-aim, direct slot cycling, sushi D-pad, and window prompt release", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const winHub = createEventHub();
+    (globalThis as { window: unknown }).window = {
+      addEventListener: winHub.addEventListener,
+      removeEventListener: winHub.removeEventListener,
+      devicePixelRatio: 1,
+    };
+    try {
+      const targetEl = {
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 390, height: 844 }),
+      } as unknown as HTMLElement;
+      const driver = new InputDriver(targetEl, {
+        getDiverNormalizedScreenX: () => 0.5,
+        getDiverNormalizedScreenY: () => 0.5,
+      });
+      expect(driver.isTouchActive()).toBe(false);
+
+      const fireHub = createEventHub();
+      const dpadHub = createEventHub();
+      const overlayEl = {
+        hidden: true,
+        style: { opacity: "0.36" },
+        querySelector: (sel: string) => {
+          if (sel === "[data-touch-fire]") return fireHub;
+          if (sel === "[data-touch-dpad]") {
+            return { ...dpadHub, getBoundingClientRect: () => ({ left: 10, top: 700, width: 140, height: 60 }) };
+          }
+          return null;
+        },
+      } as unknown as HTMLElement;
+      driver.attachTouchOverlay(overlayEl);
+      driver.syncGameState("dive", false, false, "harpoon");
+
+      // Direct weapon slot selection from harpoon -> knife emits two swap edges cleanly
+      driver.requestWeaponSlot("knife");
+      expect(driver.sample(1).weaponSwapPressed).toBe(true);
+      driver.syncGameState("dive", false, false, "firearm");
+      expect(driver.sample(2).weaponSwapPressed).toBe(true);
+      driver.syncGameState("dive", false, false, "knife");
+      expect(driver.sample(3).weaponSwapPressed).toBe(false);
+
+      // FIRE drag-to-aim activates aim toward drag vector
+      fireHub.dispatch("pointerdown", { pointerType: "touch", pointerId: 11, clientX: 320, clientY: 760, preventDefault: () => {} });
+      fireHub.dispatch("pointermove", { pointerType: "touch", pointerId: 11, clientX: 320, clientY: 710, preventDefault: () => {} });
+      const aimFrame = driver.sample(4);
+      expect(driver.isTouchActive()).toBe(true);
+      expect(aimFrame.aimActive).toBe(true);
+      expect(aimFrame.aimX).toBeCloseTo(0, 4);
+      expect(aimFrame.aimY).toBeCloseTo(-1, 4);
+      winHub.dispatch("pointerup", { pointerType: "touch", pointerId: 11 });
+      expect(driver.sample(5).primaryHeld).toBe(false);
+
+      // Interactive prompt hold stays pressed until matching window pointerup
+      driver.beginPromptInteract(21);
+      const hold1 = driver.sample(6);
+      expect(hold1.interactPressed).toBe(true);
+      expect(hold1.interactHeld).toBe(true);
+      const hold2 = driver.sample(7);
+      expect(hold2.interactPressed).toBe(false);
+      expect(hold2.interactHeld).toBe(true);
+      winHub.dispatch("pointerup", { pointerType: "touch", pointerId: 21 });
+      expect(driver.sample(8).interactHeld).toBe(false);
+
+      // Sushi horizontal D-pad drives moveX cleanly left -> right -> release
+      driver.syncGameState("sushi_service", false, false, null);
+      dpadHub.dispatch("pointerdown", { pointerType: "touch", pointerId: 31, clientX: 30, clientY: 730, preventDefault: () => {} });
+      expect(driver.sample(9).moveX).toBe(-1);
+      dpadHub.dispatch("pointermove", { pointerType: "touch", pointerId: 31, clientX: 130, clientY: 730, preventDefault: () => {} });
+      expect(driver.sample(10).moveX).toBe(1);
+      winHub.dispatch("pointercancel", { pointerType: "touch", pointerId: 31 });
+      expect(driver.sample(11).moveX).toBe(0);
+
+      driver.dispose();
+    } finally {
       if (prevWindow === undefined) {
         delete (globalThis as { window?: unknown }).window;
       } else {

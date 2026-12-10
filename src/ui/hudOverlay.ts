@@ -17,6 +17,7 @@ import {
   type SimEvent,
   type SimState,
   type TargetFps,
+  type WeaponSlot,
 } from "../contracts/index.js";
 import type { PackLoadReport } from "../assets/packLoader.js";
 import {
@@ -88,6 +89,10 @@ import {
 
 export interface HudCallbacks {
   onCommand(cmd: MenuCommand): void;
+  onSelectWeaponSlot(slot: WeaponSlot, reloadIfActive: boolean): void;
+  onTriggerDroneExtract(): void;
+  onBeginPromptInteract(pointerId: number): void;
+  onTriggerQteDirection(side: -1 | 1): void;
   onUpdateSettings(partial: Partial<RenderSettings>): void;
   onSelectAssetPack(mode: AssetPackMode): void;
   onLoadCustomPack(): void;
@@ -130,12 +135,47 @@ function formatClock(ticks: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function formatTouchSushiPrompt(
+  kind: string,
+  rawLabel: string,
+): { readonly label: string; readonly actCaption: string } {
+  const clean = rawLabel.replace(/^\[[^\]]+\]\s*/i, "").trim();
+  switch (kind) {
+    case "serve":
+      return { label: `TAP — ${clean}`, actCaption: "SERVE" };
+    case "pour":
+      return {
+        label: clean.toLowerCase().includes("kettle") ? "TAP — Pour Tea" : `TAP — ${clean}`,
+        actCaption: "POUR TEA",
+      };
+    case "clean":
+      return { label: `HOLD — ${clean}`, actCaption: "HOLD BUS" };
+    case "wasabi":
+      return {
+        label: clean.toUpperCase().includes("BLOCKED")
+          ? "HOLD — Grate Wasabi (Empty!)"
+          : `HOLD — ${clean.replace(/^Grate Fresh Wasabi/i, "Grate Wasabi")}`,
+        actCaption: "GRATE",
+      };
+    case "pickup":
+      return { label: `TAP — ${clean}`, actCaption: "PICK UP" };
+    case "trash":
+      return { label: "TAP — Discard Front Plate", actCaption: "DISCARD" };
+    default:
+      return { label: `TAP — ${clean}`, actCaption: "ACT" };
+  }
+}
+
 export class HudOverlay {
   private readonly layerEl: HTMLDivElement;
   private readonly touchEl: HTMLDivElement;
+  private readonly touchActBtnEl: HTMLButtonElement | null;
   private readonly debugEl: HTMLElement;
   private readonly callbacks: HudCallbacks;
   private readonly devMode: boolean;
+
+  private lastTouchActCaption = "SERVE";
+  private suppressSlotClickUntilMs = 0;
 
   private boatTab: "upgrades" | "workshop" | "ledger" = "upgrades";
   private sushiTab: "menu" | "staff" | "cooksta" = "menu";
@@ -164,18 +204,36 @@ export class HudOverlay {
     this.touchEl = document.createElement("div");
     this.touchEl.className = "kd-touch";
     this.touchEl.hidden = true;
+    this.touchEl.setAttribute("data-touch-mode", "dive");
+    this.touchEl.setAttribute("data-phase-hidden", "true");
     this.touchEl.innerHTML = `
-      <div class="kd-touch-stick" data-touch-stick>
-        <div class="kd-touch-knob" data-touch-knob></div>
+      <div class="kd-touch-group kd-touch-dive">
+        <div class="kd-touch-stick" data-touch-stick aria-label="Move Joystick">
+          <div class="kd-touch-stick-ring" aria-hidden="true"></div>
+          <div class="kd-touch-knob" data-touch-knob></div>
+        </div>
+        <div class="kd-touch-actions-dive">
+          <button type="button" class="kd-touch-btn kd-touch-swap" data-touch-swap aria-label="Swap Weapon">SWAP</button>
+          <button type="button" class="kd-touch-btn kd-touch-knife" data-touch-knife aria-label="Knife Slash">KNIFE</button>
+          <button type="button" class="kd-touch-btn kd-touch-dash" data-touch-dash aria-label="Dash Boost">DASH</button>
+          <button type="button" class="kd-touch-btn kd-touch-fire" data-touch-fire aria-label="Fire Weapon">
+            <span class="kd-touch-fire-label">FIRE</span>
+            <span class="kd-touch-fire-sub">DRAG AIM</span>
+          </button>
+        </div>
       </div>
-      <div class="kd-touch-actions">
-        <button type="button" class="kd-touch-btn" data-touch-swap>SWAP</button>
-        <button type="button" class="kd-touch-btn" data-touch-dash>DASH</button>
-        <button type="button" class="kd-touch-btn" data-touch-knife>KNIFE</button>
-        <button type="button" class="kd-touch-btn" data-touch-fire>FIRE</button>
-        <button type="button" class="kd-touch-btn" style="grid-column: span 2; width: 138px; height: 48px; border-radius: 24px;" data-touch-act>REEL / ACT</button>
+      <div class="kd-touch-group kd-touch-sushi">
+        <div class="kd-touch-dpad" data-touch-dpad aria-label="Move Along Counter">
+          <button type="button" class="kd-touch-btn kd-touch-dir" data-touch-left aria-label="Move Left">◄</button>
+          <button type="button" class="kd-touch-btn kd-touch-dir" data-touch-right aria-label="Move Right">►</button>
+        </div>
+        <div class="kd-touch-actions-sushi">
+          <button type="button" class="kd-touch-btn kd-touch-sushi-dash" data-touch-sushi-dash aria-label="Dash Serve">DASH</button>
+          <button type="button" class="kd-touch-btn kd-touch-act" data-touch-act aria-label="Interact or Serve">SERVE</button>
+        </div>
       </div>
     `;
+    this.touchActBtnEl = this.touchEl.querySelector<HTMLButtonElement>("[data-touch-act]");
     root.appendChild(this.touchEl);
 
     this.debugEl = document.createElement("aside");
@@ -242,6 +300,7 @@ export class HudOverlay {
       root.appendChild(this.debugEl);
     }
 
+    this.layerEl.addEventListener("pointerdown", this.handlePointerDown);
     this.layerEl.addEventListener("click", this.handleClick);
     this.layerEl.addEventListener("change", this.handleChange);
   }
@@ -336,7 +395,52 @@ export class HudOverlay {
     }
   }
 
+  private triggerSlotSelect(slot: string | undefined): void {
+    if (slot === "harpoon" || slot === "knife") {
+      this.callbacks.onSelectWeaponSlot(slot, false);
+    } else if (slot === "firearm") {
+      const gun = this.latestState?.dive?.primaryFirearm;
+      const canReload = Boolean(gun && gun.ammoInMag < gun.magCapacity && gun.reserveAmmo > 0);
+      this.callbacks.onSelectWeaponSlot("firearm", canReload);
+    } else if (slot === "drone") {
+      this.callbacks.onTriggerDroneExtract();
+    }
+  }
+
+  private readonly handlePointerDown = (e: PointerEvent): void => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const qteBtn = target.closest<HTMLElement>("[data-touch-qte]");
+    if (qteBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.callbacks.onTriggerQteDirection(qteBtn.dataset["touchQte"] === "left" ? -1 : 1);
+      return;
+    }
+    const promptBtn = target.closest<HTMLElement>("[data-touch-prompt-act]");
+    if (promptBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.callbacks.onBeginPromptInteract(e.pointerId);
+      return;
+    }
+    const slotBtn = target.closest<HTMLElement>("[data-slot-select]");
+    if (slotBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.suppressSlotClickUntilMs = performance.now() + 450;
+      this.triggerSlotSelect(slotBtn.dataset["slotSelect"]);
+    }
+  };
+
   private readonly handleClick = (e: Event): void => {
+    const slotBtn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-slot-select]");
+    if (slotBtn) {
+      if (performance.now() >= this.suppressSlotClickUntilMs) {
+        this.triggerSlotSelect(slotBtn.dataset["slotSelect"]);
+      }
+      return;
+    }
     const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-action]");
     if (!btn) return;
     const action = btn.dataset["action"];
@@ -640,8 +744,8 @@ export class HudOverlay {
   private renderPauseModal(title: string, resumeLabel: string, settings: RenderSettings): string {
     const muted = settings.masterVolume <= 0.005;
     return `
-      <div class="kd-center" style="position:absolute;inset:0;background:rgba(2,8,18,0.62);">
-        <div class="kd-panel" style="width:368px;">
+      <div class="kd-center kd-modal-backdrop">
+        <div class="kd-panel kd-pause-card">
           <h3 style="margin:0 0 12px;color:#fef08a;">${escapeHtml(title)}</h3>
           <div class="kd-stack" style="font-size:13px;margin-bottom:14px;">
             <label class="kd-row">
@@ -701,6 +805,7 @@ export class HudOverlay {
     settings: RenderSettings,
     packReport: PackLoadReport,
     measuredFps: number,
+    touchActive = false,
   ): void {
     if (this.latestState && this.latestState.phase !== state.phase) {
       this.toasts.length = 0;
@@ -801,6 +906,7 @@ export class HudOverlay {
             Math.round(settings.masterVolume * 20),
             Math.round(settings.musicVolume * 20),
             Math.round(settings.sfxVolume * 20),
+            touchActive ? 1 : 0,
           ].join("|")
         : state.phase === "sushi_service" && su
           ? [
@@ -841,6 +947,7 @@ export class HudOverlay {
               Math.round(settings.masterVolume * 20),
               Math.round(settings.musicVolume * 20),
               Math.round(settings.sfxVolume * 20),
+              touchActive ? 1 : 0,
             ].join("|")
           : [
               state.phase,
@@ -882,6 +989,7 @@ export class HudOverlay {
               muted ? 1 : 0,
               activeToastCount,
               settings.showFpsOverlay ? measuredFps : 0,
+              touchActive ? 1 : 0,
             ].join("|");
 
     if (sig === this.lastSignature) return;
@@ -920,7 +1028,11 @@ export class HudOverlay {
               <div class="kd-pack-note">${escapeHtml(packReport.statusMessage)}</div>
             </div>
             <div class="kd-keys-strip">
-              WASD / Stick: Swim · Shift: Dash · Mouse / RT: Aim &amp; Hold Harpoon · RMB / K: Knife · Q: Swap · R: Reload · Space: Reel / Extract
+              ${
+                touchActive
+                  ? "Left Stick: Swim · Drag Screen or Fire: Aim &amp; Harpoon · Dash: Boost · Knife: Slash · Tap Top Slots: Switch Gear"
+                  : "WASD / Stick: Swim · Shift: Dash · Mouse / RT: Aim &amp; Hold Harpoon · RMB / K: Knife · Q: Swap · R: Reload · Space: Reel / Extract"
+              }
             </div>
           </div>
         </div>
@@ -939,7 +1051,7 @@ export class HudOverlay {
       const featuredTracks = GEAR_UPGRADE_TRACKS.filter((t) => t.featuredInIntermission);
       const bodyHtml =
         this.boatTab === "upgrades"
-          ? `<div class="kd-upgrade-grid">${featuredTracks
+          ? `<div class="kd-boat-body-scroll"><div class="kd-upgrade-grid">${featuredTracks
               .map((track) => {
                 const lv = state.meta.gear[track.key];
                 const cur = getGearTier(track.key, lv);
@@ -961,7 +1073,7 @@ export class HudOverlay {
                   </div>
                 `;
               })
-              .join("")}</div>`
+              .join("")}</div></div>`
           : this.boatTab === "workshop"
             ? (() => {
                 const equippedGun = state.meta.gear.equippedFirearmId ?? "reef_dart_rifle";
@@ -1094,7 +1206,7 @@ export class HudOverlay {
           </div>
 
           <div class="kd-panel kd-boat-dock">
-            <div class="kd-row" style="margin-bottom:10px;">
+            <div class="kd-row kd-dock-head">
               <div class="kd-tabs" style="margin-bottom:0;">
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "upgrades" ? "kd-tab-active" : ""}" data-action="tab_upgrades">iDiver Upgrades</button>
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "workshop" ? "kd-tab-active" : ""}" data-action="tab_workshop">Workshop (${state.meta.gear.ownedFirearmIds.length})</button>
@@ -1196,12 +1308,36 @@ export class HudOverlay {
           })()
         : "";
 
+      const renderInteractivePrompt = (desktopText: string, touchText: string, holdPct = 0): string => {
+        if (touchActive) {
+          const fillStyle = holdPct > 0 ? ` style="--hold-pct:${holdPct}%;"` : "";
+          return `<button type="button" class="kd-prompt-pill kd-prompt-interactive${holdPct > 0 ? " is-holding" : ""}" data-touch-prompt-act${fillStyle}>${touchText}</button>`;
+        }
+        return `<div class="kd-prompt-pill">${desktopText}</div>`;
+      };
+
+      const surfaceHoldPct = Math.max(
+        0,
+        Math.min(100, Math.round((d.diver.surfaceHoldSec / Math.max(0.1, TUNING.world.surfaceReturnHoldSec)) * 100)),
+      );
+      const nearPodObj = d.escapePods.find(
+        (p) => Math.hypot(d.diver.x - p.x, d.diver.y - p.y) <= TUNING.world.escapePodInteractRadius,
+      );
+      const podHoldPct = nearPodObj
+        ? Math.max(0, Math.min(100, Math.round((nearPodObj.holdProgressSec / Math.max(0.1, TUNING.world.escapePodHoldSec)) * 100)))
+        : 0;
+
       let bottomHtml = "";
       if (d.harpoon.phase === "struggle" && d.harpoon.struggle) {
         const q = d.harpoon.struggle;
         const pct = Math.max(0, Math.min(100, (q.gauge / q.maxGauge) * 100));
-        const instruction =
-          q.kind === "tap"
+        const instruction = touchActive
+          ? q.kind === "tap"
+            ? "TAP TO REEL IN!"
+            : q.kind === "alternate_lr"
+              ? `PULL ${q.expectedSide === -1 ? "◄ LEFT" : "RIGHT ►"}!`
+              : "TAP IN GREEN ZONE!"
+          : q.kind === "tap"
             ? "TAP SPACE / CLICK TO REEL!"
             : q.kind === "alternate_lr"
               ? `PULL ${q.expectedSide === -1 ? "◄ A / LEFT" : "D / RIGHT ►"}!`
@@ -1210,11 +1346,20 @@ export class HudOverlay {
           q.kind === "timing_bar"
             ? `<div class="kd-timing-track"><div class="kd-timing-sweet"></div><div class="kd-timing-needle" style="left:${Math.round(q.pointerPos * 100)}%;"></div></div>`
             : "";
+        const touchQteControls = touchActive
+          ? q.kind === "alternate_lr"
+            ? `<div class="kd-qte-touch-row">
+                <button type="button" class="kd-btn kd-qte-touch-btn ${q.expectedSide === -1 ? "kd-btn-primary" : ""}" data-touch-qte="left">◄ PULL LEFT</button>
+                <button type="button" class="kd-btn kd-qte-touch-btn ${q.expectedSide === 1 ? "kd-btn-primary" : ""}" data-touch-qte="right">PULL RIGHT ►</button>
+              </div>`
+            : `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>${q.kind === "timing_bar" ? "TAP — STRIKE GREEN" : "TAP — REEL"}</button>`
+          : "";
         bottomHtml = `
-          <div class="kd-qte-card">
+          <div class="kd-qte-card"${touchActive && q.kind !== "alternate_lr" ? " data-touch-prompt-act" : ""}>
             <div class="kd-qte-title">${instruction}</div>
             ${timingHtml}
             <div class="kd-bar-track kd-dive-bar"><div class="kd-bar-fill kd-bar-wt" style="width:${pct.toFixed(1)}%;"></div></div>
+            ${touchQteControls}
           </div>
         `;
       } else {
@@ -1226,22 +1371,31 @@ export class HudOverlay {
               c.speciesId === "thresher_shark" ||
               c.speciesId === "abyssal_ridge_shark"),
         );
-        const nearPod = d.escapePods.some((p) => Math.hypot(d.diver.x - p.x, d.diver.y - p.y) <= TUNING.world.escapePodInteractRadius);
         const nearCarve = d.creatures.find((c) => c.aiState === "carvable" && Math.hypot(d.diver.x - c.x, d.diver.y - c.y) <= TUNING.world.carveInteractRadius + c.radius);
         if (d.diver.pressureTier === "danger" || d.diver.pressureTier === "limit") {
           bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ ${d.diver.pressureTier === "limit" ? "CRUSHING DEPTH PRESSURE" : "HIGH DEPTH PRESSURE"} — ASCEND ABOVE ${d.diver.safeDepthMeters}m!</div>`;
         }
         if (activeBoss?.isSuctionActive) {
           bottomHtml += nearAnchor
-            ? `<div class="kd-prompt-pill">HOLD [SPACE] — GRIP IRON ANCHOR TO RESIST SUCTION!</div>`
-            : `<div class="kd-prompt-pill kd-prompt-danger">⚠ VORTEX SUCTION — SWIM TO IRON ANCHOR &amp; HOLD [SPACE]!</div>`;
+            ? renderInteractivePrompt(
+                "HOLD [SPACE] — GRIP IRON ANCHOR TO RESIST SUCTION!",
+                "HOLD — Grip Iron Anchor",
+              )
+            : `<div class="kd-prompt-pill kd-prompt-danger">${
+                touchActive
+                  ? "⚠ VORTEX SUCTION — Swim to Iron Anchor &amp; Hold!"
+                  : "⚠ VORTEX SUCTION — SWIM TO IRON ANCHOR &amp; HOLD [SPACE]!"
+              }</div>`;
         } else if (apexLock) {
           const threatName = (getSpeciesById(apexLock.speciesId)?.name ?? "PREDATOR").toUpperCase();
           const atkText = activeBoss && activeBoss.id === apexLock.id ? ` ${activeBoss.attackLabel}` : " CHARGING";
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ ${escapeHtml(threatName)}${escapeHtml(atkText)} — DASH CLEAR!</div>`;
+          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ ${escapeHtml(threatName)}${escapeHtml(atkText)} — ${touchActive ? "TAP DASH CLEAR!" : "DASH CLEAR!"}</div>`;
         }
         if (nearPulley) {
-          bottomHtml += `<div class="kd-prompt-pill">PRESS [SPACE] — Drop Wrecking Ball on Mantis Shrimp!</div>`;
+          bottomHtml += renderInteractivePrompt(
+            "PRESS [SPACE] — Drop Wrecking Ball on Mantis Shrimp!",
+            "TAP — Drop Wrecking Ball",
+          );
         } else if (activeBoss?.pulley?.ready && activeBoss.aiState !== "stunned") {
           bottomHtml += `<div class="kd-station-hint">Shoot or pull the overhead brass pulley latch to smash &amp; stun Mantis Shrimp</div>`;
         }
@@ -1249,12 +1403,23 @@ export class HudOverlay {
           bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">Releasing ${escapeHtml(releaseItemName)} (${(releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1)} kg)… ${releaseHoldPct}%</div>`;
         }
         if (nearCarve) {
-          const carveName = getSpeciesById(nearCarve.speciesId)?.name ?? "Apex";
-          bottomHtml += `<div class="kd-prompt-pill">PRESS SPACE OR RMB — Carve ${escapeHtml(carveName)} Cut (${nearCarve.carvesRemaining})</div>`;
-        } else if (nearPod) {
-          bottomHtml += `<div class="kd-prompt-pill">HOLD SPACE — Launch Escape Pod</div>`;
+          const carveName = escapeHtml(getSpeciesById(nearCarve.speciesId)?.name ?? "Apex");
+          bottomHtml += renderInteractivePrompt(
+            `PRESS SPACE OR RMB — Carve ${carveName} Cut (${nearCarve.carvesRemaining})`,
+            `TAP — Carve ${carveName} (${nearCarve.carvesRemaining})`,
+          );
+        } else if (nearPodObj) {
+          bottomHtml += renderInteractivePrompt(
+            "HOLD SPACE — Launch Escape Pod",
+            podHoldPct > 0 ? `HOLD — Launching Pod (${podHoldPct}%)` : "HOLD — Launch Escape Pod",
+            podHoldPct,
+          );
         } else if (d.depthMeters <= TUNING.world.surfaceExtractDepthMeters) {
-          bottomHtml += `<div class="kd-prompt-pill">HOLD SPACE — Return to Boat</div>`;
+          bottomHtml += renderInteractivePrompt(
+            "HOLD SPACE — Return to Boat",
+            surfaceHoldPct > 0 ? `HOLD — Returning to Boat (${surfaceHoldPct}%)` : "HOLD — Return to Boat",
+            surfaceHoldPct,
+          );
         }
       }
 
@@ -1289,14 +1454,14 @@ export class HudOverlay {
                 })
                 .join("");
               return `
-                <div class="kd-center" style="position:absolute;inset:0;background:rgba(15,4,10,0.78);z-index:30;">
+                <div class="kd-center kd-modal-backdrop kd-rescue-backdrop">
                   <div class="kd-panel kd-summary-card" style="border-color:rgba(251,113,133,0.8);">
                     <div class="kd-kicker" style="color:#fda4af;">Emergency Rescue · O₂ Depleted</div>
                     <h2 style="margin:0 0 6px;color:#ffe4e6;">Choose 1 Item to Salvage</h2>
                     <div class="kd-notice" style="margin-bottom:8px;">You can only cling to a single catch during emergency extraction. Remaining items will be lost.</div>
                     <div class="kd-catch-rows">${rows}</div>
                     <div class="kd-row">
-                      <span style="font-size:12px;color:#cbd5e1;">Click any item above to keep it</span>
+                      <span style="font-size:12px;color:#cbd5e1;">${touchActive ? "Tap any item above to keep it" : "Click any item above to keep it"}</span>
                       <button type="button" class="kd-btn kd-btn-sm kd-btn-primary" data-action="ack_summary">Auto-Keep Best Item</button>
                     </div>
                   </div>
@@ -1306,31 +1471,40 @@ export class HudOverlay {
           : "";
       const pauseHtml = state.paused && !rescueModalHtml ? this.renderPauseModal("Dive Paused", "Resume Dive", settings) : "";
       const damageVignetteHtml = showDamagePulse ? `<div class="kd-damage-vignette"></div>` : "";
-      const quickReleaseHtml =
+      const releaseWt = releaseItem ? (releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1) : "0.0";
+      const quickReleaseLabel = touchActive
+        ? `TAP — Drop Heavy Catch (−${releaseWt} kg)`
+        : `[X] Drop ${escapeHtml(releaseItemName)} (−${releaseWt} kg)`;
+      const quickReleaseDesktopHtml =
         d.diver.overweightTier > 0 && releaseItem
-          ? `<button type="button" class="kd-btn kd-btn-sm kd-drop-btn" data-action="drop_bag_item" data-uid="${releaseItem.uid}">[X] Drop ${escapeHtml(releaseItemName)} (−${(releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1)} kg)</button>`
+          ? `<button type="button" class="kd-btn kd-btn-sm kd-drop-btn kd-drop-btn-desktop" data-action="drop_bag_item" data-uid="${releaseItem.uid}">${quickReleaseLabel}</button>`
           : "";
+      const quickReleaseMobileHtml =
+        d.diver.overweightTier > 0 && releaseItem
+          ? `<button type="button" class="kd-btn kd-btn-sm kd-drop-btn kd-drop-btn-mobile" data-action="drop_bag_item" data-uid="${releaseItem.uid}">${quickReleaseLabel}</button>`
+          : "";
+      const keyBadge = (label: string): string => (touchActive ? "" : `<span class="kd-dc-key">${label}</span>`);
       const itemSlotHtml = scooterInfo?.active
         ? `
-          <div class="kd-dc-slot utility-active">
-            <span class="kd-dc-key">SHIFT</span>
+          <button type="button" class="kd-dc-slot utility-active" data-slot-select="scooter" aria-label="Sea Scooter ${Math.ceil(scooterInfo.ratio * 100)} percent">
+            ${keyBadge("SHIFT")}
             <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" fill="currentColor" />
             </svg>
             <span class="kd-dc-slot-name">Scooter</span>
             <span class="kd-dc-slot-meta kd-num">${Math.ceil(scooterInfo.ratio * 100)}%</span>
-          </div>
+          </button>
         `
         : `
-          <div class="kd-dc-slot ${d.droneExtractionsRemaining <= 0 ? "depleted" : ""}">
-            <span class="kd-dc-key">F</span>
+          <button type="button" class="kd-dc-slot ${d.droneExtractionsRemaining <= 0 ? "depleted" : ""}" data-slot-select="drone" aria-label="Salvage Drone ${d.droneExtractionsRemaining} remaining">
+            ${keyBadge("F")}
             <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
               <circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="2" />
               <path d="M4 8h5M15 8h5M6.5 8l2 3M17.5 8l-2 3M12 16.2V20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
             </svg>
             <span class="kd-dc-slot-name">Drone</span>
             <span class="kd-dc-slot-meta kd-num">×${d.droneExtractionsRemaining}</span>
-          </div>
+          </button>
         `;
 
       const firearmKeyLabel = d.primaryFirearm && d.primaryFirearm.ammoInMag === 0 && d.primaryFirearm.reserveAmmo > 0 ? "R" : "2";
@@ -1343,7 +1517,7 @@ export class HudOverlay {
         ${bossBannerHtml}
 
         <div class="kd-dive-bl">
-          ${quickReleaseHtml}
+          ${quickReleaseDesktopHtml}
           <div class="kd-dc-cluster ${dialStateCls}" style="--zone-accent:${zoneDef.accentHex};">
             <div class="kd-dc-dial ${dialStateCls}" aria-label="Oxygen ${Math.ceil(d.diver.oxygen)} of ${d.diver.maxOxygen}">
               <svg class="kd-dc-svg" viewBox="0 0 92 92" aria-hidden="true">
@@ -1385,40 +1559,41 @@ export class HudOverlay {
                 </div>
               </div>
             </div>
+            <button type="button" class="kd-dc-pause" data-action="resume" aria-label="Pause Dive" title="Pause">❚❚</button>
           </div>
         </div>
 
         <div class="kd-dive-br">
           <div class="kd-dc-slots">
-            <div class="kd-dc-slot ${d.activeSlot === "harpoon" ? "active" : ""}">
-              <span class="kd-dc-key">Q</span>
+            <button type="button" class="kd-dc-slot ${d.activeSlot === "harpoon" ? "active" : ""}" data-slot-select="harpoon" aria-pressed="${d.activeSlot === "harpoon"}">
+              ${keyBadge("Q")}
               <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M3 19L19 5M19 5l-5.5.8M19 5l-.8 5.5M14.5 9.5l-2-2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
               </svg>
               <span class="kd-dc-slot-name">Harpoon</span>
               <span class="kd-dc-slot-meta kd-num">${d.harpoon.tip.toUpperCase()}</span>
-            </div>
-            <div class="kd-dc-slot ${d.activeSlot === "firearm" ? "active" : ""}">
-              <span class="kd-dc-key">${firearmKeyLabel}</span>
+            </button>
+            <button type="button" class="kd-dc-slot ${d.activeSlot === "firearm" ? "active" : ""}" data-slot-select="firearm" aria-pressed="${d.activeSlot === "firearm"}">
+              ${keyBadge(firearmKeyLabel)}
               <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M3 11h14l4-1.5v3L17 14h-4l-1.5 5H8.5l1.2-5H6l-3 2v-5z" fill="currentColor" />
               </svg>
               <span class="kd-dc-slot-name">${escapeHtml(firearmName)}</span>
               <span class="kd-dc-slot-meta kd-num">${firearmLabel}</span>
-            </div>
-            <div class="kd-dc-slot ${d.activeSlot === "knife" ? "active" : ""}">
-              <span class="kd-dc-key">RMB</span>
+            </button>
+            <button type="button" class="kd-dc-slot ${d.activeSlot === "knife" ? "active" : ""}" data-slot-select="knife" aria-pressed="${d.activeSlot === "knife"}">
+              ${keyBadge("RMB")}
               <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M4 20l5-5m0 0l9-10c1 3.2.2 6.8-2.4 9.2L11 16.8 9 15z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="currentColor" fill-opacity="0.28" />
               </svg>
               <span class="kd-dc-slot-name">Knife</span>
               <span class="kd-dc-slot-meta kd-num">${d.knifeCooldownTicks > 0 ? "WAIT" : "MELEE"}</span>
-            </div>
+            </button>
             ${itemSlotHtml}
           </div>
         </div>
 
-        <div class="kd-hud-bc kd-hud-bc-dive">${bottomHtml}</div>
+        <div class="kd-hud-bc kd-hud-bc-dive">${quickReleaseMobileHtml}${bottomHtml}</div>
         ${diveToastHtml}
         ${rescueModalHtml}
         ${pauseHtml}
@@ -1750,7 +1925,11 @@ export class HudOverlay {
             </div>
             ${prepMainHtml}
             <div class="kd-keys-strip" style="color:#fde68a;margin-top:10px;text-align:center;">
-              A/D: Move Along Bar · Shift: Dash-Serve (No Spill!) · Space / E: Pick Up, Serve, Pour Green Tea, Grate Wasabi &amp; Bus Plates · X: Discard
+              ${
+                touchActive
+                  ? "Left Pad: Move Along Bar · Dash: Sprint-Serve (No Spill!) · Serve / Act: Pick Up, Serve, Pour Tea, Grate Wasabi &amp; Bus Plates"
+                  : "A/D: Move Along Bar · Shift: Dash-Serve (No Spill!) · Space / E: Pick Up, Serve, Pour Green Tea, Grate Wasabi &amp; Bus Plates · X: Discard"
+              }
             </div>
           </div>
         </div>
@@ -1775,11 +1954,13 @@ export class HudOverlay {
           : "Empty";
 
       let bottomHtml = "";
+      let nextActCaption = "SERVE";
       if (su.activeQte?.kind === "pour_drink") {
+        nextActCaption = "HOLD POUR";
         const pct = Math.max(0, Math.min(100, su.activeQte.fillRatio * 100));
         const inSweet = su.activeQte.fillRatio >= TUNING.sushi.pourSweetMin && su.activeQte.fillRatio <= TUNING.sushi.pourSweetMax;
         bottomHtml = `
-          <div class="kd-qte-card kd-qte-warm" style="width:360px;">
+          <div class="kd-qte-card kd-qte-warm kd-qte-wide"${touchActive ? " data-touch-prompt-act" : ""}>
             <div class="kd-qte-title">🍵 GREEN TEA POUR · ${Math.round(pct)}%</div>
             <div class="kd-pour-track">
               <div class="kd-pour-good"></div>
@@ -1787,43 +1968,72 @@ export class HudOverlay {
               <div class="kd-pour-fill ${inSweet ? "sweet" : ""}" style="width:${pct.toFixed(1)}%;"></div>
             </div>
             <div style="font-size:11px;color:#fef3c7;margin-top:5px;">
-              ${su.activeQte.released ? "Checking cup balance…" : "HOLD SPACE / CLICK / S TO POUR — RELEASE IN GREEN (72%–88%)!"}
+              ${
+                su.activeQte.released
+                  ? "Checking cup balance…"
+                  : touchActive
+                    ? "HOLD BELOW OR SERVE TO POUR — RELEASE IN GREEN (72%–88%)!"
+                    : "HOLD SPACE / CLICK / S TO POUR — RELEASE IN GREEN (72%–88%)!"
+              }
             </div>
+            ${touchActive && !su.activeQte.released ? `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>HOLD — Pour Tea</button>` : ""}
           </div>
         `;
       } else if (su.activeQte?.kind === "grate_wasabi") {
+        nextActCaption = "HOLD GRATE";
         const pct = Math.max(0, Math.min(100, su.activeQte.progress * 100));
         bottomHtml = `
-          <div class="kd-qte-card kd-qte-warm" style="width:360px;">
+          <div class="kd-qte-card kd-qte-warm kd-qte-wide"${touchActive ? " data-touch-prompt-act" : ""}>
             <div class="kd-qte-title">🌿 WASABI GRATER · ${su.wasabiCharges}% / ${su.maxWasabiCharges}%</div>
             <div class="kd-bar-track" style="height:14px;">
               <div class="kd-bar-fill kd-bar-wasabi" style="width:${pct.toFixed(1)}%;"></div>
             </div>
             <div style="font-size:11px;color:#dcfce7;margin-top:5px;">
-              ${su.activeQte.completed ? "Fresh mound ready!" : "TAP SPACE / W–S (OR HOLD SPACE) TO GRIND FRESH WASABI!"}
+              ${
+                su.activeQte.completed
+                  ? "Fresh mound ready!"
+                  : touchActive
+                    ? "HOLD OR TAP BELOW TO GRATE FRESH WASABI!"
+                    : "TAP SPACE / W–S (OR HOLD SPACE) TO GRIND FRESH WASABI!"
+              }
             </div>
+            ${touchActive && !su.activeQte.completed ? `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>HOLD — Grate Wasabi</button>` : ""}
           </div>
         `;
       } else {
         const prompt = describeSushiContextPrompt(su);
         if (su.wasabiCharges <= 0) {
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ WASABI EMPTY — HEAD FAR LEFT TO GRIND!</div>`;
+          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ WASABI EMPTY — HEAD FAR LEFT TO GRATE!</div>`;
         }
         if (prompt) {
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-warm">${escapeHtml(prompt.label)}</div>`;
+          if (touchActive) {
+            const mapped = formatTouchSushiPrompt(prompt.kind, prompt.label);
+            nextActCaption = mapped.actCaption;
+            bottomHtml += `<button type="button" class="kd-prompt-pill kd-prompt-warm kd-prompt-interactive" data-touch-prompt-act>${escapeHtml(mapped.label)}</button>`;
+          } else {
+            bottomHtml += `<div class="kd-prompt-pill kd-prompt-warm">${escapeHtml(prompt.label)}</div>`;
+          }
         } else {
           const staffNote =
             su.hallStaff.length + su.kitchenStaff.length > 0
               ? ` · Staff H${su.hallStaff.length}/K${su.kitchenStaff.length}`
               : "";
-          bottomHtml += `<div class="kd-station-hint">Wasabi [Left] · Pass (${su.passPlates.length} ready) · Tea (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote} · Bus [Space]</div>`;
+          bottomHtml += `<div class="kd-station-hint">${
+            touchActive
+              ? `Wasabi (Left) · Pass (${su.passPlates.length} ready) · Tea (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote}`
+              : `Wasabi [Left] · Pass (${su.passPlates.length} ready) · Tea (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote} · Bus [Space]`
+          }</div>`;
         }
+      }
+      if (this.touchActBtnEl && nextActCaption !== this.lastTouchActCaption) {
+        this.lastTouchActCaption = nextActCaption;
+        this.touchActBtnEl.textContent = nextActCaption;
       }
 
       const pauseHtml = state.paused ? this.renderPauseModal("Service Paused", "Resume Service", settings) : "";
 
       this.layerEl.innerHTML = `
-        <div class="kd-hud-tl">
+        <div class="kd-hud-tl kd-sushi-tl">
           <div class="kd-meter-box kd-meter-warm ${su.lastSpurtActive ? "urgent" : ""}">
             <div class="kd-meter-head">
               <span style="color:#fef08a;">${su.lastSpurtActive ? "🔥 LAST SPURT" : `NIGHT ${state.day} SERVICE`}</span>
@@ -1849,25 +2059,31 @@ export class HudOverlay {
           </div>
         </div>
 
-        <div class="kd-hud-tr">
+        <div class="kd-hud-tr kd-sushi-tr">
           <div class="kd-meter-box kd-meter-warm">
             <div class="kd-meter-head">
               <span style="color:#fde047;">REGISTER · ${su.revenueGold + su.tipsGold}g</span>
               <span class="kd-combo-pill">×${combo.multiplier.toFixed(1)}</span>
             </div>
-            <div class="kd-row" style="font-size:11px;color:#fef3c7;">
+            <div class="kd-row kd-sushi-meta-row" style="font-size:11px;color:#fef3c7;">
               <span>Sales ${su.revenueGold}g</span>
               <span style="color:#86efac;">Tips +${su.tipsGold}g</span>
               <span>Dishes ${su.dishesServed}</span>
             </div>
-            <div class="kd-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
+            <div class="kd-row kd-sushi-meta-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
               <span>Tea ${su.drinksServed}${su.perfectPours > 0 ? ` (${su.perfectPours}★)` : ""}</span>
               <span class="kd-tray-label">Tray: ${escapeHtml(trayText)}</span>
             </div>
           </div>
-          <div class="kd-chip-group">
-            ${muteBtnHtml}
-            <button type="button" class="kd-btn kd-btn-sm" data-action="ack_summary">Close Early</button>
+          <div class="kd-chip-group kd-sushi-util-btns">
+            ${
+              touchActive
+                ? `<button type="button" class="kd-btn kd-btn-sm" data-action="toggle_mute" title="Toggle Audio">${muted ? "Muted" : "Sound"}</button>
+                   <button type="button" class="kd-btn kd-btn-sm" data-action="ack_summary">Close</button>`
+                : `${muteBtnHtml}
+                   <button type="button" class="kd-btn kd-btn-sm" data-action="ack_summary">Close Early</button>`
+            }
+            <button type="button" class="kd-btn kd-btn-sm kd-mobile-pause-btn" data-action="resume" aria-label="Pause Service">❚❚</button>
           </div>
         </div>
 
@@ -1929,6 +2145,7 @@ export class HudOverlay {
   }
 
   dispose(): void {
+    this.layerEl.removeEventListener("pointerdown", this.handlePointerDown);
     this.layerEl.removeEventListener("click", this.handleClick);
     this.layerEl.removeEventListener("change", this.handleChange);
   }
