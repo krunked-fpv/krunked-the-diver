@@ -1598,7 +1598,7 @@ export const SPRITE_MAX_LANTERNS = 6;
  * - Sushi bar: warm amber inverse-square falloff from the hanging paper
  *   lanterns plus a subtle indigo moonlit rim from the bay behind.
  */
-export function createSpriteBatchMaterial(atlasTex: THREE.DataTexture): THREE.ShaderMaterial {
+export function createSpriteBatchMaterial(atlasTex: THREE.Texture): THREE.ShaderMaterial {
   const lanterns: THREE.Vector4[] = [];
   for (let i = 0; i < SPRITE_MAX_LANTERNS; i++) lanterns.push(new THREE.Vector4(0, 0, 0, 0));
   const img = atlasTex.image as { width?: number; height?: number } | undefined;
@@ -1612,6 +1612,7 @@ export function createSpriteBatchMaterial(atlasTex: THREE.DataTexture): THREE.Sh
     uniforms: {
       uAtlas: { value: atlasTex },
       uTexel: { value: new THREE.Vector2(1 / Math.max(1, img?.width ?? 2048), 1 / Math.max(1, img?.height ?? 1024)) },
+      uLinearAtlas: { value: atlasTex.colorSpace === THREE.SRGBColorSpace ? 1.0 : 0.0 },
       uScene: { value: 0 },
       uFogSrgb: { value: new THREE.Color("#1f7a91") },
       uRimColor: { value: new THREE.Color("#bcecf5") },
@@ -1647,6 +1648,7 @@ export function createSpriteBatchMaterial(atlasTex: THREE.DataTexture): THREE.Sh
     fragmentShader: /* glsl */ `
       uniform sampler2D uAtlas;
       uniform vec2 uTexel;
+      uniform float uLinearAtlas;
       uniform int uScene;
       uniform vec3 uFogSrgb;
       uniform vec3 uRimColor;
@@ -1671,6 +1673,13 @@ export function createSpriteBatchMaterial(atlasTex: THREE.DataTexture): THREE.Sh
 
       vec3 toSrgb(vec3 c) { return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)); }
 
+      vec3 linearToSrgbExact(vec3 c) {
+        vec3 clamped = max(c, vec3(0.0));
+        vec3 lo = clamped * 12.92;
+        vec3 hi = 1.055 * pow(clamped, vec3(1.0 / 2.4)) - 0.055;
+        return mix(lo, hi, step(vec3(0.0031308), clamped));
+      }
+
       void main() {
         vec4 tex = texture2D(uAtlas, vUv);
         float alpha = tex.a * vColor.a;
@@ -1684,7 +1693,9 @@ export function createSpriteBatchMaterial(atlasTex: THREE.DataTexture): THREE.Sh
         float rimTop = (1.0 - step(0.3, aU1)) * 0.62 + (1.0 - step(0.3, aU2)) * 0.38;
         float rimSide = max(1.0 - step(0.3, aL), 1.0 - step(0.3, aR));
 
-        vec3 col = tex.rgb * vColor.rgb;
+        // WebGL2 decodes SRGB8_ALPHA8 textures to linear on fetch; return to display-referred sRGB to match the batch pipeline.
+        vec3 texRgb = uLinearAtlas > 0.5 ? linearToSrgbExact(tex.rgb) : tex.rgb;
+        vec3 col = texRgb * vColor.rgb;
         float lampBoost = 0.0;
 
         if (uScene == 1) {

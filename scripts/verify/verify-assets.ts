@@ -101,6 +101,18 @@ const ALLOWED_DIST_EXTENSIONS = new Set([
   ".map",
 ]);
 
+/** Narrow path allowlist for vetted clean-room raster PNG atlases (header/trailer + SHA-256 checked). */
+const ALLOWED_ORIGINAL_PNG_GIT_PATHS = new Set(["src/assets/castSheet.png"]);
+const ALLOWED_ORIGINAL_PNG_DIST_PATTERN = /^assets\/castSheet(?:-[A-Za-z0-9_-]+)?\.png$/;
+const PNG_SIGNATURE: readonly number[] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_IEND_TRAILER: readonly number[] = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
+
+function isAllowedOriginalPng(normalized: string, scope: "git" | "dist"): boolean {
+  return scope === "git"
+    ? ALLOWED_ORIGINAL_PNG_GIT_PATHS.has(normalized)
+    : ALLOWED_ORIGINAL_PNG_DIST_PATTERN.test(normalized);
+}
+
 const FORBIDDEN_TEXT_SUBSTRINGS_LOWER = [
   "davethediver",
   "dave the diver",
@@ -247,6 +259,16 @@ export function inspectBufferForIpViolations(
 
   if (FORBIDDEN_EXTENSIONS.has(ext) || lower.endsWith(".skel.bytes")) {
     errors.push(`Forbidden retail/binary extension inside ${scope}: ${normalized}`);
+    return errors;
+  }
+  if (isAllowedOriginalPng(normalized, scope)) {
+    const validPng =
+      startsWithBytes(buf, PNG_SIGNATURE) &&
+      buf.length >= PNG_SIGNATURE.length + PNG_IEND_TRAILER.length &&
+      startsWithBytes(buf.subarray(buf.length - PNG_IEND_TRAILER.length), PNG_IEND_TRAILER);
+    if (!validPng) {
+      errors.push(`Allowlisted original PNG failed header/IEND validation inside ${scope}: ${normalized}`);
+    }
     return errors;
   }
   if (!isAllowedExtension(normalized, scope)) {

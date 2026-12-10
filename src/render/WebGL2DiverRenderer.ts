@@ -14,6 +14,13 @@
  *   Sushi characters inside pre-allocated zero-subarray batched plane buffers.
  */
 import * as THREE from "three";
+import {
+  CAST_PATRON_KEYS,
+  CAST_SHEET_FRAMES,
+  CAST_SHEET_HEIGHT,
+  CAST_SHEET_URL,
+  CAST_SHEET_WIDTH,
+} from "../assets/castSheet.js";
 import type { AtlasFrameRect, SpriteAtlasData } from "../assets/packLoader.js";
 import type {
   DiveCreature,
@@ -181,6 +188,36 @@ const RECIPE_PLATE_MAP: Readonly<Record<string, { readonly key: string; readonly
 };
 
 const WOLF_ANCHOR_XS: readonly number[] = [3.5, 23.5];
+
+const CAST_OVERRIDE_KEYS: readonly string[] = [
+  "sushi_chef_work",
+  "sushi_server_idle",
+  "sushi_server_walk",
+  "sushi_server_sprint",
+  "sushi_guest_a",
+  "sushi_guest_b",
+  "sushi_staff_hall",
+];
+
+function hashAtlasKeyPixels(atlas: SpriteAtlasData, key: string): number {
+  const rects = atlas.frames.get(key);
+  if (!rects || rects.length === 0) return 0;
+  let h = 0x811c9dc5;
+  const px = atlas.pixels;
+  const stride = atlas.width * 4;
+  for (let fi = 0; fi < rects.length; fi++) {
+    const r = rects[fi]!;
+    for (let y = 0; y < r.h; y++) {
+      const row = (r.y + y) * stride + r.x * 4;
+      const end = row + r.w * 4;
+      for (let i = row; i < end; i++) {
+        h ^= px[i] ?? 0;
+        h = Math.imul(h, 0x01000193);
+      }
+    }
+  }
+  return h >>> 0;
+}
 
 // Wheeling surface seagulls: [centerX, centerY, z, radiusX, radiusY, angularSpeed, phase, wingSpan]
 const SEAGULLS: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
@@ -1024,6 +1061,17 @@ export class WebGL2DiverRenderer {
   private readonly patronMat: THREE.ShaderMaterial;
   private readonly patronBatch: SpriteBatch3D;
   private patronVariants: ReadonlyArray<readonly AtlasFrameRect[]> = [];
+  // Clean-room raster pixel-art human cast sheet (async THREE.Texture, instant procedural fallback, Custom Pack priority)
+  private readonly baseCastKeyHashes = new Map<string, number>();
+  private readonly customOverriddenCastKeys = new Set<string>();
+  private readonly customerCastSlots = new Map<number, number>();
+  private readonly castTex: THREE.Texture;
+  private readonly castMat: THREE.ShaderMaterial;
+  private readonly castBackBatch: SpriteBatch3D;
+  private readonly castForeBatch: SpriteBatch3D;
+  private castLoaded = false;
+  private castImage: HTMLImageElement | null = null;
+  private disposed = false;
 
   // Scratch vectors/colors (zero per-frame heap allocation)
   private readonly projScratch = new THREE.Vector3();
@@ -1194,7 +1242,37 @@ export class WebGL2DiverRenderer {
     }
     this.patronBatch = new SpriteBatch3D(48, this.sharedQuadIndex, this.patronMat, 21);
     this.rebuildPatronAtlas(initialAtlas);
-    this.dynamicOverlay.add(this.primBack.mesh, this.spriteMain.mesh, this.patronBatch.mesh, this.primFore.mesh, this.spriteFront.mesh);
+    for (let i = 0; i < CAST_OVERRIDE_KEYS.length; i++) {
+      const key = CAST_OVERRIDE_KEYS[i]!;
+      this.baseCastKeyHashes.set(key, hashAtlasKeyPixels(initialAtlas, key));
+    }
+    this.castTex = new THREE.Texture();
+    this.castTex.flipY = false;
+    this.castTex.minFilter = THREE.NearestFilter;
+    this.castTex.magFilter = THREE.NearestFilter;
+    this.castTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.castTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.castTex.generateMipmaps = false;
+    this.castTex.colorSpace = THREE.SRGBColorSpace;
+    this.castMat = createSpriteBatchMaterial(this.castTex);
+    (this.castMat.uniforms["uTexel"]!.value as THREE.Vector2).set(1 / CAST_SHEET_WIDTH, 1 / CAST_SHEET_HEIGHT);
+    this.castMat.uniforms["uLinearAtlas"]!.value = 1.0;
+    for (const key of Object.keys(this.spriteMat.uniforms)) {
+      if (key === "uAtlas" || key === "uTexel" || key === "uLinearAtlas") continue;
+      this.castMat.uniforms[key] = this.spriteMat.uniforms[key]!;
+    }
+    this.castBackBatch = new SpriteBatch3D(48, this.sharedQuadIndex, this.castMat, 19);
+    this.castForeBatch = new SpriteBatch3D(16, this.sharedQuadIndex, this.castMat, 22);
+    this.loadCastSheetAsync();
+    this.dynamicOverlay.add(
+      this.primBack.mesh,
+      this.castBackBatch.mesh,
+      this.spriteMain.mesh,
+      this.patronBatch.mesh,
+      this.castForeBatch.mesh,
+      this.primFore.mesh,
+      this.spriteFront.mesh,
+    );
 
     // ---- Build Ocean / Surface / Dive Scene ----
     this.oceanScene = new THREE.Scene();
@@ -1478,8 +1556,50 @@ export class WebGL2DiverRenderer {
     ev.preventDefault();
   };
 
+  private loadCastSheetAsync(): void {
+    if (typeof Image === "undefined" || !CAST_SHEET_URL) return;
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      if (this.disposed) return;
+      const w = img.naturalWidth || CAST_SHEET_WIDTH;
+      const h = img.naturalHeight || CAST_SHEET_HEIGHT;
+      this.castTex.image = img;
+      this.castTex.flipY = false;
+      this.castTex.minFilter = THREE.NearestFilter;
+      this.castTex.magFilter = THREE.NearestFilter;
+      this.castTex.generateMipmaps = false;
+      this.castTex.colorSpace = THREE.SRGBColorSpace;
+      this.castTex.needsUpdate = true;
+      (this.castMat.uniforms["uTexel"]!.value as THREE.Vector2).set(1 / Math.max(1, w), 1 / Math.max(1, h));
+      this.castLoaded = true;
+    };
+    img.onerror = () => {
+      // Retain built-in procedural sprite fallback silently if image decoding fails.
+      this.castLoaded = false;
+    };
+    this.castImage = img;
+    img.src = CAST_SHEET_URL;
+  }
+
+  private canUseCast(manifestKey: string): boolean {
+    return this.castLoaded && !this.customOverriddenCastKeys.has(manifestKey);
+  }
+
+  private refreshCustomCastOverrides(atlas: SpriteAtlasData): void {
+    this.customOverriddenCastKeys.clear();
+    for (let i = 0; i < CAST_OVERRIDE_KEYS.length; i++) {
+      const key = CAST_OVERRIDE_KEYS[i]!;
+      if (hashAtlasKeyPixels(atlas, key) !== this.baseCastKeyHashes.get(key)) {
+        this.customOverriddenCastKeys.add(key);
+      }
+    }
+  }
+
   private readonly handleContextRestored = (): void => {
     this.atlasTex.needsUpdate = true;
+    this.patronTex.needsUpdate = true;
+    if (this.castLoaded) this.castTex.needsUpdate = true;
     this.rockTex.needsUpdate = true;
     this.sandTex.needsUpdate = true;
     this.woodTex.needsUpdate = true;
@@ -1501,7 +1621,12 @@ export class WebGL2DiverRenderer {
 
   getLastBatchCounts(): { readonly sprites: number; readonly prims: number } {
     return {
-      sprites: this.spriteMain.getCount() + this.spriteFront.getCount(),
+      sprites:
+        this.spriteMain.getCount() +
+        this.spriteFront.getCount() +
+        this.patronBatch.getCount() +
+        this.castBackBatch.getCount() +
+        this.castForeBatch.getCount(),
       prims: this.primBack.getCount() + this.primFore.getCount(),
     };
   }
@@ -1525,6 +1650,7 @@ export class WebGL2DiverRenderer {
     this.atlasTex.magFilter = THREE.NearestFilter;
     this.atlasTex.needsUpdate = true;
     (this.spriteMat.uniforms["uTexel"]!.value as THREE.Vector2).set(1 / Math.max(1, atlas.width), 1 / Math.max(1, atlas.height));
+    this.refreshCustomCastOverrides(atlas);
     this.rebuildPatronAtlas(atlas);
   }
 
@@ -1571,6 +1697,7 @@ export class WebGL2DiverRenderer {
 
   resetVfx(): void {
     this.vfx.reset();
+    this.customerCastSlots.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -3144,6 +3271,45 @@ export class WebGL2DiverRenderer {
     return sub;
   }
 
+  /**
+   * Deterministically map each seated customer to one of the 6 raster patron portraits, keeping the
+   * pick locked for the customer's visit. Prefers portraits unused anywhere at the counter when
+   * <= 6 guests are seated, and always excludes immediate left/right seat neighbors so adjacent
+   * patrons are never clones.
+   */
+  private resolvePatronCastSlot(c: ServiceCustomer, list: readonly ServiceCustomer[]): number {
+    const existing = this.customerCastSlots.get(c.id);
+    if (existing !== undefined) return existing;
+    const total = CAST_PATRON_KEYS.length;
+    let allMask = 0;
+    let neighborMask = 0;
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i]!;
+      if (o.id === c.id) continue;
+      let slot = this.customerCastSlots.get(o.id);
+      if (slot === undefined) {
+        if (o.id > c.id) continue;
+        slot = this.resolvePatronCastSlot(o, list);
+      }
+      const bit = 1 << slot;
+      allMask |= bit;
+      if (Math.abs(o.seatIndex - c.seatIndex) === 1) neighborMask |= bit;
+    }
+    const base = ((Math.imul(c.id, 5) + c.seatIndex) % total + total) % total;
+    const fullMask = (1 << total) - 1;
+    const avoidMask = (allMask & fullMask) !== fullMask ? allMask : neighborMask;
+    let chosen = base;
+    for (let k = 0; k < total; k++) {
+      const cand = (base + k) % total;
+      if ((avoidMask & (1 << cand)) === 0) {
+        chosen = cand;
+        break;
+      }
+    }
+    this.customerCastSlots.set(c.id, chosen);
+    return chosen;
+  }
+
   private findPrevCustomer(prevList: readonly ServiceCustomer[], id: number): ServiceCustomer | null {
     for (let i = 0; i < prevList.length; i++) {
       const c = prevList[i]!;
@@ -3231,12 +3397,16 @@ export class WebGL2DiverRenderer {
 
     // Sync 3D yellow bar stools to sim seat X positions behind the counter
     const seatCount = sushi ? Math.min(this.sushiStools.length, sushi.seats.length) : 6;
+    const anyCastPatronEnabled = this.canUseCast("sushi_guest_a") || this.canUseCast("sushi_guest_b");
     for (let i = 0; i < this.sushiStools.length; i++) {
       const stool = this.sushiStools[i]!;
       if (i < seatCount) {
         stool.visible = true;
-        const sx = sushi ? sushi.seats[i]!.x : -2.6 + i * 1.95;
-        stool.position.set(sx, 0, -1.72);
+        const seat = sushi ? sushi.seats[i]! : null;
+        const sx = seat ? seat.x : -2.6 + i * 1.95;
+        const occupied = anyCastPatronEnabled && seat !== null && seat.occupantId !== null;
+        // Tuck occupied stool cushion slightly behind the patron plane so its front rim never clips their resting forearms
+        stool.position.set(sx, 0, occupied ? -1.98 : -1.72);
       } else {
         stool.visible = false;
       }
@@ -3279,46 +3449,109 @@ export class WebGL2DiverRenderer {
     }
     const chefRate = isCooking && !wasabiBlocked ? 10.5 : 2.2;
     const chefFlash = wasabiBlocked ? -(0.22 + 0.22 * Math.sin(t * 14 * animScale)) : 0;
+    const counterTopY = -0.44;
+    const useChefCast = this.canUseCast("sushi_chef_work");
 
-    if (sushi) {
-      for (let i = 0; i < sushi.kitchenStaff.length; i++) {
-        const ks = sushi.kitchenStaff[i]!;
-        this.spriteMain.push(
-          ks.x,
-          0.18,
-          -1.48,
-          2.25,
-          2.76,
-          this.getFrame("sushi_chef_work", Math.floor(t * (ks.task === "cook" ? 9.5 : 2.4) * animScale + i * 2)),
-          false,
-          0,
-          0.94,
-          0.96,
-          1.0,
-          1,
-          0,
-          0,
-        );
+    if (useChefCast) {
+      const chefRect = CAST_SHEET_FRAMES.chef;
+      const chefH = 4.56;
+      const chefW = chefH * (chefRect.w / chefRect.h);
+      const chefBaseY = counterTopY + chefH * 0.065;
+      if (sushi) {
+        for (let i = 0; i < sushi.kitchenStaff.length; i++) {
+          const ks = sushi.kitchenStaff[i]!;
+          const ksCooking = ks.task === "cook";
+          const ksBob = ksCooking
+            ? Math.abs(Math.sin(t * 9.5 * animScale + i * 1.7)) * 0.05
+            : Math.sin(t * 2.3 * animScale + i * 1.7) * 0.02;
+          const ksTilt = ksCooking ? Math.sin(t * 9.5 * animScale + i * 1.7) * 0.024 : 0;
+          this.castBackBatch.push(
+            ks.x,
+            chefBaseY - 0.14 + ksBob,
+            -1.48,
+            chefW * 0.92,
+            chefH * 0.92,
+            chefRect,
+            false,
+            ksTilt,
+            0.70,
+            0.69,
+            0.71,
+            1,
+            0,
+            0,
+          );
+        }
       }
+      const chefBob =
+        isCooking && !wasabiBlocked
+          ? Math.abs(Math.sin(t * 10 * animScale)) * 0.055
+          : Math.sin(t * 2.1 * animScale) * 0.02;
+      const chefTilt = isCooking && !wasabiBlocked ? Math.sin(t * 10 * animScale) * 0.028 : 0;
+      this.castBackBatch.push(
+        passX,
+        chefBaseY + chefBob,
+        -1.36,
+        chefW,
+        chefH,
+        chefRect,
+        false,
+        chefTilt,
+        0.75,
+        0.72,
+        0.67,
+        1,
+        chefFlash,
+        0,
+      );
+    } else {
+      if (sushi) {
+        for (let i = 0; i < sushi.kitchenStaff.length; i++) {
+          const ks = sushi.kitchenStaff[i]!;
+          this.spriteMain.push(
+            ks.x,
+            0.18,
+            -1.48,
+            2.25,
+            2.76,
+            this.getFrame("sushi_chef_work", Math.floor(t * (ks.task === "cook" ? 9.5 : 2.4) * animScale + i * 2)),
+            false,
+            0,
+            0.94,
+            0.96,
+            1.0,
+            1,
+            0,
+            0,
+          );
+        }
+      }
+      this.spriteMain.push(
+        passX,
+        0.28,
+        -1.36,
+        2.65,
+        3.02,
+        this.getFrame("sushi_chef_work", Math.floor(t * chefRate * animScale)),
+        false,
+        0,
+        1,
+        1,
+        1,
+        1,
+        chefFlash,
+        0,
+      );
     }
-    this.spriteMain.push(
-      passX,
-      0.28,
-      -1.36,
-      2.65,
-      3.02,
-      this.getFrame("sushi_chef_work", Math.floor(t * chefRate * animScale)),
-      false,
-      0,
-      1,
-      1,
-      1,
-      1,
-      chefFlash,
-      0,
-    );
 
+    let anyRasterPatron = false;
     if (sushi) {
+      for (const id of this.customerCastSlots.keys()) {
+        if (!this.findPrevCustomer(sushi.customers, id)) {
+          this.customerCastSlots.delete(id);
+        }
+      }
+      const patronWorldPerPx = 1 / 50;
       for (let i = 0; i < sushi.customers.length; i++) {
         const c = sushi.customers[i]!;
         const pc = prevSushi ? this.findPrevCustomer(prevSushi.customers, c.id) : null;
@@ -3328,14 +3561,49 @@ export class WebGL2DiverRenderer {
         const waitFrac = c.maxWaitSec > 0 ? clamp(1 - c.stateTimerSec / c.maxWaitSec, 0, 1) : 1;
         const impatient = (c.state === "waiting_drink" || c.state === "waiting_food") && waitFrac < 0.32;
         const spriteKey = c.archetypeId === "guest_b" ? "sushi_guest_b" : "sushi_guest_a";
-        const rate = walking ? 8.5 : eating ? 6.0 : 2.1;
         const flip = c.state === "leaving_happy" || c.state === "leaving_angry";
+        const flash = impatient ? -(0.18 + 0.24 * (0.5 + 0.5 * Math.sin(t * 14))) : 0;
+        const angryG = c.state === "leaving_angry" ? 0.72 : 1;
+        const angryB = c.state === "leaving_angry" ? 0.68 : 1;
+        if (this.canUseCast(spriteKey)) {
+          anyRasterPatron = true;
+          const slot = this.resolvePatronCastSlot(c, sushi.customers);
+          const pRect = CAST_SHEET_FRAMES[CAST_PATRON_KEYS[slot]!];
+          const pW = pRect.w * patronWorldPerPx;
+          const pH = pRect.h * patronWorldPerPx;
+          // Rest folded forearms cleanly along the top edge of the hinoki bar counter
+          const fingerDrape = (1 - pRect.anchorY) * pH;
+          const bobY = walking
+            ? Math.sin(t * 10 * animScale + c.id) * 0.025 - 0.025
+            : eating
+              ? Math.sin(t * 7.5 * animScale + c.id) * 0.02 - 0.015
+              : Math.sin(t * 1.9 * animScale + c.id) * 0.006 - 0.006;
+          const tilt = walking ? Math.sin(t * 10 * animScale + c.id) * 0.032 : 0;
+          const bottomY = counterTopY - fingerDrape * 0.14 + bobY;
+          this.castBackBatch.push(
+            cx,
+            bottomY + pH * 0.5,
+            -1.14,
+            pW,
+            pH,
+            pRect,
+            flip,
+            tilt,
+            0.79,
+            0.75 * angryG,
+            0.70 * angryB,
+            1,
+            flash,
+            0,
+          );
+          continue;
+        }
+        const rate = walking ? 8.5 : eating ? 6.0 : 2.1;
         const bobY = walking
           ? Math.abs(Math.sin(t * 11 * animScale + c.id)) * 0.16
           : eating
             ? Math.sin(t * 8 * animScale + c.id) * 0.05
             : 0;
-        const flash = impatient ? -(0.18 + 0.24 * (0.5 + 0.5 * Math.sin(t * 14))) : 0;
         // 8 distinct patron looks: neighbouring seats always get a different sub-variant
         const arch = c.archetypeId === "guest_b" ? 1 : 0;
         const variant = this.patronVariants[arch * 4 + this.patronSub(c, sushi.customers)];
@@ -3352,8 +3620,8 @@ export class WebGL2DiverRenderer {
           flip,
           0,
           1,
-          c.state === "leaving_angry" ? 0.72 : 1,
-          c.state === "leaving_angry" ? 0.68 : 1,
+          angryG,
+          angryB,
           1,
           flash,
           0,
@@ -3439,8 +3707,6 @@ export class WebGL2DiverRenderer {
       }
 
       const sx = prevSushi ? lerp(prevSushi.server.x, sushi.server.x, alpha) : sushi.server.x;
-      const sy = -1.94;
-      this.primBack.pushQuad(sx, -3.3, 1.30, 2.3, 0.42, 0, 0.02, 0.008, 0.004, 0.8, PARTICLE_ORB);
       const mode = sushi.server.moveMode;
       const sKey =
         mode === "sprint"
@@ -3448,19 +3714,55 @@ export class WebGL2DiverRenderer {
           : mode === "walk" || mode === "exhausted"
             ? "sushi_server_walk"
             : "sushi_server_idle";
-      const sW = mode === "sprint" ? 2.60 : 2.34;
-      const sH = 3.12;
-      const sRate = mode === "sprint" ? 13.5 : mode === "walk" ? 8.5 : mode === "exhausted" ? 4.2 : 3.2;
       const flip = sushi.server.facing === -1;
       const sFlash = mode === "exhausted" ? -(0.2 + 0.15 * Math.sin(t * 10)) : 0;
-      this.spriteMain.push(sx, sy, 1.44, sW, sH, this.getFrame(sKey, Math.floor(t * sRate * animScale)), flip, 0, 1, 1, 1, 1, sFlash, 0);
+      const useServerCast = this.canUseCast(sKey);
+      let sy = -1.94;
+      let handX = sx + sushi.server.facing * (mode === "sprint" ? 0.94 : 0.74);
+      let trayBaseY = sy + 0.18;
+      let trayStepY = 0.56;
+      if (useServerCast) {
+        const srvRect = CAST_SHEET_FRAMES.server;
+        const sH = 3.78;
+        const sW = sH * (srvRect.w / srvRect.h);
+        const cadence =
+          mode === "sprint" ? 14.5 : mode === "walk" ? 9.0 : mode === "exhausted" ? 4.4 : 2.8;
+        const bob =
+          mode === "sprint"
+            ? Math.abs(Math.sin(t * cadence * animScale)) * 0.17
+            : mode === "walk"
+              ? Math.abs(Math.sin(t * cadence * animScale)) * 0.11
+              : mode === "exhausted"
+                ? Math.abs(Math.sin(t * cadence * animScale)) * 0.06
+                : Math.sin(t * cadence * animScale) * 0.025;
+        const lean =
+          mode === "sprint"
+            ? sushi.server.facing * (0.11 + Math.sin(t * cadence * animScale) * 0.032)
+            : mode === "walk"
+              ? sushi.server.facing * (0.048 + Math.sin(t * cadence * animScale) * 0.024)
+              : mode === "exhausted"
+                ? sushi.server.facing * 0.075
+                : 0;
+        sy = -3.37 + sH * 0.5 + bob;
+        this.primBack.pushQuad(sx - sushi.server.facing * 0.16, -3.3, 1.30, 2.2, 0.42, 0, 0.02, 0.008, 0.004, 0.8, PARTICLE_ORB);
+        this.castForeBatch.push(sx, sy, 1.44, sW, sH, srvRect, flip, lean, 0.86, 0.82, 0.77, 1, sFlash, 0);
+        handX = sx + sushi.server.facing * (sW * 0.34);
+        trayBaseY = sy + sH * 0.28;
+        trayStepY = 0.44;
+      } else {
+        this.primBack.pushQuad(sx, -3.3, 1.30, 2.3, 0.42, 0, 0.02, 0.008, 0.004, 0.8, PARTICLE_ORB);
+        const sW = mode === "sprint" ? 2.60 : 2.34;
+        const sH = 3.12;
+        const sRate = mode === "sprint" ? 13.5 : mode === "walk" ? 8.5 : mode === "exhausted" ? 4.2 : 3.2;
+        this.spriteMain.push(sx, sy, 1.44, sW, sH, this.getFrame(sKey, Math.floor(t * sRate * animScale)), flip, 0, 1, 1, 1, 1, sFlash, 0);
+      }
 
-      const handX = sx + sushi.server.facing * (mode === "sprint" ? 0.94 : 0.74);
+      const trayBatch = useServerCast ? this.spriteFront : this.spriteMain;
       for (let i = 0; i < sushi.server.tray.length; i++) {
         const item = sushi.server.tray[i]!;
-        const py = sy + 0.18 + i * 0.56;
+        const py = trayBaseY + i * trayStepY;
         const desc = RECIPE_PLATE_MAP[item.recipeOrDrinkId] ?? DEFAULT_PLATE_DESC;
-        this.spriteMain.push(handX, py, 1.56, desc.w, desc.h, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
+        trayBatch.push(handX, py, 1.56, desc.w, desc.h, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
       }
 
       // ---- Diegetic station gauges & floating guest order speech bubbles ----
@@ -3470,12 +3772,14 @@ export class WebGL2DiverRenderer {
       const wb = wasabiRatio <= 0 ? 0.26 : wasabiRatio <= 0.25 ? 0.20 : 0.42;
       this.primFore.pushBar(wasabiX, 1.24, 0.55, 1.85, 0.22, Math.max(wasabiRatio > 0 ? 0.05 : 0, wasabiRatio), wr, wg, wb);
 
+      const cookBarBaseY = useChefCast ? 2.32 : 1.82;
+      const cookBarStepY = useChefCast ? 0.34 : 0.40;
       for (let i = 0; i < sushi.cookingSlots.length; i++) {
         const cs = sushi.cookingSlots[i]!;
         if (!cs.recipeId) continue;
         const frac = cs.durationSec > 0 ? Math.min(1, cs.progressSec / cs.durationSec) : 0;
         const stalled = sushi.wasabiCharges <= 0 && frac >= 0.99;
-        this.primFore.pushBar(passX, 1.82 + i * 0.40, 0.55, 1.98, 0.22, frac, stalled ? 0.98 : 1.0, stalled ? 0.24 : 0.80, stalled ? 0.24 : 0.22);
+        this.primFore.pushBar(passX, cookBarBaseY + i * cookBarStepY, 0.55, 1.98, 0.22, frac, stalled ? 0.98 : 1.0, stalled ? 0.24 : 0.80, stalled ? 0.24 : 0.22);
       }
 
       for (let i = 0; i < sushi.seats.length; i++) {
@@ -3491,7 +3795,7 @@ export class WebGL2DiverRenderer {
         const cx = pc ? lerp(pc.x, c.x, alpha) : c.x;
         const waitFrac = c.maxWaitSec > 0 ? clamp(1 - c.stateTimerSec / c.maxWaitSec, 0, 1) : 1;
         if (c.state === "waiting_drink" || c.state === "waiting_food") {
-          const by = 2.48 + Math.sin(t * 3.4 * animScale + c.id) * 0.06;
+          const by = (anyRasterPatron ? 2.74 : 2.48) + Math.sin(t * 3.4 * animScale + c.id) * 0.06;
           this.primFore.pushQuad(cx, by - 0.05, 0.62, 1.62, 1.28, 0, 0.02, 0.01, 0.03, 0.36, PARTICLE_CAPSULE);
           this.primFore.pushQuad(cx, by, 0.64, 1.54, 1.22, 0, 0.99, 0.93, 0.78, 0.96, PARTICLE_CAPSULE);
           this.primFore.pushQuad(cx, by, 0.66, 1.38, 1.06, 0, 0.13, 0.085, 0.06, 0.95, PARTICLE_SOLID);
@@ -3592,44 +3896,95 @@ export class WebGL2DiverRenderer {
 
       // Pixel crew working the trawler deck (boat-local -> world via the fixed 0.17 rad yaw)
       const deckY = 1.43 + boatBob;
+      const tiltSin = Math.sin(boatTilt);
       const yawC = 0.98558; // cos(0.17)
       const yawS = 0.16918; // sin(0.17)
-      const aftX = -3.15;
-      const aftZ = 0.78;
-      this.spriteMain.push(
-        yawC * aftX + yawS * aftZ,
-        deckY + 0.86,
-        -yawS * aftX + yawC * aftZ - 0.35,
-        1.3,
-        1.76,
-        this.getFrame("sushi_staff_hall", Math.floor(t * 2.4)),
-        false,
-        0,
-        1,
-        1,
-        1,
-        1,
-        0,
-        0,
-      );
-      const bowX = 4.25;
-      const bowZ = 0.55;
-      this.spriteMain.push(
-        yawC * bowX + yawS * bowZ,
-        deckY + 0.8,
-        -yawS * bowX + yawC * bowZ - 0.35,
-        1.4,
-        1.6,
-        this.getFrame("sushi_chef_work", Math.floor(t * 1.8) + 1),
-        true,
-        0,
-        1,
-        1,
-        1,
-        1,
-        0,
-        0,
-      );
+      if (this.canUseCast("sushi_staff_hall")) {
+        const deckhandRect = CAST_SHEET_FRAMES.deckhand;
+        const aftX = -3.32;
+        const aftZ = 0.94;
+        const dhH = 1.54;
+        const dhW = dhH * (deckhandRect.w / deckhandRect.h);
+        const dhBob = Math.sin(t * 2.2) * (settings.reducedMotion ? 0.004 : 0.014);
+        this.castForeBatch.push(
+          yawC * aftX + yawS * aftZ,
+          1.32 + boatBob + aftX * tiltSin + dhH * 0.5 + dhBob,
+          -yawS * aftX + yawC * aftZ - 0.35,
+          dhW,
+          dhH,
+          deckhandRect,
+          false,
+          -boatTilt,
+          0.91,
+          0.90,
+          0.88,
+          1,
+          0,
+          0,
+        );
+      } else {
+        const aftX = -3.15;
+        const aftZ = 0.78;
+        this.spriteMain.push(
+          yawC * aftX + yawS * aftZ,
+          deckY + 0.86,
+          -yawS * aftX + yawC * aftZ - 0.35,
+          1.3,
+          1.76,
+          this.getFrame("sushi_staff_hall", Math.floor(t * 2.4)),
+          false,
+          0,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0,
+        );
+      }
+      if (this.canUseCast("sushi_chef_work")) {
+        const captainRect = CAST_SHEET_FRAMES.captain;
+        const bowX = 4.22;
+        const bowZ = 0.62;
+        const capH = 1.72;
+        const capW = capH * (captainRect.w / captainRect.h);
+        const capBob = Math.sin(t * 1.8 + 1.4) * (settings.reducedMotion ? 0.004 : 0.012);
+        this.castForeBatch.push(
+          yawC * bowX + yawS * bowZ,
+          1.32 + boatBob + bowX * tiltSin + capH * 0.5 + capBob,
+          -yawS * bowX + yawC * bowZ - 0.35,
+          capW,
+          capH,
+          captainRect,
+          true,
+          -boatTilt,
+          0.91,
+          0.90,
+          0.88,
+          1,
+          0,
+          0,
+        );
+      } else {
+        const bowX = 4.25;
+        const bowZ = 0.55;
+        this.spriteMain.push(
+          yawC * bowX + yawS * bowZ,
+          deckY + 0.8,
+          -yawS * bowX + yawC * bowZ - 0.35,
+          1.4,
+          1.6,
+          this.getFrame("sushi_chef_work", Math.floor(t * 1.8) + 1),
+          true,
+          0,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0,
+        );
+      }
       return;
     }
 
@@ -4474,8 +4829,10 @@ export class WebGL2DiverRenderer {
 
     // Reset & populate shared dynamic sprite/primitive overlay batches
     this.primBack.reset();
+    this.castBackBatch.reset();
     this.spriteMain.reset();
     this.patronBatch.reset();
+    this.castForeBatch.reset();
     this.primFore.reset();
     this.spriteFront.reset();
 
@@ -4508,8 +4865,10 @@ export class WebGL2DiverRenderer {
     }
 
     this.primBack.commit();
+    this.castBackBatch.commit();
     this.spriteMain.commit();
     this.patronBatch.commit();
+    this.castForeBatch.commit();
     this.primFore.commit();
     this.spriteFront.commit();
 
@@ -4532,6 +4891,12 @@ export class WebGL2DiverRenderer {
   }
 
   dispose(): void {
+    this.disposed = true;
+    if (this.castImage) {
+      this.castImage.onload = null;
+      this.castImage.onerror = null;
+      this.castImage = null;
+    }
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
     this.dynamicOverlay.removeFromParent();
@@ -4553,6 +4918,10 @@ export class WebGL2DiverRenderer {
     this.patronBatch.dispose();
     this.patronMat.dispose();
     this.patronTex.dispose();
+    this.castBackBatch.dispose();
+    this.castForeBatch.dispose();
+    this.castMat.dispose();
+    this.castTex.dispose();
     this.spriteMat.dispose();
     this.primMat.dispose();
     this.topCapMat.dispose();
