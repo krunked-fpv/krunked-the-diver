@@ -444,7 +444,12 @@ export function findClearPoint(
   return { x: quantize(fallbackX), y: quantize(fallbackY) };
 }
 
-export function createDiveState(meta: MetaState, layoutSeed: number, _day: number): DiveState {
+export function createDiveState(
+  meta: MetaState,
+  layoutSeed: number,
+  _day: number,
+  isNightDive = false,
+): DiveState {
   const normalizedSeed = layoutSeed >>> 0 || 0x4b524e4b;
   const rng = new DeterministicRng(normalizedSeed);
   const stats = deriveDiveStats(meta.gear);
@@ -633,23 +638,29 @@ export function createDiveState(meta: MetaState, layoutSeed: number, _day: numbe
   const pickupSpecs: ReadonlyArray<
     readonly [DivePickup["kind"], string, number, number, number, number, number]
   > = [
-    // Shallows supplies & limestone ore
+    // Shallows supplies, temporary scooter chest & limestone ore
     ["ammo_box", "ammo_pack", 10, -11, 11, 15, 19],
+    ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -9, 9, 20, 24],
     ["harpoon_tip", "shock", 1, -26, -15, 22, 27],
     ["weapon_crate", "coral_carbine", 35, -10, 10, 27, 32],
     ["o2_tank", "o2_reserve", 42, -11, 11, 31, 36],
     ["gold_cache", "sunken_coins", 25, -25, -14, 24, 28],
     ["material", "copper_ore", 28, 12, 24, 41, 44.5],
     ["gold_cache", "reef_relic_coins", 45, -7, 7, 45.5, 48.5],
-    // Medium Depth side-cave ore veins, salvage & restock crates
+    // Medium Depth side-cave ore veins, salvage, elemental tips, scooter & restock crates
     ["material", "iron_ore", 42, -26, -16, 68, 76],
     ["ammo_box", "ammo_pack", 14, -12, 12, 74, 82],
+    ["harpoon_tip", "poison", 1, -24, -14, 70, 78],
+    ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -11, 11, 80, 88],
+    ["harpoon_tip", "tranq", 1, 14, 24, 96, 104],
     ["material", "silver_ore", 56, 16, 26, 98, 106],
     ["o2_tank", "o2_reserve", 65, -16, 16, 114, 122],
     ["material", "sunken_hull_salvage", 72, 12, 24, 115, 123],
-    // Blue Hole Depths ore vaults, pre-boss restocks & abyssal sea-floor salvage nodes
+    // Blue Hole Depths ore vaults, flame tip, scooter, pre-boss restocks & abyssal sea-floor salvage nodes
     ["material", "silver_ore", 64, 16, 26, 137, 143],
+    ["harpoon_tip", "flame", 1, -12, 12, 144, 150],
     ["ammo_box", "ammo_pack", 18, 2, 12, 153, 163],
+    ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -12, 12, 166, 174],
     ["o2_tank", "o2_reserve", 80, -10, 16, 177, 185],
     ["ammo_box", "ammo_pack", 18, -12, -2, 196, 206],
     ["material", "amethyst_crystal", 95, -26, -16, 220, 227],
@@ -713,7 +724,7 @@ export function createDiveState(meta: MetaState, layoutSeed: number, _day: numbe
 
   return {
     layoutSeed: normalizedSeed,
-    isNightDive: false,
+    isNightDive,
     elapsedTicks: 0,
     worldWidthUnits: TUNING.world.widthUnits,
     worldMaxDepthMeters: maxD,

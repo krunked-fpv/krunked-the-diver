@@ -771,9 +771,22 @@ export function closeSushiService(
   events: SimEvent[],
 ): Omit<SimState, "stateHash"> {
   let leftoverServings = 0;
+  let refundedPantry: Record<string, number> | null = null;
   for (let i = 0; i < sushi.menu.length; i++) {
-    leftoverServings += sushi.menu[i]!.stockedServings;
+    const slot = sushi.menu[i]!;
+    if (slot.stockedServings <= 0 || !slot.recipeId) continue;
+    // Return the single trailing serving drawn automatically by Auto-Supply after a sale;
+    // all unsold manually stocked (non-auto-supply or unconsumed initial) servings are wasted.
+    if (slot.autoSupply && slot.soldServings > 0 && slot.stockedServings === 1) {
+      const recipe = getRecipeById(slot.recipeId);
+      if (recipe) {
+        refundedPantry = adjustPantry(refundedPantry ?? meta.pantry, recipe.speciesId, recipe.filletsPerServing);
+        continue;
+      }
+    }
+    leftoverServings += slot.stockedServings;
   }
+  const finalMeta: MetaState = refundedPantry ? { ...meta, pantry: refundedPantry } : meta;
   const staffCarriedCount = sushi.hallStaff.reduce((sum, m) => sum + (m.carrying ? 1 : 0), 0);
   const totalWasted =
     sushi.dishesWasted + leftoverServings + sushi.passPlates.length + sushi.server.tray.length + staffCarriedCount;
@@ -829,7 +842,7 @@ export function closeSushiService(
     dive: null,
     sushi: null,
     meta: {
-      ...meta,
+      ...finalMeta,
       gold: nextGold,
       reputation: {
         ...meta.reputation,
@@ -1594,21 +1607,48 @@ export function stepSushiService(
     if (activeQte?.kind === "pour_drink") {
       claimedDrinkCustIds.add(activeQte.customerId);
     }
+    const findUnclaimedFoodCustomer = (
+      preferredId: number | null,
+      recipeId: string,
+    ): ServiceCustomer | undefined => {
+      if (preferredId !== null) {
+        const exact = customers.find(
+          (c) =>
+            c.id === preferredId &&
+            c.state === "waiting_food" &&
+            c.orderedRecipeId === recipeId &&
+            !claimedFoodCustIds.has(c.id),
+        );
+        if (exact) return exact;
+      }
+      return customers.find(
+        (c) => c.state === "waiting_food" && c.orderedRecipeId === recipeId && !claimedFoodCustIds.has(c.id),
+      );
+    };
     for (let i = 0; i < hallStaff.length; i++) {
       const m = hallStaff[i]!;
       if (m.taskTargetId === null) continue;
-      if (m.task === "deliver") {
-        if (m.carrying === null) {
-          claimedPlateIds.add(m.taskTargetId);
-          const plate = passPlates.find((p) => p.id === m.taskTargetId);
-          if (plate) claimedFoodCustIds.add(plate.targetCustomerId);
-        } else {
-          claimedFoodCustIds.add(m.taskTargetId);
-        }
+      if (m.task === "deliver" && m.carrying !== null) {
+        claimedFoodCustIds.add(m.taskTargetId);
       } else if (m.task === "pour_drink") {
         claimedDrinkCustIds.add(m.taskTargetId);
       } else if (m.task === "clean") {
         claimedDirtySeats.add(m.taskTargetId);
+      }
+    }
+    const preReservedCustByStaff = new Map<number, number>();
+    for (let i = 0; i < hallStaff.length; i++) {
+      const m = hallStaff[i]!;
+      if (m.task === "deliver" && m.carrying === null && m.taskTargetId !== null) {
+        claimedPlateIds.add(m.taskTargetId);
+        const plate = passPlates.find((p) => p.id === m.taskTargetId);
+        if (plate) {
+          const reserved = findUnclaimedFoodCustomer(plate.targetCustomerId, plate.recipeId);
+          if (reserved) {
+            claimedFoodCustIds.add(reserved.id);
+            preReservedCustByStaff.set(i, reserved.id);
+          }
+        }
       }
     }
 
@@ -1640,22 +1680,24 @@ export function stepSushiService(
           }
         }
         if (member.task === "idle" && passPlates.length > 0) {
-          const plate = passPlates.find(
-            (p) =>
-              !claimedPlateIds.has(p.id) &&
-              customers.some(
-                (c) =>
-                  c.state === "waiting_food" &&
-                  c.orderedRecipeId === p.recipeId &&
-                  !claimedFoodCustIds.has(c.id),
-              ),
-          );
-          if (plate) {
+          let chosenPlate: PlatedDish | undefined;
+          let chosenCust: ServiceCustomer | undefined;
+          for (let pIdx = 0; pIdx < passPlates.length; pIdx++) {
+            const p = passPlates[pIdx]!;
+            if (claimedPlateIds.has(p.id)) continue;
+            const target = findUnclaimedFoodCustomer(p.targetCustomerId, p.recipeId);
+            if (target) {
+              chosenPlate = p;
+              chosenCust = target;
+              break;
+            }
+          }
+          if (chosenPlate && chosenCust) {
             member.task = "deliver";
-            member.taskTargetId = plate.id;
+            member.taskTargetId = chosenPlate.id;
             member.taskTimerSec = 0;
-            claimedPlateIds.add(plate.id);
-            claimedFoodCustIds.add(plate.targetCustomerId);
+            claimedPlateIds.add(chosenPlate.id);
+            claimedFoodCustIds.add(chosenCust.id);
           }
         }
         if (member.task === "idle") {
@@ -1701,14 +1743,21 @@ export function stepSushiService(
       if (member.task === "deliver") {
         if (member.carrying === null) {
           const pIdx = passPlates.findIndex((p) => p.id === member.taskTargetId);
-          if (pIdx < 0) {
+          const pendingPlate = pIdx >= 0 ? passPlates[pIdx]! : undefined;
+          const stillHasWaiting =
+            pendingPlate !== undefined &&
+            customers.some((c) => c.state === "waiting_food" && c.orderedRecipeId === pendingPlate.recipeId);
+          if (pIdx < 0 || !stillHasWaiting) {
             member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0 };
           } else {
             const moved = moveToward(member.x, sushi.kitchenPassX, stats.moveSpeed);
             member.x = moved.x;
             if (moved.arrived) {
+              const ownReserved = preReservedCustByStaff.get(i);
+              if (ownReserved !== undefined) claimedFoodCustIds.delete(ownReserved);
               const plate = passPlates.splice(pIdx, 1)[0]!;
               const destCust =
+                findUnclaimedFoodCustomer(plate.targetCustomerId, plate.recipeId) ??
                 customers.find(
                   (c) =>
                     c.id === plate.targetCustomerId &&
@@ -1741,12 +1790,18 @@ export function stepSushiService(
               c.orderedRecipeId === member.carrying!.recipeOrDrinkId,
           );
           if (cIdx < 0) {
-            cIdx = customers.findIndex(
-              (c) =>
-                c.state === "waiting_food" &&
-                c.orderedRecipeId === member.carrying!.recipeOrDrinkId,
-            );
-            if (cIdx >= 0) member.taskTargetId = customers[cIdx]!.id;
+            const reassigned = findUnclaimedFoodCustomer(null, member.carrying.recipeOrDrinkId);
+            cIdx = reassigned
+              ? customers.findIndex((c) => c.id === reassigned.id)
+              : customers.findIndex(
+                  (c) =>
+                    c.state === "waiting_food" &&
+                    c.orderedRecipeId === member.carrying!.recipeOrDrinkId,
+                );
+            if (cIdx >= 0) {
+              member.taskTargetId = customers[cIdx]!.id;
+              claimedFoodCustIds.add(member.taskTargetId);
+            }
           }
           if (cIdx < 0) {
             dishesWasted += 1;

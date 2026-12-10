@@ -93,6 +93,7 @@ export function applyWorkshopLoadoutToDive(dive: DiveState, gear: GearLevels): D
 }
 
 export function getHarpoonTipBonusDamage(tip: HarpoonTipKind, gear: GearLevels): number {
+  if (tip === "flame") return 9;
   if (tip !== "shock" && tip !== "poison") return 0;
   const level = Math.max(1, getHarpoonTipLevel(gear, tip));
   return getHarpoonTipTierSpec(tip, level).bonusDamage;
@@ -104,11 +105,12 @@ export function getHarpoonQteDrainScale(
   stunTicks: number,
   gear: GearLevels,
 ): number {
+  if (tip === "tranq") return 0.55;
   if (shockTicks > 0) {
     const level = Math.max(1, getHarpoonTipLevel(gear, "shock"));
     return getHarpoonTipTierSpec("shock", level).qteDrainScale;
   }
-  if (tip === "poison" && stunTicks > 0) {
+  if ((tip === "poison" || tip === "flame") && stunTicks > 0) {
     const level = Math.max(1, getHarpoonTipLevel(gear, "poison"));
     return getHarpoonTipTierSpec("poison", level).qteDrainScale;
   }
@@ -160,6 +162,20 @@ export function applyHarpoonTipOnHit(
     const spec = getHarpoonTipTierSpec("poison", level);
     target.stunTicks = Math.max(target.stunTicks, spec.statusTicks);
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_poison_tick", gain: 0.72 });
+  } else if (tip === "flame") {
+    target.stunTicks = Math.max(target.stunTicks, 150);
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dash_burst", gain: 0.65 });
+  } else if (tip === "tranq" && target.behavior !== "boss") {
+    target.sleepGauge = Math.min(target.sleepMaxGauge, target.sleepGauge + 55);
+    if (target.sleepGauge >= target.sleepMaxGauge) {
+      target.aiState = "sleeping";
+      target.stateTicks = SLEEP_DURATION_TICKS;
+      target.vx = 0;
+      target.vy = 0;
+      target.aggroTargetActive = false;
+      target.potentialStar = 3;
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_sleep_proc", gain: 0.9 });
+    }
   }
 }
 

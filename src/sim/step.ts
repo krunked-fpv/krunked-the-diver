@@ -14,7 +14,7 @@ import {
   type StepResult,
 } from "../contracts/index.js";
 import { getSpecialEventNight } from "../data/index.js";
-import { stepDive } from "./dive.js";
+import { dropDiveBagItem, stepDive } from "./dive.js";
 import {
   advanceToNextDay,
   applyAssignStaff,
@@ -23,6 +23,8 @@ import {
   applyRecruitStaff,
   applyTrainStaff,
   applyWorkshopFirearmCommand,
+  isGoldLootItem,
+  settleDiveExtraction,
 } from "./meta.js";
 import { DeterministicRng, finalizeSimState } from "./prng.js";
 import {
@@ -84,6 +86,35 @@ function handleMenuCommand(
     }
 
     case "launch_dive": {
+      if (state.phase === "sushi_prep" && !state.nightDiveUsedToday) {
+        const refundedMeta = refundMenuStockToPantry(state.meta, state.sushi);
+        const rng = new DeterministicRng(state.rngState);
+        const layoutSeed = rng.nextUint32();
+        const dive = applyWorkshopLoadoutToDive(
+          createDiveState(refundedMeta, layoutSeed, state.day, true),
+          refundedMeta.gear,
+        );
+        events.push({ type: "phase_changed", tick: nextTick, from: "sushi_prep", to: "dive" });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_splash_enter" });
+        return {
+          schemaVersion: state.schemaVersion,
+          tick: nextTick,
+          seed: state.seed,
+          rngState: rng.getState(),
+          phase: "dive",
+          previousPhase: "sushi_prep",
+          day: state.day,
+          timeOfDay: "evening",
+          weather: state.weather,
+          forecast: state.forecast,
+          nightDiveUsedToday: true,
+          paused: false,
+          hitstopTicks: 0,
+          dive,
+          sushi: null,
+          meta: refundedMeta,
+        };
+      }
       if (state.phase !== "boat") return null;
       if (state.timeOfDay === "evening") {
         // Redirect evening boat launch straight into Night Sushi Menu Prep
@@ -206,6 +237,9 @@ function handleMenuCommand(
     }
 
     case "acknowledge_summary": {
+      if (state.phase === "dive" && state.dive?.exitReason === "oxygen_depleted") {
+        return settleDiveExtraction(state, state.dive, "oxygen_depleted", nextTick, events);
+      }
       if (state.phase === "dive_summary") {
         const dest = state.timeOfDay === "evening" ? "sushi_prep" : "boat";
         events.push({ type: "phase_changed", tick: nextTick, from: "dive_summary", to: dest });
@@ -320,10 +354,39 @@ function handleMenuCommand(
 
     case "select_rescue_item": {
       if (state.phase !== "dive" || !state.dive) return null;
-      const nextBag = state.dive.bag.map((item) => ({
-        ...item,
-        keptOnRescue: item.uid === command.uid,
-      }));
+      if (command.uid < 0 && state.dive.exitReason === "active") {
+        const lightened = dropDiveBagItem(state.dive, -command.uid, nextTick, events);
+        return {
+          schemaVersion: state.schemaVersion,
+          tick: nextTick,
+          seed: state.seed,
+          rngState: state.rngState,
+          phase: state.phase,
+          previousPhase: state.previousPhase,
+          day: state.day,
+          timeOfDay: state.timeOfDay,
+          weather: state.weather,
+          forecast: state.forecast,
+          nightDiveUsedToday: state.nightDiveUsedToday,
+          paused: state.paused,
+          hitstopTicks: state.hitstopTicks,
+          dive: lightened,
+          sushi: null,
+          meta: state.meta,
+        };
+      }
+      const hasChoice = state.dive.bag.some((item) => item.uid === command.uid && !isGoldLootItem(item));
+      const nextBag = hasChoice
+        ? state.dive.bag.map((item) => ({
+            ...item,
+            keptOnRescue: item.uid === command.uid,
+          }))
+        : state.dive.bag;
+      const updatedDive = { ...state.dive, bag: nextBag };
+      if (state.dive.exitReason === "oxygen_depleted") {
+        if (!hasChoice) return null;
+        return settleDiveExtraction(state, updatedDive, "oxygen_depleted", nextTick, events);
+      }
       return {
         schemaVersion: state.schemaVersion,
         tick: nextTick,
@@ -338,7 +401,7 @@ function handleMenuCommand(
         nightDiveUsedToday: state.nightDiveUsedToday,
         paused: state.paused,
         hitstopTicks: state.hitstopTicks,
-        dive: { ...state.dive, bag: nextBag },
+        dive: updatedDive,
         sushi: null,
         meta: state.meta,
       };

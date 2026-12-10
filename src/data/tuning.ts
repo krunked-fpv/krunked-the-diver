@@ -35,7 +35,7 @@ export const TUNING = Object.freeze({
     dashSpeedMultiplier: 1.62,
     aimSpeedMultiplier: 0.62,
     hitFreezeTicks: 4,
-    invulnTicks: SIM_TICK_HZ * 1.15,
+    invulnTicks: Math.round(SIM_TICK_HZ * 1.15),
     knockbackSpeed: 8.6,
   }),
 
@@ -57,7 +57,21 @@ export const TUNING = Object.freeze({
   overweight: Object.freeze({
     tier1SpeedMultiplier: 0.7,
     tier2SpeedMultiplier: 0.42,
+    tier1StartSpeedMultiplier: 0.86,
+    tier1EndSpeedMultiplier: 0.56,
+    tier2StartSpeedMultiplier: 0.48,
+    tier2MinSpeedMultiplier: 0.36,
     tier2DrainMultiplier: 1.35,
+    quickReleaseHoldTicks: 22,
+  }),
+
+  scooter: Object.freeze({
+    itemId: "dive_scooter" as const,
+    defaultFuelTicks: SIM_TICK_HZ * 18,
+    cruiseSpeedMultiplier: 1.38,
+    boostSpeedMultiplier: 1.88,
+    boostDrainMultiplier: 0.5,
+    boostFuelPerTick: 2,
   }),
 
   harpoon: Object.freeze({

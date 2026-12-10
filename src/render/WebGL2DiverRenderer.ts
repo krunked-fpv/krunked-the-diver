@@ -20,6 +20,7 @@ import type {
 } from "../contracts/index.js";
 import {
   MAX_PARTICLES,
+  PARTICLE_BUBBLE,
   PARTICLE_ORB,
   PARTICLE_SOLID,
   ParticlesAndVfx,
@@ -112,6 +113,29 @@ const RECIPE_PLATE_MAP: Readonly<Record<string, { readonly key: string; readonly
   sushi_ember_moray: { key: "sushi_plate_special", frame: 1, w: 1.2, h: 0.78 },
   sushi_skipjack_tuna: { key: "sushi_plate_nigiri", frame: 3, w: 1.12, h: 0.75 },
   sushi_crimson_saw_shark: { key: "sushi_plate_special", frame: 3, w: 1.28, h: 0.84 },
+  // Medium Depth (50–130m)
+  sushi_twilight_chromis: { key: "sushi_plate_nigiri", frame: 2, w: 1.04, h: 0.7 },
+  sushi_kelp_parrotfish: { key: "sushi_plate_nigiri", frame: 1, w: 1.08, h: 0.72 },
+  sushi_sea_nettle_jelly: { key: "sushi_plate_special", frame: 2, w: 1.18, h: 0.78 },
+  sushi_lantern_gurnard: { key: "sushi_plate_nigiri", frame: 0, w: 1.1, h: 0.74 },
+  sushi_great_barracuda: { key: "sushi_plate_special", frame: 1, w: 1.22, h: 0.8 },
+  sushi_jade_cave_moray: { key: "sushi_plate_special", frame: 1, w: 1.22, h: 0.8 },
+  sushi_bluefin_tuna: { key: "sushi_plate_nigiri", frame: 3, w: 1.16, h: 0.78 },
+  sushi_thresher_shark: { key: "sushi_plate_special", frame: 3, w: 1.3, h: 0.86 },
+  sushi_gilded_opah: { key: "sushi_plate_special", frame: 0, w: 1.26, h: 0.84 },
+  // Blue Hole Depths (130–260m)
+  sushi_comb_jelly_swarm: { key: "sushi_plate_special", frame: 2, w: 1.2, h: 0.8 },
+  sushi_pale_grenadier: { key: "sushi_plate_nigiri", frame: 2, w: 1.12, h: 0.74 },
+  sushi_lantern_angler: { key: "sushi_plate_special", frame: 2, w: 1.24, h: 0.82 },
+  sushi_obsidian_scorpionfish: { key: "sushi_plate_special", frame: 0, w: 1.24, h: 0.82 },
+  sushi_viper_moray: { key: "sushi_plate_special", frame: 1, w: 1.24, h: 0.82 },
+  sushi_dread_barracuda: { key: "sushi_plate_special", frame: 1, w: 1.26, h: 0.82 },
+  sushi_abyssal_ridge_shark: { key: "sushi_plate_special", frame: 3, w: 1.32, h: 0.86 },
+  sushi_royal_coelacanth: { key: "sushi_plate_special", frame: 3, w: 1.34, h: 0.88 },
+  // Deep Cavern Boss Trophy Cuts
+  sushi_boss_giant_squid: { key: "sushi_plate_special", frame: 2, w: 1.38, h: 0.92 },
+  sushi_boss_wolf_eel: { key: "sushi_plate_special", frame: 1, w: 1.38, h: 0.92 },
+  sushi_boss_mantis_shrimp: { key: "sushi_plate_special", frame: 0, w: 1.4, h: 0.94 },
 };
 
 const MAX_SPRITES = 1024;
@@ -911,6 +935,10 @@ export class WebGL2DiverRenderer {
     }
 
     this.vfx.update(frameDt, curr, this.camX, this.camY, settings);
+    if (curr.phase === "dive") {
+      danger = Math.max(danger, this.vfx.getDamagePulse());
+      if (dive?.diver.action === "hitstun") danger = Math.max(danger, 0.88);
+    }
     const drawCamX = this.camX + this.vfx.getShakeX();
     const drawCamY = this.camY + this.vfx.getShakeY();
 
@@ -1101,13 +1129,25 @@ export class WebGL2DiverRenderer {
         let gr = 0.98;
         let gg = 0.86;
         let gb = 0.32;
+        let sr = 1;
+        let sg = 1;
+        let sb = 1;
         if (p.kind === "weapon_crate") {
           spriteKey = "pickup_weapon_chest";
           pw = 2.05;
           ph = 1.65;
-          gr = 1.0;
-          gg = 0.76;
-          gb = 0.18;
+          if (p.itemId === "dive_scooter") {
+            gr = 0.22;
+            gg = 0.98;
+            gb = 0.92;
+            sr = 0.56;
+            sg = 1.0;
+            sb = 0.96;
+          } else {
+            gr = 1.0;
+            gg = 0.76;
+            gb = 0.18;
+          }
         } else if (p.kind === "o2_tank") {
           spriteKey = "pickup_o2_canister";
           pw = 1.18;
@@ -1119,9 +1159,32 @@ export class WebGL2DiverRenderer {
           spriteKey = "weapon_harpoon_tip_shock";
           pw = 1.65;
           ph = 0.86;
-          gr = 0.26;
-          gg = 0.96;
-          gb = 1.0;
+          if (p.itemId === "poison") {
+            gr = 0.62;
+            gg = 0.96;
+            gb = 0.24;
+            sr = 0.74;
+            sg = 1.0;
+            sb = 0.45;
+          } else if (p.itemId === "flame") {
+            gr = 1.0;
+            gg = 0.48;
+            gb = 0.16;
+            sr = 1.0;
+            sg = 0.68;
+            sb = 0.36;
+          } else if (p.itemId === "tranq") {
+            gr = 0.78;
+            gg = 0.56;
+            gb = 1.0;
+            sr = 0.84;
+            sg = 0.72;
+            sb = 1.0;
+          } else {
+            gr = 0.26;
+            gg = 0.96;
+            gb = 1.0;
+          }
         } else if (p.kind === "material") {
           spriteKey = "pickup_fillet_pack";
           pw = 1.48;
@@ -1136,7 +1199,7 @@ export class WebGL2DiverRenderer {
           ph = 1.15;
         }
         this.pushPrimQuad(p.x, p.y + bob, pw * 1.45, pw * 1.45, 0, gr, gg, gb, 0.26, PARTICLE_ORB);
-        this.pushSprite(p.x, p.y + bob, pw, ph, this.getFrame(spriteKey, pFrame), false, 0, 1, 1, 1, 1, 0, 0.12);
+        this.pushSprite(p.x, p.y + bob, pw, ph, this.getFrame(spriteKey, pFrame), false, 0, sr, sg, sb, 1, 0, 0.12);
       }
 
       // Optional depth-safe zone dashed guide horizontal line
@@ -1230,15 +1293,75 @@ export class WebGL2DiverRenderer {
           fog,
         );
 
+        // Boss arena environmental gimmick fixtures (Wolf Eel anchor rings & Mantis pulley wrecking ball)
+        if (c.speciesId === "boss_wolf_eel" && c.aiState !== "carvable") {
+          const suctionActive = (Math.floor(c.sleepGauge) % 10) % 4 === 2 && c.aiState === "charge";
+          const anchorPulse = 0.5 + 0.5 * Math.sin(t * (suctionActive ? 12.0 : 3.2));
+          for (const ax of [3.5, 23.5]) {
+            const ay = 203.2;
+            this.pushPrimQuad(ax, ay, suctionActive ? 3.2 + anchorPulse * 0.8 : 1.9, suctionActive ? 3.2 + anchorPulse * 0.8 : 1.9, 0, 0.24, 0.96, 1.0, suctionActive ? 0.42 : 0.18, PARTICLE_ORB);
+            this.pushPrimQuad(ax, ay + 0.45, 1.15, 0.42, 0, 0.42, 0.48, 0.56, 0.95, PARTICLE_SOLID);
+            this.pushPrimQuad(ax, ay, 0.92, 0.92, 0, 0.78, 0.88, 0.96, 0.92, PARTICLE_BUBBLE);
+          }
+          if (suctionActive) {
+            const mouthX = cx + c.facing * c.radius * 0.72;
+            for (let s = 0; s < 6; s++) {
+              const frac = (((s / 6) - t * 1.45) % 1 + 1) % 1;
+              const distStream = 2.0 + frac * 11.5;
+              const spreadY = (s - 2.5) * 0.95 * frac;
+              const sx = mouthX + c.facing * distStream;
+              const sy = cy + spreadY;
+              this.pushSegment(sx, sy, sx - c.facing * 1.8, cy + spreadY * 0.78, 0.14, 0.48, 0.96, 1.0, 0.58 * (1 - frac * 0.45));
+            }
+          }
+        } else if (c.speciesId === "boss_mantis_shrimp" && c.aiState !== "carvable") {
+          const px = 0;
+          const latchY = 239.7;
+          const ceilingY = 234.0;
+          const dropFloorY = 253.5;
+          const restY = latchY + 1.1;
+          const cd = Math.max(0, Math.round(c.sleepMaxGauge - 999));
+          const ready = cd === 0;
+          let ballY = restY;
+          if (!ready) {
+            const elapsed = 320 - cd;
+            if (elapsed <= 18) {
+              const u = elapsed / 18;
+              ballY = restY + (dropFloorY - restY) * (u * u);
+            } else if (elapsed <= 50) {
+              ballY = dropFloorY;
+            } else {
+              ballY = dropFloorY + (restY - dropFloorY) * ((elapsed - 50) / 270);
+            }
+          }
+          this.pushPrimQuad(px, ceilingY + 0.35, 6.4, 0.55, 0, 0.36, 0.4, 0.46, 0.96, PARTICLE_SOLID);
+          this.pushSegment(px, ceilingY + 0.5, px, ballY, 0.16, 0.74, 0.78, 0.84, 0.92);
+          if (ready) {
+            const lp = 0.85 + 0.25 * Math.sin(t * 7.5);
+            this.pushPrimQuad(px, latchY, 2.35 * lp, 2.35 * lp, 0, 1.0, 0.86, 0.24, 0.52, PARTICLE_ORB);
+            this.pushPrimQuad(px, dropFloorY + 0.6, 10.4, 0.28, 0, 1.0, 0.76, 0.2, 0.28, PARTICLE_SOLID);
+          }
+          this.pushPrimQuad(px, latchY, 0.95, 0.62, 0, ready ? 1.0 : 0.45, ready ? 0.82 : 0.5, ready ? 0.22 : 0.58, 0.98, PARTICLE_SOLID);
+          this.pushPrimQuad(px, ballY, 2.35, 2.35, 0, 0.22, 0.26, 0.34, 0.98, PARTICLE_ORB);
+          this.pushPrimQuad(px, ballY, 1.85, 1.85, t * 0.4, 0.46, 0.52, 0.62, 0.98, PARTICLE_SOLID);
+        }
+
         // Glowing boss weak-point target beacon & Mantis Shrimp frontal carapace glint
         if (isBoss && c.aiState !== "carvable") {
+          const wolfTailExposed =
+            c.speciesId === "boss_wolf_eel" && (c.aiState === "bite_cooldown" || c.aiState === "stunned");
+          const squidFlared =
+            c.speciesId === "boss_giant_squid" && (c.aiState === "bite_cooldown" || c.aiState === "stunned");
           const wpOffX =
             c.speciesId === "boss_mantis_shrimp"
               ? -c.facing * c.radius * 0.58
-              : c.facing * c.radius * (c.speciesId === "boss_wolf_eel" ? 0.52 : 0.42);
-          const wpOffY = -c.radius * 0.22;
-          const wpPulse = 0.9 + 0.22 * Math.sin(t * 9.0);
-          this.pushPrimQuad(cx + wpOffX, cy + wpOffY, c.radius * 0.85 * wpPulse, c.radius * 0.85 * wpPulse, 0, 1.0, 0.92, 0.28, 0.48, PARTICLE_ORB);
+              : c.speciesId === "boss_wolf_eel"
+                ? (wolfTailExposed ? -c.facing * c.radius * 0.62 : c.facing * c.radius * 0.52)
+                : c.facing * c.radius * 0.42;
+          const wpOffY = wolfTailExposed ? -c.radius * 0.08 : -c.radius * 0.22;
+          const wpScale = wolfTailExposed || squidFlared ? 1.15 : 0.85;
+          const wpPulse = 0.9 + 0.22 * Math.sin(t * (wolfTailExposed || squidFlared ? 13.0 : 9.0));
+          this.pushPrimQuad(cx + wpOffX, cy + wpOffY, c.radius * wpScale * wpPulse, c.radius * wpScale * wpPulse, 0, 1.0, 0.92, 0.28, wolfTailExposed || squidFlared ? 0.72 : 0.48, PARTICLE_ORB);
           if (c.speciesId === "boss_mantis_shrimp" && c.aiState !== "stunned" && c.aiState !== "bite_cooldown") {
             this.pushPrimQuad(cx + c.facing * c.radius * 0.72, cy, 0.48, c.radius * 1.45, 0, 0.56, 0.96, 1.0, 0.42, PARTICLE_SOLID);
           }
@@ -1300,18 +1423,22 @@ export class WebGL2DiverRenderer {
         const ny = dx / len;
         let px = startX;
         let py = startY;
-        const isShock = dive.harpoon.tip === "shock";
+        const tipKind = dive.harpoon.tip;
+        const isShock = tipKind === "shock";
+        const ropeR = tipKind === "flame" ? 1.0 : tipKind === "poison" ? 0.64 : tipKind === "tranq" ? 0.8 : isShock ? 0.36 : 0.94;
+        const ropeG = tipKind === "flame" ? 0.56 : tipKind === "poison" ? 0.98 : tipKind === "tranq" ? 0.62 : isShock ? 0.96 : 0.96;
+        const ropeB = tipKind === "flame" ? 0.22 : tipKind === "poison" ? 0.32 : tipKind === "tranq" ? 1.0 : isShock ? 1.0 : 0.86;
         for (let s = 1; s <= segs; s++) {
           const u = s / segs;
           const wave = Math.sin(u * Math.PI) * Math.sin(t * 42 + u * 9.0) * vibrate;
           const qx = startX + dx * u + nx * wave;
           const qy = startY + dy * u + ny * wave;
-          this.pushSegment(px, py, qx, qy, 0.085, isShock ? 0.36 : 0.94, isShock ? 0.96 : 0.96, isShock ? 1.0 : 0.86, 0.94);
+          this.pushSegment(px, py, qx, qy, 0.085, ropeR, ropeG, ropeB, 0.94);
           px = qx;
           py = qy;
         }
-        const tipKey = isShock ? "weapon_harpoon_tip_shock" : "weapon_harpoon_tip_steel";
-        this.pushSprite(tipX, tipY, 0.95, 0.48, this.getFrame(tipKey, Math.floor(t * 14)), false, Math.atan2(dy, dx), 1, 1, 1, 1, 0, 0);
+        const tipKey = tipKind !== "steel" ? "weapon_harpoon_tip_shock" : "weapon_harpoon_tip_steel";
+        this.pushSprite(tipX, tipY, 0.95, 0.48, this.getFrame(tipKey, Math.floor(t * 14)), false, Math.atan2(dy, dx), ropeR, ropeG, ropeB, 1, 0, 0);
       }
 
       // Diver dart projectiles + boss ink clouds, tentacle lashes & cavitation shockwaves
@@ -1336,9 +1463,9 @@ export class WebGL2DiverRenderer {
         this.pushSprite(pr.x, pr.y, 0.72, 0.3, this.getFrame("proj_dart", 0), false, ang, 1, 1, 1, 1, 0.35, 0);
       }
 
-      // Automatic volumetric diver headlamp cone below 130m (Blue Hole Depths)
-      if (dive.depthMeters >= 130) {
-        const ramp = Math.min(1, (dive.depthMeters - 130) / 35);
+      // Automatic volumetric diver headlamp cone below 130m (Blue Hole Depths) or during a Night Dive
+      if (dive.depthMeters >= 130 || dive.isNightDive) {
+        const ramp = dive.isNightDive ? 0.72 : Math.min(1, (dive.depthMeters - 130) / 35);
         const beamRange = 12.0 + ramp * 3.0;
         const ax = Math.cos(diverAim);
         const ay = Math.sin(diverAim);
@@ -1382,7 +1509,7 @@ export class WebGL2DiverRenderer {
       const flip = dive.diver.facing === -1;
       const bodyTilt = Math.max(-0.42, Math.min(0.42, dive.diver.vy * 0.055)) * (flip ? -1 : 1);
       const blinkAlpha = dive.diver.invulnTicks > 0 && Math.floor(dive.diver.invulnTicks / 3) % 2 === 0 ? 0.58 : 1.0;
-      const hitFlash = dive.diver.action === "hitstun" ? 0.75 : 0;
+      const hitFlash = dive.diver.action === "hitstun" ? -0.82 : 0;
       this.pushSprite(diverX, diverY, diverW, diverH, this.getFrame(diverKey, Math.floor(t * diverRate)), flip, bodyTilt, 1, 1, 1, blinkAlpha, hitFlash, 0);
 
       if (dive.diver.action !== "knife_slash") {

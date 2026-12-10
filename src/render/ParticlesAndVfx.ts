@@ -35,6 +35,7 @@ export class ParticlesAndVfx {
   private cursor = 0;
   private rng = 0x13579bdf;
   private shakeTrauma = 0;
+  private damagePulse = 0;
   private shakeX = 0;
   private shakeY = 0;
   private breatheAccum = 0;
@@ -49,6 +50,7 @@ export class ParticlesAndVfx {
     this.flashId.fill(0);
     this.flashTime.fill(0);
     this.shakeTrauma = 0;
+    this.damagePulse = 0;
     this.shakeX = 0;
     this.shakeY = 0;
     this.breatheAccum = 0;
@@ -98,6 +100,10 @@ export class ParticlesAndVfx {
 
   getShakeY(): number {
     return this.shakeY;
+  }
+
+  getDamagePulse(): number {
+    return this.damagePulse;
   }
 
   spawn(
@@ -313,6 +319,7 @@ export class ParticlesAndVfx {
       for (let i = 0; i < events.length; i++) {
         if (events[i]?.type === "phase_changed") {
           this.shakeTrauma = 0;
+          this.damagePulse = 0;
         }
       }
       return;
@@ -539,6 +546,10 @@ export class ParticlesAndVfx {
 
         case "diver_damaged": {
           this.shakeTrauma = Math.min(1, this.shakeTrauma + (ev.cause === "creature" ? 0.65 : 0.24));
+          this.damagePulse = Math.max(
+            this.damagePulse,
+            ev.cause === "creature" ? 1.0 : ev.cause === "hazard" ? 0.78 : 0.48,
+          );
           for (let k = 0; k < (reducedMotion ? 4 : 14); k++) {
             const a = this.rand() * Math.PI * 2;
             const spd = 2.0 + this.rand() * 5.2;
@@ -575,8 +586,9 @@ export class ParticlesAndVfx {
       if (rem > 0) this.flashTime[i] = Math.max(0, rem - dt);
     }
 
-    // Decay trauma-squared camera shake
+    // Decay trauma-squared camera shake & crimson hit-vignette pulse
     this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.1);
+    this.damagePulse = Math.max(0, this.damagePulse - dt * 2.4);
     if (settings.reducedMotion || this.shakeTrauma <= 0.001) {
       this.shakeX = 0;
       this.shakeY = 0;
