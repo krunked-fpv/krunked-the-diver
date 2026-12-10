@@ -1,26 +1,102 @@
 /**
- * Procedural Web Audio synthesizer and adaptive ambient engine for Krunked the Diver.
+ * Procedural Web Audio synthesizer and depth-adaptive music engine for Krunked the Diver.
  *
  * - Zero external sound files or embedded audio payloads.
- * - Clean lazy autoplay unlock on first user gesture (safe silent no-op when blocked/headless).
- * - Master / Music-Ambient / SFX buses behind a soft compressor with persisted RenderSettings gain/mute.
- * - Strict voice polyphony cap (`MAX_ACTIVE_VOICES`) preventing node saturation during rapid play.
- * - Adaptive ambient beds: surface breeze, depth-filtered underwater pad + bubble pops + shark telegraph sting,
- *   lantern-lit izakaya warm pentatonic chime bed, and pitch-tracking Green Tea pour glugs.
+ * - Lazy autoplay unlock on first user gesture (safe silent no-op when blocked/headless).
+ * - Master / Music-Ambient / SFX buses behind a soft compressor with persisted gain/mute.
+ * - Strict voice polyphony cap (`MAX_ACTIVE_VOICES`) reserving headroom for combat/service SFX.
+ * - Adaptive music layers:
+ *     surface  -> gentle harbor pad swell
+ *     shallows -> bright sunlit marimba motif + warm pad + rising bubble flecks
+ *     depths   -> tense minor synth arpeggio + sub drone + sonar glint
+ *     boss     -> urgent battle pulse bass + kick noise + dissonant stabs
+ *     izakaya  -> upbeat pentatonic shamisen/koto groove + bass + wooden click (faster on last spurt)
  */
 import type { RenderSettings, SimEvent, SimState } from "../contracts/index.js";
 
 export const MAX_ACTIVE_VOICES = 14 as const;
-type AmbientScene = "none" | "surface" | "underwater" | "izakaya";
+const MUSIC_VOICE_RESERVE = 4 as const;
+const DEPTHS_THRESHOLD_METERS = 28 as const;
 
-const IZAKAYA_PENTATONIC_HZ: readonly number[] = [
+export type MusicLayerId = "none" | "surface" | "shallows" | "depths" | "boss" | "izakaya";
+
+const SHALLOWS_MARIMBA_HZ: readonly number[] = [
+  523.25, // C5
+  659.25, // E5
+  783.99, // G5
+  987.77, // B5
+  1174.66, // D6
+  783.99, // G5
+  659.25, // E5
+  880.0, // A5
+];
+
+const DEPTHS_SYNTH_HZ: readonly number[] = [
+  146.83, // D3
+  155.56, // Eb3
+  174.61, // F3
+  220.0, // A3
+  233.08, // Bb3
+  220.0, // A3
+  174.61, // F3
+  155.56, // Eb3
+];
+
+const BOSS_PULSE_HZ: readonly number[] = [
+  82.41, // E2
+  82.41,
+  87.31, // F2
+  82.41,
+  98.0, // G2
+  87.31, // F2
+  73.42, // D2
+  77.78, // Eb2
+];
+
+const IZAKAYA_MELODY_HZ: readonly number[] = [
   587.33, // D5
   659.25, // E5
   739.99, // F#5
-  880.0,  // A5
+  880.0, // A5
   987.77, // B5
+  880.0, // A5
+  739.99, // F#5
   1174.66, // D6
 ];
+
+const IZAKAYA_BASS_HZ: readonly number[] = [
+  146.83, // D3
+  220.0, // A3
+  164.81, // E3
+  220.0, // A3
+];
+
+/** Pure deterministic music-layer classifier driven strictly from `SimState`. */
+export function selectMusicLayer(state: SimState): MusicLayerId {
+  if (state.phase === "dive" && state.dive) {
+    const bossActive = state.dive.creatures.some(
+      (c) =>
+        c.aiState !== "dead" &&
+        c.aiState !== "carvable" &&
+        (c.behavior === "boss" ||
+          (c.speciesId === "crimson_saw_shark" &&
+            (c.aggroTargetActive || c.aiState === "telegraph" || c.aiState === "charge"))),
+    );
+    if (bossActive) return "boss";
+    if (
+      state.dive.depthMeters >= DEPTHS_THRESHOLD_METERS ||
+      state.dive.currentZone !== "reef_shallows" ||
+      state.dive.isNightDive
+    ) {
+      return "depths";
+    }
+    return "shallows";
+  }
+  if (state.phase === "sushi_prep" || state.phase === "sushi_service" || state.phase === "night_summary") {
+    return "izakaya";
+  }
+  return "surface";
+}
 
 function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0;
@@ -34,21 +110,22 @@ export class SynthAudioEngine {
   private sfxGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
 
-  // Persistent lightweight ambient drone nodes
+  // Persistent lightweight ambient harmonic drone nodes
   private padOscA: OscillatorNode | null = null;
   private padOscB: OscillatorNode | null = null;
   private padFilter: BiquadFilterNode | null = null;
   private padGain: GainNode | null = null;
-  private currentScene: AmbientScene = "none";
+  private currentLayer: MusicLayerId = "none";
 
   private unlocked = false;
   private activeVoices = 0;
   private rng = 0x51a7f321;
-  private chimeTimerSec = 1.4;
+  private musicStepTimerSec = 0.25;
+  private musicStep = 0;
   private bubbleTimerSec = 1.1;
   private pourGlugTimerSec = 0;
+  private swayPhaseRad = 0;
   private sharkTelegraphActive = false;
-  private chimeStep = 0;
 
   getActiveVoiceCount(): number {
     return this.activeVoices;
@@ -56,6 +133,10 @@ export class SynthAudioEngine {
 
   getMaxVoices(): number {
     return MAX_ACTIVE_VOICES;
+  }
+
+  getCurrentMusicLayer(): MusicLayerId {
+    return this.currentLayer;
   }
 
   isUnlocked(): boolean {
@@ -129,11 +210,11 @@ export class SynthAudioEngine {
 
     oscA.type = "sine";
     oscB.type = "triangle";
-    oscA.frequency.value = 65.41;
-    oscB.frequency.value = 98.0;
+    oscA.frequency.value = 110.0;
+    oscB.frequency.value = 164.81;
 
     filter.type = "lowpass";
-    filter.frequency.value = 340;
+    filter.frequency.value = 360;
     filter.Q.value = 0.9;
 
     gain.gain.value = 0.0001;
@@ -160,14 +241,15 @@ export class SynthAudioEngine {
     if (ctx && this.masterGain && this.musicGain && this.sfxGain) {
       const now = ctx.currentTime;
       this.masterGain.gain.setTargetAtTime(master, now, 0.03);
-      this.musicGain.gain.setTargetAtTime(music * 0.52, now, 0.05);
+      this.musicGain.gain.setTargetAtTime(music * 0.54, now, 0.05);
       this.sfxGain.gain.setTargetAtTime(sfx, now, 0.02);
     }
     return { master, music, sfx };
   }
 
-  private reserveVoice(): (() => void) | null {
-    if (this.activeVoices >= MAX_ACTIVE_VOICES) return null;
+  private reserveVoice(bus: "sfx" | "music"): (() => void) | null {
+    const cap = bus === "music" ? MAX_ACTIVE_VOICES - MUSIC_VOICE_RESERVE : MAX_ACTIVE_VOICES;
+    if (this.activeVoices >= cap) return null;
     this.activeVoices += 1;
     let released = false;
     return () => {
@@ -190,7 +272,7 @@ export class SynthAudioEngine {
     const ctx = this.ctx;
     const dest = bus === "music" ? this.musicGain : this.sfxGain;
     if (!ctx || !dest || !this.noiseBuffer || gainPeak <= 0.001) return;
-    const release = this.reserveVoice();
+    const release = this.reserveVoice(bus);
     if (!release) return;
 
     const now = ctx.currentTime + delaySec;
@@ -201,8 +283,8 @@ export class SynthAudioEngine {
     const filter = ctx.createBiquadFilter();
     filter.type = filterType;
     filter.Q.value = q;
-    filter.frequency.setValueAtTime(Math.max(80, freqStart), now);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(80, freqEnd), now + dur);
+    filter.frequency.setValueAtTime(Math.max(60, freqStart), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(60, freqEnd), now + dur);
 
     const gain = ctx.createGain();
     const peak = Math.min(0.26, gainPeak);
@@ -228,90 +310,167 @@ export class SynthAudioEngine {
   }
 
   private playSharkWarningSting(): void {
-    // Low tense minor-second brassy sting without modifying frozen dive event schema
     this.tone("sfx", "sawtooth", 82.41, 79.0, 0.24, 0.16, 0);
     this.tone("sfx", "triangle", 164.81, 155.56, 0.22, 0.11, 0);
     this.tone("sfx", "sawtooth", 87.31, 84.0, 0.34, 0.19, 0.22);
     this.tone("sfx", "triangle", 174.61, 164.81, 0.32, 0.12, 0.22);
   }
 
+  private stepMusicSequencer(layer: MusicLayerId, state: SimState): void {
+    const step = this.musicStep++;
+    if (layer === "shallows") {
+      // Bright sunlit marimba pluck motif with soft octave sparkle on accents
+      const playRest = step % 4 === 3 && this.nextRand() < 0.38;
+      if (!playRest) {
+        const idx = (step + (step >= 8 ? 2 : 0)) % SHALLOWS_MARIMBA_HZ.length;
+        const note = SHALLOWS_MARIMBA_HZ[idx]!;
+        this.tone("music", "triangle", note, note * 0.996, 0.24, 0.072);
+        if (step % 2 === 0) {
+          this.tone("music", "sine", note * 2, note * 1.99, 0.1, 0.024);
+        }
+      }
+      this.musicStepTimerSec = 0.42;
+      return;
+    }
+
+    if (layer === "depths") {
+      // Tense minor synth arpeggio with deep periodic sonar reflection
+      const note = DEPTHS_SYNTH_HZ[step % DEPTHS_SYNTH_HZ.length]!;
+      this.tone("music", "sawtooth", note, note * 0.994, 0.36, 0.044);
+      this.tone("music", "sine", note * 0.5, note * 0.5, 0.42, 0.055);
+      if (step % 8 === 4) {
+        this.tone("music", "sine", 1174.66, 1168.0, 0.62, 0.032, 0.06);
+      }
+      this.musicStepTimerSec = 0.54;
+      return;
+    }
+
+    if (layer === "boss") {
+      // Driving 138 BPM battle pulse + sub kick + minor-second stabs
+      const bass = BOSS_PULSE_HZ[step % BOSS_PULSE_HZ.length]!;
+      this.tone("music", "sawtooth", bass, bass * 0.96, 0.17, 0.095);
+      if (step % 2 === 0) {
+        this.noiseBurst("music", "lowpass", 220, 75, 1.4, 0.11, 0.11);
+      }
+      if (step % 4 === 0) {
+        const stab = step % 8 === 0 ? 329.63 : 349.23; // E4 / F4 tension
+        this.tone("music", "square", stab, stab * 0.985, 0.14, 0.048);
+      }
+      this.musicStepTimerSec = 0.217;
+      return;
+    }
+
+    if (layer === "izakaya") {
+      const spurt = state.sushi?.lastSpurtActive ?? false;
+      const party = state.sushi?.customers.some((c) => c.isPartyGuest) ?? false;
+      const upbeat = state.phase === "sushi_service";
+      const melNote = IZAKAYA_MELODY_HZ[(step + (step % 4 === 2 ? 1 : 0)) % IZAKAYA_MELODY_HZ.length]!;
+      const rest = !upbeat && step % 2 === 1;
+      if (!rest) {
+        this.tone("music", "triangle", melNote, melNote * 0.997, upbeat ? 0.28 : 0.48, upbeat ? 0.072 : 0.058);
+      }
+      if (upbeat && step % 2 === 0) {
+        const bass = IZAKAYA_BASS_HZ[Math.floor(step / 2) % IZAKAYA_BASS_HZ.length]!;
+        this.tone("music", "sine", bass, bass * 0.99, 0.26, 0.068);
+      } else if (upbeat && step % 2 === 1) {
+        // Light crisp wooden hyoshigi percussion tick
+        this.noiseBurst("music", "bandpass", 1900, 1450, 4.5, 0.038, 0.045);
+      }
+      this.musicStepTimerSec = spurt ? 0.24 : party && upbeat ? 0.29 : upbeat ? 0.34 : 0.56;
+      return;
+    }
+
+    // Surface harbor breeze cadence (pad carries primary texture)
+    this.musicStepTimerSec = 0.9;
+  }
+
   updateAmbience(state: SimState, settings: RenderSettings, dt: number): void {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(0.1, dt) : 0;
     const { master, music, sfx } = this.syncBusVolumes(settings);
+    const layer = selectMusicLayer(state);
+    if (layer !== this.currentLayer) {
+      this.currentLayer = layer;
+      this.musicStepTimerSec = Math.min(this.musicStepTimerSec, 0.14);
+    }
     if (!this.ctx || this.ctx.state !== "running") return;
 
-    const scene: AmbientScene =
-      state.phase === "dive"
-        ? "underwater"
-        : state.phase === "sushi_prep" || state.phase === "sushi_service" || state.phase === "night_summary"
-          ? "izakaya"
-          : "surface";
-
+    this.swayPhaseRad = (this.swayPhaseRad + safeDt * 0.7) % (Math.PI * 2);
+    const sway = Math.sin(this.swayPhaseRad);
     const now = this.ctx.currentTime;
+
     if (this.padOscA && this.padOscB && this.padFilter && this.padGain) {
-      if (scene !== this.currentScene) {
-        this.currentScene = scene;
-      }
       if (master <= 0.005 || music <= 0.005) {
         this.padGain.gain.setTargetAtTime(0.0001, now, 0.08);
-      } else if (scene === "underwater") {
-        const depthFrac = state.dive ? clamp01(state.dive.depthMeters / Math.max(1, state.dive.worldMaxDepthMeters)) : 0;
+      } else if (layer === "shallows") {
+        const shallowFrac = state.dive ? clamp01(state.dive.depthMeters / DEPTHS_THRESHOLD_METERS) : 0;
         this.padOscA.type = "sine";
         this.padOscB.type = "triangle";
-        this.padOscA.frequency.setTargetAtTime(65.41 - depthFrac * 10, now, 0.25);
-        this.padOscB.frequency.setTargetAtTime(98.0 - depthFrac * 14, now, 0.25);
-        this.padFilter.frequency.setTargetAtTime(420 - depthFrac * 240, now, 0.25);
-        this.padGain.gain.setTargetAtTime(state.paused ? 0.04 : 0.11, now, 0.15);
-      } else if (scene === "izakaya") {
+        this.padOscA.frequency.setTargetAtTime(130.81, now, 0.28); // warm C3
+        this.padOscB.frequency.setTargetAtTime(196.0, now, 0.28); // bright G3 fifth
+        this.padFilter.frequency.setTargetAtTime(590 - shallowFrac * 220 + sway * 35, now, 0.25);
+        this.padGain.gain.setTargetAtTime(state.paused ? 0.035 : 0.095, now, 0.18);
+      } else if (layer === "depths") {
+        const depthSpan = Math.max(1, (state.dive?.worldMaxDepthMeters ?? 100) - DEPTHS_THRESHOLD_METERS);
+        const deepFrac = state.dive ? clamp01((state.dive.depthMeters - DEPTHS_THRESHOLD_METERS) / depthSpan) : 0.5;
+        this.padOscA.type = "sine";
+        this.padOscB.type = "sawtooth";
+        this.padOscA.frequency.setTargetAtTime(58.27 - deepFrac * 8, now, 0.3);
+        this.padOscB.frequency.setTargetAtTime(87.31 - deepFrac * 12, now, 0.3);
+        this.padFilter.frequency.setTargetAtTime(290 - deepFrac * 130, now, 0.3);
+        this.padGain.gain.setTargetAtTime(state.paused ? 0.035 : 0.115, now, 0.18);
+      } else if (layer === "boss") {
+        this.padOscA.type = "sawtooth";
+        this.padOscB.type = "triangle";
+        this.padOscA.frequency.setTargetAtTime(61.74, now, 0.12); // tense B1/E2 bed
+        this.padOscB.frequency.setTargetAtTime(87.31, now, 0.12); // tritone friction
+        this.padFilter.frequency.setTargetAtTime(640 + sway * 90, now, 0.12);
+        this.padGain.gain.setTargetAtTime(state.paused ? 0.035 : 0.125, now, 0.12);
+      } else if (layer === "izakaya") {
         this.padOscA.type = "triangle";
         this.padOscB.type = "sine";
         this.padOscA.frequency.setTargetAtTime(146.83, now, 0.22); // warm D3
-        this.padOscB.frequency.setTargetAtTime(220.0, now, 0.22);  // warm A3 fifth
-        this.padFilter.frequency.setTargetAtTime(state.sushi?.lastSpurtActive ? 680 : 480, now, 0.2);
-        this.padGain.gain.setTargetAtTime(state.paused ? 0.035 : 0.085, now, 0.15);
+        this.padOscB.frequency.setTargetAtTime(220.0, now, 0.22); // warm A3
+        this.padFilter.frequency.setTargetAtTime(state.sushi?.lastSpurtActive ? 740 : 520, now, 0.2);
+        this.padGain.gain.setTargetAtTime(state.paused ? 0.035 : 0.088, now, 0.15);
       } else {
         this.padOscA.type = "sine";
         this.padOscB.type = "sine";
         this.padOscA.frequency.setTargetAtTime(110.0, now, 0.3);
         this.padOscB.frequency.setTargetAtTime(164.81, now, 0.3);
-        this.padFilter.frequency.setTargetAtTime(360, now, 0.3);
+        this.padFilter.frequency.setTargetAtTime(360 + sway * 55, now, 0.3);
         this.padGain.gain.setTargetAtTime(0.055, now, 0.2);
       }
     }
 
     if (master <= 0.005 || state.paused) return;
 
-    // Detect Crimson Saw Shark telegraph transition for tension sting
+    // Shark lunge telegraph warning sting
     const sharkWarningNow =
       state.phase === "dive" &&
       state.dive !== null &&
-      state.dive.creatures.some((c) => c.speciesId === "crimson_saw_shark" && c.aiState === "telegraph");
+      state.dive.creatures.some(
+        (c) => (c.speciesId === "crimson_saw_shark" || c.behavior === "boss") && c.aiState === "telegraph",
+      );
     if (sharkWarningNow && !this.sharkTelegraphActive && sfx > 0.005) {
       this.playSharkWarningSting();
     }
     this.sharkTelegraphActive = sharkWarningNow;
 
-    // Gentle ambient underwater bubble pop flecks
-    if (scene === "underwater" && music > 0.01) {
-      this.bubbleTimerSec -= safeDt;
-      if (this.bubbleTimerSec <= 0) {
-        this.bubbleTimerSec = 1.05 + this.nextRand() * 1.4;
-        const base = 340 + this.nextRand() * 340;
-        this.tone("music", "sine", base, base * 1.9, 0.08, 0.055);
+    // Advance depth-adaptive procedural music stem sequencer
+    if (music > 0.01 && layer !== "surface") {
+      this.musicStepTimerSec -= safeDt;
+      if (this.musicStepTimerSec <= 0) {
+        this.stepMusicSequencer(layer, state);
       }
     }
 
-    // Warm lantern-lit izakaya ambient wind-chime / koto pluck motif
-    if (scene === "izakaya" && music > 0.01) {
-      this.chimeTimerSec -= safeDt;
-      if (this.chimeTimerSec <= 0) {
-        const spurt = state.sushi?.lastSpurtActive ?? false;
-        this.chimeTimerSec = (spurt ? 0.62 : 1.18) + this.nextRand() * (spurt ? 0.42 : 0.9);
-        const idx = (this.chimeStep * 2 + Math.floor(this.nextRand() * 2)) % IZAKAYA_PENTATONIC_HZ.length;
-        this.chimeStep += 1;
-        const note = IZAKAYA_PENTATONIC_HZ[idx]!;
-        this.tone("music", "triangle", note, note * 0.997, 0.55, 0.075);
-        this.tone("music", "sine", note * 2, note * 1.995, 0.32, 0.028);
+    // Ambient rising underwater bubble flecks during exploration layers
+    if ((layer === "shallows" || layer === "depths") && music > 0.01) {
+      this.bubbleTimerSec -= safeDt;
+      if (this.bubbleTimerSec <= 0) {
+        this.bubbleTimerSec = (layer === "shallows" ? 1.0 : 1.55) + this.nextRand() * 1.4;
+        const base = (layer === "shallows" ? 380 : 250) + this.nextRand() * 300;
+        this.tone("music", "sine", base, base * 1.9, 0.08, 0.048);
       }
     }
 
@@ -346,7 +505,6 @@ export class SynthAudioEngine {
   private triggerCue(key: string, v: number): void {
     switch (key) {
       case "sfx_harpoon_fire":
-        // Elastic band twang + quick aquatic release splash
         this.tone("triangle", 520, 128, 0.16, 0.19 * v);
         this.tone("sawtooth", 260, 96, 0.09, 0.08 * v);
         this.noiseBurst("sfx", "bandpass", 1400, 540, 2.2, 0.11, 0.1 * v, 0.01);
@@ -370,6 +528,31 @@ export class SynthAudioEngine {
       case "sfx_firearm_shot":
         this.tone("sawtooth", 340, 68, 0.12, 0.15 * v);
         this.noiseBurst("sfx", "bandpass", 1200, 320, 1.2, 0.1, 0.13 * v);
+        break;
+      case "sfx_tranq_shot":
+        this.noiseBurst("sfx", "bandpass", 1900, 780, 3.6, 0.075, 0.11 * v);
+        this.tone("sine", 620, 290, 0.08, 0.09 * v);
+        break;
+      case "sfx_net_shot":
+        this.tone("triangle", 210, 84, 0.18, 0.17 * v);
+        this.noiseBurst("sfx", "bandpass", 920, 340, 1.1, 0.2, 0.16 * v, 0.015);
+        break;
+      case "sfx_sniper_shot":
+        this.tone("sawtooth", 560, 52, 0.22, 0.21 * v);
+        this.noiseBurst("sfx", "highpass", 1600, 420, 0.9, 0.16, 0.2 * v);
+        break;
+      case "sfx_sleep_proc":
+        this.tone("sine", 880, 870, 0.18, 0.13 * v, 0);
+        this.tone("sine", 739.99, 732, 0.2, 0.12 * v, 0.11);
+        this.tone("sine", 587.33, 580, 0.28, 0.13 * v, 0.22);
+        break;
+      case "sfx_lightning_arc":
+        this.tone("square", 1480, 440, 0.08, 0.12 * v, 0);
+        this.noiseBurst("sfx", "highpass", 2800, 1200, 2.2, 0.09, 0.12 * v, 0.01);
+        break;
+      case "sfx_poison_tick":
+        this.playBubblePop(0.09 * v, 290, 0);
+        this.tone("triangle", 340, 210, 0.08, 0.07 * v, 0.02);
         break;
       case "sfx_knife_slash":
         this.tone("sine", 740, 190, 0.09, 0.13 * v);
@@ -435,7 +618,6 @@ export class SynthAudioEngine {
         this.tone("triangle", 175, 112, 0.24, 0.11 * v, 0.07);
         break;
       case "sfx_wasabi_grate":
-        // Crisp dry rasp simulating sharkskin grating fresh wasabi rhizome
         this.noiseBurst("sfx", "bandpass", 2400, 3600, 2.8, 0.085, 0.17 * v, 0);
         this.tone("triangle", 310, 420, 0.05, 0.055 * v, 0);
         break;
@@ -456,7 +638,6 @@ export class SynthAudioEngine {
         this.tone("sine", 210, 118, 0.22, 0.1 * v, 0);
         break;
       case "sfx_rank_up":
-        // End-of-night cash-register drawer snap + golden ka-ching fanfare
         this.noiseBurst("sfx", "bandpass", 1900, 2800, 3.0, 0.06, 0.16 * v, 0);
         this.tone("sine", 1318.51, 1318.51, 0.14, 0.16 * v, 0.045);
         this.tone("sine", 1975.53, 1975.53, 0.34, 0.17 * v, 0.11);
@@ -528,7 +709,7 @@ export class SynthAudioEngine {
     const ctx = this.ctx;
     const dest = bus === "music" ? this.musicGain : this.sfxGain;
     if (!ctx || !dest || gainPeak <= 0.001) return;
-    const release = this.reserveVoice();
+    const release = this.reserveVoice(bus);
     if (!release) return;
 
     const now = ctx.currentTime + delaySec;
@@ -575,5 +756,6 @@ export class SynthAudioEngine {
     this.ctx = null;
     this.unlocked = false;
     this.activeVoices = 0;
+    this.currentLayer = "none";
   }
 }

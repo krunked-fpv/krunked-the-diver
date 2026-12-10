@@ -9,17 +9,37 @@ import {
   type DiveState,
   type DiveSummary,
   type GearUpgradeKey,
+  type HarpoonTipKind,
+  type MetaState,
   type SimEvent,
   type SimState,
   type SpeciesDiscoveryRecord,
+  type StaffAssignment,
+  type StaffRosterEntry,
   type TimeOfDay,
   type WeatherKind,
 } from "../contracts/index.js";
 import {
+  EQUIPPED_TIP_KEY,
+  MAX_HALL_STAFF,
+  MAX_KITCHEN_STAFF,
+  RECRUIT_AD_TIERS,
+  SUSHI_STAFF_CATALOG,
   TUNING,
   computeLootGoldValue,
+  encodeHarpoonTip,
+  getBlueprintCount,
+  getHarpoonTipLevel,
   getNextGearTier,
+  getNextHarpoonTipTierSpec,
+  getNextWeaponTierSpec,
+  getOwnedWeaponTier,
   getSpeciesById,
+  getStaffById,
+  getStaffTrainCostGold,
+  getWeaponById,
+  harpoonTipKey,
+  weaponTierKey,
 } from "../data/index.js";
 import { DeterministicRng, quantize } from "./prng.js";
 
@@ -253,5 +273,329 @@ export function advanceToNextDay(
     dive: null,
     sushi: null,
     meta: state.meta,
+  };
+}
+
+/** Purchase a weapon blueprint fragment inside the Boat Workshop. */
+export function applyBuyWeaponBlueprint(
+  meta: MetaState,
+  weaponId: string,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  const def = getWeaponById(weaponId);
+  if (!def || !def.craftable || def.blueprintCostGold <= 0) return null;
+  if (meta.gold < def.blueprintCostGold) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const cur = getBlueprintCount(meta.gear, weaponId);
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_pickup", gain: 0.85 });
+  return {
+    ...meta,
+    gold: meta.gold - def.blueprintCostGold,
+    gear: {
+      ...meta.gear,
+      weaponBlueprints: {
+        ...meta.gear.weaponBlueprints,
+        [weaponId]: cur + 1,
+      },
+    },
+  };
+}
+
+/** Craft a Boat Workshop weapon once required blueprint count and gold are available. */
+export function applyCraftWeapon(
+  meta: MetaState,
+  weaponId: string,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  const def = getWeaponById(weaponId);
+  if (!def || !def.craftable) return null;
+  if (meta.gear.ownedFirearmIds.includes(weaponId)) return meta;
+  const bpCount = getBlueprintCount(meta.gear, weaponId);
+  if (bpCount < def.blueprintsRequired || meta.gold < def.craftCostGold) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const nextBlueprints: Record<string, number> = {
+    ...meta.gear.weaponBlueprints,
+    [weaponTierKey(weaponId)]: 1,
+  };
+  const remainingBp = bpCount - def.blueprintsRequired;
+  if (remainingBp > 0) nextBlueprints[weaponId] = remainingBp;
+  else delete nextBlueprints[weaponId];
+
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_upgrade_buy", gain: 0.95 });
+  return {
+    ...meta,
+    gold: meta.gold - def.craftCostGold,
+    gear: {
+      ...meta.gear,
+      ownedFirearmIds: [...meta.gear.ownedFirearmIds, weaponId],
+      equippedFirearmId: weaponId,
+      weaponBlueprints: nextBlueprints,
+    },
+  };
+}
+
+/** Upgrade an owned firearm to its next elemental/power tier. */
+export function applyUpgradeWeapon(
+  meta: MetaState,
+  weaponId: string,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  const def = getWeaponById(weaponId);
+  if (!def) return null;
+  const curTier = getOwnedWeaponTier(meta.gear, weaponId);
+  const nextSpec = getNextWeaponTierSpec(meta.gear, weaponId);
+  if (curTier <= 0 || !nextSpec) return meta;
+  const bpCount = getBlueprintCount(meta.gear, weaponId);
+  if (meta.gold < nextSpec.upgradeCostGold || bpCount < nextSpec.upgradeBlueprints) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const nextBlueprints: Record<string, number> = {
+    ...meta.gear.weaponBlueprints,
+    [weaponTierKey(weaponId)]: nextSpec.tier,
+  };
+  if (nextSpec.upgradeBlueprints > 0) {
+    const rem = bpCount - nextSpec.upgradeBlueprints;
+    if (rem > 0) nextBlueprints[weaponId] = rem;
+    else delete nextBlueprints[weaponId];
+  }
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_upgrade_buy", gain: 0.95 });
+  return {
+    ...meta,
+    gold: meta.gold - nextSpec.upgradeCostGold,
+    gear: {
+      ...meta.gear,
+      weaponBlueprints: nextBlueprints,
+    },
+  };
+}
+
+/** Craft or upgrade a Poison / Lightning elemental harpoon tip and equip it immediately. */
+export function applyCraftHarpoonTip(
+  meta: MetaState,
+  tip: Extract<HarpoonTipKind, "shock" | "poison">,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  const nextSpec = getNextHarpoonTipTierSpec(meta.gear, tip);
+  if (!nextSpec) return meta;
+  if (meta.gold < nextSpec.costGold) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_upgrade_buy", gain: 0.95 });
+  return {
+    ...meta,
+    gold: meta.gold - nextSpec.costGold,
+    gear: {
+      ...meta.gear,
+      weaponBlueprints: {
+        ...meta.gear.weaponBlueprints,
+        [harpoonTipKey(tip)]: nextSpec.tier,
+        [EQUIPPED_TIP_KEY]: encodeHarpoonTip(tip),
+      },
+    },
+  };
+}
+
+/** Equip steel or any unlocked elemental harpoon tip for future dives. */
+export function applyEquipHarpoonTip(
+  meta: MetaState,
+  tip: HarpoonTipKind,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  if (tip !== "steel" && tip !== "shock" && tip !== "poison") return null;
+  if (tip !== "steel" && getHarpoonTipLevel(meta.gear, tip) <= 0) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+    return meta;
+  }
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.7 });
+  return {
+    ...meta,
+    gear: {
+      ...meta.gear,
+      weaponBlueprints: {
+        ...meta.gear.weaponBlueprints,
+        [EQUIPPED_TIP_KEY]: encodeHarpoonTip(tip),
+      },
+    },
+  };
+}
+
+/**
+ * Resolve either a standard `equip_firearm` request or a namespaced Boat Workshop
+ * directive (`buy_bp:`, `craft:`, `upgrade:`, `craft_tip:`, `equip_tip:`).
+ */
+export function applyWorkshopFirearmCommand(
+  meta: MetaState,
+  weaponId: string | null,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  if (weaponId === null) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.55 });
+    return { ...meta, gear: { ...meta.gear, equippedFirearmId: null } };
+  }
+  if (weaponId.startsWith("buy_bp:")) {
+    return applyBuyWeaponBlueprint(meta, weaponId.slice(7), nextTick, events);
+  }
+  if (weaponId.startsWith("craft:")) {
+    return applyCraftWeapon(meta, weaponId.slice(6), nextTick, events);
+  }
+  if (weaponId.startsWith("upgrade:")) {
+    return applyUpgradeWeapon(meta, weaponId.slice(8), nextTick, events);
+  }
+  if (weaponId.startsWith("craft_tip:")) {
+    const tip = weaponId.slice(10);
+    if (tip !== "shock" && tip !== "poison") return null;
+    return applyCraftHarpoonTip(meta, tip, nextTick, events);
+  }
+  if (weaponId.startsWith("equip_tip:")) {
+    const tip = weaponId.slice(10) as HarpoonTipKind;
+    return applyEquipHarpoonTip(meta, tip, nextTick, events);
+  }
+  if (weaponId === "reef_dart_rifle" || meta.gear.ownedFirearmIds.includes(weaponId)) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.65 });
+    return {
+      ...meta,
+      gear: {
+        ...meta.gear,
+        equippedFirearmId: weaponId === "reef_dart_rifle" ? null : weaponId,
+      },
+    };
+  }
+  return null;
+}
+
+/** Deterministically run a staff recruitment ad tier to highlight up to 3 unhired candidates. */
+export function applyRecruitStaff(
+  meta: MetaState,
+  tier: 0 | 1 | 2,
+  rngState: number,
+  nextTick: number,
+  events: SimEvent[],
+): { meta: MetaState; rngState: number } {
+  const ad = RECRUIT_AD_TIERS.find((t) => t.tier === tier) ?? RECRUIT_AD_TIERS[0]!;
+  const owned = new Set(meta.staff.map((s) => s.staffId));
+  const pool = SUSHI_STAFF_CATALOG.filter((s) => !owned.has(s.id) && s.tier <= ad.maxStaffTier);
+  if (pool.length === 0 || meta.gold < ad.costGold) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return { meta, rngState };
+  }
+  const rng = new DeterministicRng(rngState);
+  const shuffled = [...pool];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = rng.nextInt(0, i);
+    const tmp = shuffled[i]!;
+    shuffled[i] = shuffled[j]!;
+    shuffled[j] = tmp;
+  }
+  const picked = shuffled.slice(0, 3).map((s) => s.id);
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.85 });
+  return {
+    meta: {
+      ...meta,
+      gold: meta.gold - ad.costGold,
+      recruitCandidates: picked,
+    },
+    rngState: rng.getState(),
+  };
+}
+
+/** Hire a sushi bar staff member and auto-assign to their preferred role if a slot is free. */
+export function applyHireStaff(
+  meta: MetaState,
+  staffId: string,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState {
+  const def = getStaffById(staffId);
+  if (!def) return meta;
+  if (meta.staff.some((s) => s.staffId === staffId)) return meta;
+  if (meta.gold < def.hireCostGold) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const roleCount = meta.staff.filter((s) => s.assignment === def.preferredRole).length;
+  const cap = def.preferredRole === "hall" ? MAX_HALL_STAFF : MAX_KITCHEN_STAFF;
+  const assignment: StaffAssignment = roleCount < cap ? def.preferredRole : "unassigned";
+  const nextEntry: StaffRosterEntry = {
+    staffId: def.id,
+    level: 1,
+    assignment,
+    dispatchDaysRemaining: 0,
+  };
+  events.push({ type: "staff_updated", tick: nextTick, staffId: def.id, action: "hired", level: 1 });
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_upgrade_buy", gain: 0.9 });
+  return {
+    ...meta,
+    gold: meta.gold - def.hireCostGold,
+    staff: [...meta.staff, nextEntry],
+    recruitCandidates: meta.recruitCandidates.filter((id) => id !== def.id),
+  };
+}
+
+/** Train an owned staff member +1 level to boost movement, prep speed, and tea-pour precision. */
+export function applyTrainStaff(
+  meta: MetaState,
+  staffId: string,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState {
+  const def = getStaffById(staffId);
+  const existing = meta.staff.find((s) => s.staffId === staffId);
+  if (!def || !existing) return meta;
+  const cost = getStaffTrainCostGold(def, existing.level);
+  if (cost === null || meta.gold < cost) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const nextLevel = existing.level + 1;
+  events.push({ type: "staff_updated", tick: nextTick, staffId: def.id, action: "trained", level: nextLevel });
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_upgrade_buy", gain: 0.85 });
+  return {
+    ...meta,
+    gold: meta.gold - cost,
+    staff: meta.staff.map((s) => (s.staffId === staffId ? { ...s, level: nextLevel } : s)),
+  };
+}
+
+/** Reassign an owned staff member between Hall, Kitchen, and Unassigned (enforcing slot caps). */
+export function applyAssignStaff(
+  meta: MetaState,
+  staffId: string,
+  assignment: StaffAssignment,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState {
+  const existing = meta.staff.find((s) => s.staffId === staffId);
+  if (!existing || existing.assignment === assignment) return meta;
+  if (assignment === "hall" || assignment === "kitchen") {
+    const cap = assignment === "hall" ? MAX_HALL_STAFF : MAX_KITCHEN_STAFF;
+    const occupied = meta.staff.filter((s) => s.staffId !== staffId && s.assignment === assignment).length;
+    if (occupied >= cap) {
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+      return meta;
+    }
+  }
+  events.push({
+    type: "staff_updated",
+    tick: nextTick,
+    staffId,
+    action: "assigned",
+    level: existing.level,
+  });
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.6 });
+  return {
+    ...meta,
+    staff: meta.staff.map((s) => (s.staffId === staffId ? { ...s, assignment } : s)),
   };
 }

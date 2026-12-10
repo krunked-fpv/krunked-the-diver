@@ -38,6 +38,16 @@ import {
 } from "../data/index.js";
 import { isGoldLootItem, settleDiveExtraction } from "./meta.js";
 import { DeterministicRng, clamp, quantize } from "./prng.js";
+import {
+  applyHarpoonTipOnHit,
+  collectSubduedCreaturesNearDiver,
+  createFirearmProjectile,
+  getHarpoonQteDrainScale,
+  getHarpoonTipBonusDamage,
+  resolveSpecialProjectileHit,
+  stepCreatureVenomDot,
+  triggerNetBurst,
+} from "./weapons.js";
 import { getShallowsObstacles, pointHitsObstacle, type ReefObstacle } from "./worldGen.js";
 
 const SLOT_ORDER: readonly WeaponSlot[] = ["harpoon", "firearm", "knife"];
@@ -451,7 +461,7 @@ export function stepDive(
     const dirY = Math.sin(diver.aimAngleRad);
     const dmgMult = 1 + chargeRatio * (TUNING.harpoon.maxChargeDamageMult - 1);
     const rngMult = 1 + chargeRatio * (TUNING.harpoon.maxChargeRangeMult - 1);
-    const shockBonus = harpoon.tip === "shock" ? TUNING.harpoon.shockDamageBonus : 0;
+    const tipBonus = getHarpoonTipBonusDamage(harpoon.tip, state.meta.gear);
     harpoon.phase = "extending";
     harpoon.dirX = dirX;
     harpoon.dirY = dirY;
@@ -459,7 +469,7 @@ export function stepDive(
     harpoon.tipX = diver.x + dirX * harpoon.lengthUnits;
     harpoon.tipY = diver.y + dirY * harpoon.lengthUnits;
     harpoon.maxRangeUnits = stats.harpoonRangeUnits * rngMult;
-    harpoon.damage = Math.round(stats.harpoonDamage * dmgMult) + shockBonus;
+    harpoon.damage = Math.round(stats.harpoonDamage * dmgMult) + tipBonus;
     harpoon.hookedCreatureId = null;
     harpoon.phaseTimerSec = 0;
     harpoon.struggle = null;
@@ -520,10 +530,19 @@ export function stepDive(
         const dist = Math.hypot(harpoon.tipX - c.x, harpoon.tipY - c.y);
         if (dist <= c.radius + TUNING.harpoon.hitRadius) {
           const spec = getSpeciesById(c.speciesId);
-          c.hp = Math.max(0, c.hp - harpoon.damage);
-          if (harpoon.tip === "shock") {
-            c.shockTicks = TUNING.harpoon.shockStunTicks;
+          if ((c.aiState === "sleeping" || c.aiState === "netted") && !spec?.isApexPredator) {
+            // Subdued fish reel straight in at guaranteed 3-star quality with zero struggle
+            c.potentialStar = 3;
+            c.aiState = "hooked";
+            harpoon.hookedCreatureId = c.id;
+            harpoon.phase = "reeling";
+            harpoon.phaseTimerSec = 0;
+            events.push({ type: "harpoon_hit", tick: nextTick, creatureId: c.id, damage: 0, hooked: true });
+            events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_reel" });
+            break;
           }
+          c.hp = Math.max(0, c.hp - harpoon.damage);
+          applyHarpoonTipOnHit(harpoon.tip, state.meta.gear, c, creatures, nextTick, events, defeatCreatureByDamage);
           alertNearbyPassiveFish(creatures, c.x, c.y, TUNING.combat.creatureAlertRadius);
 
           if (spec?.isApexPredator) {
@@ -592,7 +611,7 @@ export function stepDive(
       if (harpoon.phaseTimerSec <= 0) {
         const spec = getSpeciesById(target.speciesId);
         const baseDrain = spec?.qteDrainPerSec ?? 22;
-        const drain = target.shockTicks > 0 ? baseDrain * TUNING.harpoon.shockDrainScale : baseDrain;
+        const drain = baseDrain * getHarpoonQteDrainScale(harpoon.tip, target.shockTicks, target.stunTicks, state.meta.gear);
         harpoon.phase = "struggle";
         harpoon.struggle = {
           kind: spec?.qteKind ?? "tap",
@@ -838,30 +857,24 @@ export function stepDive(
         firearm.cooldownTicks = fDef.cooldownTicks;
         const dirX = Math.cos(diver.aimAngleRad);
         const dirY = Math.sin(diver.aimAngleRad);
-        const dmg = fDef.damage + (firearm.tier - 1) * fDef.tierBonusDamage;
-        projectiles.push({
-          id: nextEntityId++,
-          owner: "diver",
-          kind: "dart",
-          x: quantize(diver.x + dirX * 0.9),
-          y: quantize(diver.y + dirY * 0.9),
-          vx: quantize(dirX * TUNING.firearm.projectileSpeed),
-          vy: quantize(dirY * TUNING.firearm.projectileSpeed),
-          radius: TUNING.firearm.projectileRadius,
-          damage: dmg,
-          remainingTicks: TUNING.firearm.projectileLifeTicks,
-          pierceLeft: 0,
-          statusKind: "none",
-          statusValue: 0,
-        });
+        const launched = createFirearmProjectile(
+          nextEntityId++,
+          firearm.weaponId,
+          firearm.tier,
+          diver.x,
+          diver.y,
+          dirX,
+          dirY,
+        );
+        projectiles.push(launched.projectile);
         events.push({
           type: "firearm_fired",
           tick: nextTick,
           weaponId: firearm.weaponId,
           remainingMag: firearm.ammoInMag,
         });
-        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_firearm_shot" });
-        alertNearbyPassiveFish(creatures, diver.x, diver.y, TUNING.combat.creatureAlertRadius * 1.4);
+        events.push({ type: "sfx_cue", tick: nextTick, key: launched.fireSfxKey });
+        alertNearbyPassiveFish(creatures, diver.x, diver.y, TUNING.combat.creatureAlertRadius * launched.alertMultiplier);
         if (firearm.ammoInMag === 0 && firearm.reserveAmmo > 0) {
           firearm.reloadTicks = fDef.reloadTicks;
         }
@@ -878,7 +891,12 @@ export function stepDive(
   for (let i = 0; i < projectiles.length; i++) {
     const p = projectiles[i]!;
     p.remainingTicks -= 1;
-    if (p.remainingTicks <= 0) continue;
+    if (p.remainingTicks <= 0) {
+      if (p.owner === "diver" && p.statusKind === "net") {
+        triggerNetBurst(p, creatures, nextTick, events);
+      }
+      continue;
+    }
     p.x += p.vx * dt;
     p.y += p.vy * dt;
     if (
@@ -896,6 +914,23 @@ export function stepDive(
         const c = creatures[j]!;
         if (c.aiState === "dead" || c.aiState === "carvable") continue;
         if (Math.hypot(p.x - c.x, p.y - c.y) <= c.radius + p.radius) {
+          const special = resolveSpecialProjectileHit(
+            p,
+            c,
+            creatures,
+            TUNING.combat.creatureFleeDurationTicks,
+            nextTick,
+            events,
+            defeatCreatureByDamage,
+          );
+          if (special !== null) {
+            hitstopTicks = Math.max(hitstopTicks, special.hitstop);
+            if (special.consumed) {
+              consumed = true;
+              break;
+            }
+            continue;
+          }
           c.hp = Math.max(0, c.hp - p.damage);
           c.potentialStar = degradeStar(c.potentialStar, 2);
           hitstopTicks = Math.max(hitstopTicks, TUNING.firearm.hitstopTicks);
@@ -924,12 +959,29 @@ export function stepDive(
     }
   }
 
+  // 7b. Proximity interact live-capture for tranquilized or netted fauna (guaranteed 3★)
+  if (input.interactPressed && !isStruggling) {
+    collectSubduedCreaturesNearDiver(diver.x, diver.y, TUNING.world.pickupCollectRadius, creatures, captureCreature);
+  }
+
   // 8. Creature AI & predator telegraph / charge / contact damage
   for (let i = 0; i < creatures.length; i++) {
     const c = creatures[i]!;
     if (c.aiState === "dead") continue;
     if (c.shockTicks > 0) c.shockTicks -= 1;
     if (c.stunTicks > 0) c.stunTicks -= 1;
+    if (stepCreatureVenomDot(c, state.meta.gear, nextTick, events, defeatCreatureByDamage)) continue;
+    if (c.aiState === "sleeping" || c.aiState === "netted") {
+      c.vx = approachZero(c.vx, 9.0, dt);
+      c.vy = approachZero(c.vy, 9.0, dt);
+      c.stateTicks -= 1;
+      if (c.stateTicks <= 0) {
+        c.aiState = "patrol";
+        c.sleepGauge = 0;
+        c.stateTicks = 0;
+      }
+      continue;
+    }
 
     if (c.aiState === "carvable") {
       // Allow proximity interact to carve defeated Crimson Saw Shark easily

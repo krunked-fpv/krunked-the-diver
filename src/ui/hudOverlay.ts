@@ -19,18 +19,49 @@ import {
 } from "../contracts/index.js";
 import type { PackLoadReport } from "../assets/packLoader.js";
 import {
+  COOKSTA_RANK_PERKS,
   GEAR_UPGRADE_TRACKS,
+  HARPOON_TIP_DEFS,
+  MAX_HALL_STAFF,
+  MAX_KITCHEN_STAFF,
+  RECRUIT_AD_TIERS,
   SHALLOWS_SPECIES,
+  SPECIAL_EVENT_NIGHTS,
   SUSHI_RECIPES,
+  SUSHI_STAFF_CATALOG,
   TUNING,
+  WORKSHOP_CMD,
+  WORKSHOP_WEAPONS,
+  computeKitchenCookSpeedMultiplier,
   computeLootGoldValue,
+  computeReputationRank,
+  computeTotalActiveStaffWages,
+  getBlueprintCount,
+  getCookstaRankPerk,
+  getEffectiveMenuRecipePrice,
+  getEquippedHarpoonTip,
   getFirearmById,
   getGearTier,
+  getHallStaffStats,
+  getHarpoonTipLevel,
+  getHarpoonTipTierSpec,
+  getNextCookstaRankPerk,
   getNextGearTier,
+  getNextHarpoonTipTierSpec,
+  getNextWeaponTierSpec,
+  getOwnedWeaponTier,
+  getRankIndex,
   getRecipeById,
+  getRecipeEnhanceFilletCost,
   getRecipePrice,
   getRecipeTaste,
+  getSpecialEventNight,
   getSpeciesById,
+  getStaffById,
+  getStaffCookSpeedBonus,
+  getStaffDailyWage,
+  getStaffTrainCostGold,
+  getWeaponTierSpec,
 } from "../data/index.js";
 import {
   buildRecommendedMenuPlan,
@@ -45,6 +76,8 @@ export interface HudCallbacks {
   onCommand(cmd: MenuCommand): void;
   onUpdateSettings(partial: Partial<RenderSettings>): void;
   onSelectAssetPack(mode: AssetPackMode): void;
+  onLoadCustomPack(): void;
+  onClearCustomPack(): void;
   onTogglePause(): void;
   onReturnToTitle(): void;
   onDebugWarp(phase: GamePhase): void;
@@ -90,7 +123,8 @@ export class HudOverlay {
   private readonly callbacks: HudCallbacks;
   private readonly devMode: boolean;
 
-  private boatTab: "upgrades" | "ledger" = "upgrades";
+  private boatTab: "upgrades" | "workshop" | "ledger" = "upgrades";
+  private sushiTab: "menu" | "staff" | "cooksta" = "menu";
   private debugOpen = false;
   private godO2Enabled = false;
   private hasExistingSave = false;
@@ -256,6 +290,15 @@ export class HudOverlay {
         this.pushToast("LAST SPURT — Final orders!", 2600);
       } else if (ev.type === "customer_left" && !ev.satisfied) {
         this.pushToast("Guest left impatiently! Combo dropped.", 2200);
+      } else if (ev.type === "recipe_updated") {
+        const name = getRecipeById(ev.recipeId)?.shortName ?? capitalize(ev.recipeId);
+        this.pushToast(`Enhanced ${name} to Lv.${ev.newLevel}!`, 2300);
+      } else if (ev.type === "staff_updated") {
+        const staffName = getStaffById(ev.staffId)?.name ?? ev.staffId;
+        const verb = ev.action === "hired" ? "joined Tide Lantern!" : ev.action === "trained" ? `trained to Lv.${ev.level}!` : "reassigned.";
+        this.pushToast(`Staff: ${staffName} ${verb}`, 2200);
+      } else if (ev.type === "reputation_ranked_up") {
+        this.pushToast(`Cooksta Rank Up! ${capitalize(ev.from)} → ${capitalize(ev.to)}!`, 3200);
       }
     }
   }
@@ -421,10 +464,79 @@ export class HudOverlay {
         this.boatTab = "upgrades";
         this.lastSignature = "";
         break;
+      case "tab_workshop":
+        this.boatTab = "workshop";
+        this.lastSignature = "";
+        break;
       case "tab_ledger":
         this.boatTab = "ledger";
         this.lastSignature = "";
         break;
+      case "sushi_tab": {
+        const tab = btn.dataset["tab"];
+        if (tab === "menu" || tab === "staff" || tab === "cooksta") {
+          this.sushiTab = tab;
+          this.lastSignature = "";
+        }
+        break;
+      }
+      case "workshop_cmd": {
+        const cmd = btn.dataset["cmd"];
+        if (cmd) {
+          this.callbacks.onCommand({ type: "equip_firearm", weaponId: cmd });
+        }
+        break;
+      }
+      case "enhance_recipe": {
+        const recipeId = btn.dataset["recipe"];
+        if (recipeId) {
+          this.callbacks.onCommand({ type: "enhance_recipe", recipeId });
+        }
+        break;
+      }
+      case "recruit_staff": {
+        const tier = Number(btn.dataset["tier"] ?? "0");
+        if (tier === 0 || tier === 1 || tier === 2) {
+          this.callbacks.onCommand({ type: "recruit_staff", tier });
+        }
+        break;
+      }
+      case "hire_staff": {
+        const staffId = btn.dataset["staff"];
+        if (staffId) {
+          this.callbacks.onCommand({ type: "hire_staff", staffId });
+        }
+        break;
+      }
+      case "train_staff": {
+        const staffId = btn.dataset["staff"];
+        if (staffId) {
+          this.callbacks.onCommand({ type: "train_staff", staffId });
+        }
+        break;
+      }
+      case "assign_staff": {
+        const staffId = btn.dataset["staff"];
+        const role = btn.dataset["role"];
+        if (staffId && (role === "hall" || role === "kitchen" || role === "unassigned")) {
+          this.callbacks.onCommand({ type: "assign_staff", staffId, assignment: role });
+        }
+        break;
+      }
+      case "claim_rank_up":
+        this.callbacks.onCommand({ type: "claim_rank_up" });
+        break;
+      case "load_custom_pack":
+        this.callbacks.onLoadCustomPack();
+        break;
+      case "clear_custom_pack":
+        this.callbacks.onClearCustomPack();
+        break;
+      case "toggle_asset_pack": {
+        const nextMode: AssetPackMode = (this.latestSettings?.assetPack ?? "builtin") === "custom" ? "builtin" : "custom";
+        this.callbacks.onSelectAssetPack(nextMode);
+        break;
+      }
       case "buy_gear": {
         const key = btn.dataset["key"];
         if (
@@ -635,6 +747,9 @@ export class HudOverlay {
               su.tablesCleaned,
               su.customersWalkedOut,
               su.passPlates.length,
+              su.seats.length,
+              su.hallStaff.map((m) => `${m.staffId}:${m.task}`).join(","),
+              su.kitchenStaff.map((m) => `${m.staffId}:${m.task}`).join(","),
               su.customers.filter((c) => c.state === "waiting_drink").length,
               su.cookingSlots.map((c) => `${c.recipeId ?? ""}:${c.progressSec >= c.durationSec && c.durationSec > 0 ? 1 : 0}`).join(";"),
               su.activeQte
@@ -666,7 +781,11 @@ export class HudOverlay {
                 .map(([k, v]) => `${k}:${v.caughtCount}:${v.bestStar}`)
                 .join(","),
               `${state.meta.gear.o2TankLevel}:${state.meta.gear.divingSuitLevel}:${state.meta.gear.cargoBoxLevel}:${state.meta.gear.harpoonLevel}:${state.meta.gear.knifeLevel}:${state.meta.gear.salvageDroneLevel}`,
-              `${state.meta.reputation.rank}:${state.meta.reputation.likes}`,
+              `${state.meta.gear.equippedFirearmId ?? ""}:${state.meta.gear.ownedFirearmIds.join(",")}:${Object.entries(state.meta.gear.weaponBlueprints).map(([k, v]) => `${k}=${v}`).join(",")}`,
+              state.meta.recipes.map((r) => `${r.recipeId}:${r.level}`).join(","),
+              state.meta.staff.map((s) => `${s.staffId}:${s.level}:${s.assignment}`).join(","),
+              state.meta.recruitCandidates.join(","),
+              `${state.meta.reputation.rank}:${state.meta.reputation.likes}:${state.meta.reputation.highestDishTaste}`,
               state.meta.lastDiveSummary
                 ? `${state.meta.lastDiveSummary.day}:${state.meta.lastDiveSummary.exitReason}:${state.meta.lastDiveSummary.goldFound}:${state.meta.lastDiveSummary.securedItems.length}`
                 : "",
@@ -677,10 +796,13 @@ export class HudOverlay {
                 ? `${su.totalTicks}:${su.menu.map((m) => `${m.recipeId ?? ""}:${m.stockedServings}:${m.autoSupply ? 1 : 0}`).join(";")}`
                 : "",
               this.boatTab,
+              this.sushiTab,
               this.hasExistingSave ? 1 : 0,
               this.recoveryNotice ?? "",
               packReport.mode,
               packReport.overriddenKeys,
+              packReport.audioKeys,
+              packReport.hasCachedPack ? 1 : 0,
               packReport.statusMessage,
               settings.targetFps,
               muted ? 1 : 0,
@@ -713,8 +835,11 @@ export class HudOverlay {
               <div class="kd-row">
                 <strong>Asset Pack</strong>
                 <div class="kd-row" style="gap:6px;">
-                  <button type="button" class="kd-btn kd-btn-sm ${packReport.mode === "builtin" ? "kd-tab-active" : ""}" data-action="pack_mode" data-mode="builtin">Built-In Pixel</button>
-                  <button type="button" class="kd-btn kd-btn-sm ${packReport.mode === "custom" ? "kd-tab-active" : ""}" data-action="pack_mode" data-mode="custom">.diver-assets/</button>
+                  <button type="button" class="kd-btn kd-btn-sm kd-btn-accent" data-action="load_custom_pack">LOAD CUSTOM PACK</button>
+                  <button type="button" class="kd-btn kd-btn-sm ${packReport.mode === "custom" ? "kd-tab-active" : ""}" data-action="toggle_asset_pack">
+                    ${packReport.mode === "custom" ? "USE BUILT-IN ART" : "USE CUSTOM PACK"}
+                  </button>
+                  ${packReport.hasCachedPack ? `<button type="button" class="kd-btn kd-btn-sm" data-action="clear_custom_pack" title="Clear browser-cached custom pack">Clear</button>` : ""}
                   <button type="button" class="kd-btn kd-btn-sm" data-action="cycle_fps" data-fps="${settings.targetFps}">${settings.targetFps} FPS</button>
                 </div>
               </div>
@@ -759,7 +884,82 @@ export class HudOverlay {
                 `;
               })
               .join("")}</div>`
-          : `<div class="kd-ledger-list">${SHALLOWS_SPECIES.map((sp) => {
+          : this.boatTab === "workshop"
+            ? (() => {
+                const equippedGun = state.meta.gear.equippedFirearmId ?? "reef_dart_rifle";
+                const equippedTip = getEquippedHarpoonTip(state.meta.gear);
+                const weaponCards = WORKSHOP_WEAPONS.map((w) => {
+                  const tier = getOwnedWeaponTier(state.meta.gear, w.id);
+                  const owned = tier > 0;
+                  const bp = getBlueprintCount(state.meta.gear, w.id);
+                  const curSpec = getWeaponTierSpec(w.id, Math.max(1, tier));
+                  const nextSpec = getNextWeaponTierSpec(state.meta.gear, w.id);
+                  const isEquipped = owned && equippedGun === w.id;
+                  const canBuyBp = state.meta.gold >= w.blueprintCostGold && (owned ? nextSpec !== null : bp < w.blueprintsRequired);
+                  const canCraft = !owned && bp >= w.blueprintsRequired && state.meta.gold >= w.craftCostGold;
+                  const canUpgrade =
+                    owned &&
+                    nextSpec !== null &&
+                    state.meta.gold >= nextSpec.upgradeCostGold &&
+                    bp >= nextSpec.upgradeBlueprints;
+                  return `
+                    <div class="kd-upgrade-card">
+                      <div>
+                        <div class="kd-row">
+                          <span class="kd-upgrade-title">${escapeHtml(owned ? curSpec.label : w.name)}</span>
+                          <span class="kd-upgrade-lv">${owned ? `Lv.${tier}/3` : `${bp}/${w.blueprintsRequired} BP`}</span>
+                        </div>
+                        <div class="kd-workshop-tag">${escapeHtml(w.roleTag)}</div>
+                        <div class="kd-upgrade-stat">${escapeHtml(curSpec.summary)}</div>
+                        <div class="kd-upgrade-next">${owned ? (nextSpec ? `Next: ${escapeHtml(nextSpec.label)} (${nextSpec.upgradeCostGold}g${nextSpec.upgradeBlueprints > 0 ? ` · ${nextSpec.upgradeBlueprints} BP` : ""})` : "MAX TIER") : escapeHtml(w.description)}</div>
+                      </div>
+                      <div class="kd-row" style="gap:6px;margin-top:4px;">
+                        ${
+                          !owned
+                            ? `<button type="button" class="kd-btn kd-btn-sm" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.buyBlueprint(w.id)}" ${!canBuyBp ? "disabled" : ""}>+1 BP · ${w.blueprintCostGold}g</button>
+                               <button type="button" class="kd-btn kd-btn-sm ${canCraft ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.craftWeapon(w.id)}" ${!canCraft ? "disabled" : ""}>Craft · ${w.craftCostGold}g</button>`
+                            : `<button type="button" class="kd-btn kd-btn-sm ${isEquipped ? "kd-tab-active" : ""}" data-action="workshop_cmd" data-cmd="${w.id}" ${isEquipped ? "disabled" : ""}>${isEquipped ? "Equipped" : "Equip"}</button>
+                               ${nextSpec && bp < nextSpec.upgradeBlueprints ? `<button type="button" class="kd-btn kd-btn-sm" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.buyBlueprint(w.id)}" ${!canBuyBp ? "disabled" : ""}>+BP ${w.blueprintCostGold}g</button>` : ""}
+                               ${nextSpec ? `<button type="button" class="kd-btn kd-btn-sm ${canUpgrade ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.upgradeWeapon(w.id)}" ${!canUpgrade ? "disabled" : ""}>Up · ${nextSpec.upgradeCostGold}g</button>` : ""}`
+                        }
+                      </div>
+                    </div>
+                  `;
+                }).join("");
+
+                const tipCards = HARPOON_TIP_DEFS.map((t) => {
+                  const lv = getHarpoonTipLevel(state.meta.gear, t.tip);
+                  const unlocked = lv > 0;
+                  const curSpec = getHarpoonTipTierSpec(t.tip, Math.max(1, lv));
+                  const nextSpec = getNextHarpoonTipTierSpec(state.meta.gear, t.tip);
+                  const isEquipped = unlocked && equippedTip === t.tip;
+                  const canForge = nextSpec !== null && state.meta.gold >= nextSpec.costGold;
+                  return `
+                    <div class="kd-upgrade-card">
+                      <div>
+                        <div class="kd-row">
+                          <span class="kd-upgrade-title"><span class="kd-menu-dot" style="background:${t.accentHex};"></span>${escapeHtml(t.shortLabel)} Tip</span>
+                          <span class="kd-upgrade-lv">${unlocked ? `Lv.${lv}/${t.tiers.length}` : "Locked"}</span>
+                        </div>
+                        <div class="kd-upgrade-stat">${escapeHtml(curSpec.summary)}</div>
+                      </div>
+                      <div class="kd-row" style="gap:6px;">
+                        ${unlocked ? `<button type="button" class="kd-btn kd-btn-sm ${isEquipped ? "kd-tab-active" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.equipTip(t.tip)}" ${isEquipped ? "disabled" : ""}>${isEquipped ? "Equipped" : "Equip"}</button>` : ""}
+                        ${t.tip !== "steel" && nextSpec ? `<button type="button" class="kd-btn kd-btn-sm ${canForge ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.craftTip(t.tip)}" ${!canForge ? "disabled" : ""}>${unlocked ? "Upgrade" : "Forge"} · ${nextSpec.costGold}g</button>` : ""}
+                      </div>
+                    </div>
+                  `;
+                }).join("");
+
+                return `
+                  <div class="kd-workshop-scroll">
+                    <div class="kd-upgrade-grid">${weaponCards}</div>
+                    <div class="kd-prep-heading" style="color:#7dd3fc;margin:10px 0 6px;">Elemental Harpoon Tips</div>
+                    <div class="kd-upgrade-grid">${tipCards}</div>
+                  </div>
+                `;
+              })()
+            : `<div class="kd-ledger-list">${SHALLOWS_SPECIES.map((sp) => {
               const rec = state.meta.discoveredSpecies[sp.id];
               const fillets = state.meta.pantry[sp.id] ?? 0;
               return `
@@ -795,6 +995,7 @@ export class HudOverlay {
             <div class="kd-row" style="margin-bottom:10px;">
               <div class="kd-tabs" style="margin-bottom:0;">
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "upgrades" ? "kd-tab-active" : ""}" data-action="tab_upgrades">iDiver Upgrades</button>
+                <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "workshop" ? "kd-tab-active" : ""}" data-action="tab_workshop">Workshop (${state.meta.gear.ownedFirearmIds.length})</button>
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "ledger" ? "kd-tab-active" : ""}" data-action="tab_ledger">Catch Ledger (${Object.keys(state.meta.discoveredSpecies).length}/${SHALLOWS_SPECIES.length})</button>
               </div>
               ${
@@ -899,12 +1100,12 @@ export class HudOverlay {
           </div>
           <div class="kd-slots">
             <div class="kd-slot ${d.activeSlot === "harpoon" ? "active" : ""}">[Q] Harpoon · ${d.harpoon.tip.toUpperCase()}</div>
-            <div class="kd-slot ${d.activeSlot === "firearm" ? "active" : ""}">Rifle · ${firearmLabel}</div>
+            <div class="kd-slot ${d.activeSlot === "firearm" ? "active" : ""}">${escapeHtml(d.primaryFirearm ? getFirearmById(d.primaryFirearm.weaponId).shortName : "Rifle")} · ${firearmLabel}</div>
             <div class="kd-slot ${d.activeSlot === "knife" ? "active" : ""}">Knife [RMB]</div>
           </div>
         </div>
 
-        <div class="kd-hud-bc">${bottomHtml}</div>
+        <div class="kd-hud-bc kd-hud-bc-sushi">${bottomHtml}</div>
         ${toastHtml}
         ${pauseHtml}
         ${fpsHtml}
@@ -963,11 +1164,19 @@ export class HudOverlay {
       return;
     }
 
-    // Night Sushi Bar — Menu Prep screen
+    // Night Sushi Bar — Menu Prep, Dish Enhancement, Staff & Cooksta screen
     if (state.phase === "sushi_prep" && su) {
       const totalServings = getTotalMenuServings(su);
       const totalFillets = Object.values(state.meta.pantry).reduce((sum, qty) => sum + qty, 0);
       const durationSec = Math.round(su.totalTicks / SIM_TICK_HZ);
+      const activeEvent = getSpecialEventNight(state.day, state.meta.reputation.rank);
+      const hallCount = state.meta.staff.filter((s) => s.assignment === "hall").length;
+      const kitchenCount = state.meta.staff.filter((s) => s.assignment === "kitchen").length;
+      const activeWages = computeTotalActiveStaffWages(state.meta.staff);
+      const cookMult = computeKitchenCookSpeedMultiplier(state.meta.staff);
+      const eligibleRank = computeReputationRank(state.meta.reputation.likes, state.meta.reputation.highestDishTaste);
+      const canRankUp = getRankIndex(eligibleRank) > getRankIndex(state.meta.reputation.rank);
+
       const slotsHtml = su.menu
         .map((slot) => {
           const rec = getRecipeById(slot.recipeId);
@@ -978,14 +1187,16 @@ export class HudOverlay {
               </div>
             `;
           }
+          const lv = getRecipeLevel(state.meta, rec.id);
           const reserveFillets = state.meta.pantry[rec.speciesId] ?? 0;
           const canInc = reserveFillets >= rec.filletsPerServing;
+          const isFeatured = activeEvent?.featuredRecipeId === rec.id;
           return `
             <div class="kd-menu-slot">
               <div class="kd-menu-info">
                 <div class="kd-menu-title">
                   <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>
-                  <strong>${escapeHtml(rec.name)}</strong>
+                  <strong>${escapeHtml(rec.name)}</strong> <span style="color:#fbbf24;font-size:11px;">Lv.${lv}</span>${isFeatured ? ` <span class="kd-combo-pill">VIP</span>` : ""}
                 </div>
                 <div class="kd-menu-meta">
                   <span style="color:#fde047;">${slot.unitPriceGold}g</span> · Taste ${slot.tasteValue} · Reserve ${reserveFillets} fillet${reserveFillets === 1 ? "" : "s"}
@@ -1005,7 +1216,10 @@ export class HudOverlay {
         .join("");
 
       const stockedRecipes = SUSHI_RECIPES.filter(
-        (r) => (state.meta.pantry[r.speciesId] ?? 0) > 0 || su.menu.some((m) => m.recipeId === r.id),
+        (r) =>
+          (state.meta.pantry[r.speciesId] ?? 0) > 0 ||
+          su.menu.some((m) => m.recipeId === r.id) ||
+          getRecipeLevel(state.meta, r.id) > 1,
       ).sort((a, b) => b.basePriceGold - a.basePriceGold);
 
       const pantryHtml =
@@ -1014,29 +1228,168 @@ export class HudOverlay {
               .map((rec) => {
                 const fillets = state.meta.pantry[rec.speciesId] ?? 0;
                 const lv = getRecipeLevel(state.meta, rec.id);
-                const price = getRecipePrice(rec, lv);
+                const price = getEffectiveMenuRecipePrice(rec, lv, activeEvent);
                 const taste = getRecipeTaste(rec, lv);
+                const nextPrice = getRecipePrice(rec, lv + 1);
+                const nextTaste = getRecipeTaste(rec, lv + 1);
+                const enhanceCost = getRecipeEnhanceFilletCost(rec, lv);
                 const canAdd = fillets >= rec.filletsPerServing;
+                const canEnhance = enhanceCost !== null && fillets >= enhanceCost;
                 return `
                   <div class="kd-pantry-card">
                     <div class="kd-row">
                       <span style="font-weight:800;font-size:12px;">
-                        <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>${escapeHtml(rec.name)}
+                        <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>${escapeHtml(rec.shortName)} <span style="color:#fbbf24;">Lv.${lv}</span>
                       </span>
                       <span style="color:#fde047;font-weight:800;font-size:12px;">${price}g</span>
                     </div>
-                    <div class="kd-row" style="font-size:11px;color:#d6d3d1;margin-top:4px;">
-                      <span>Taste ${taste} · ${rec.cookDurationSec.toFixed(1)}s · ${rec.filletsPerServing} fillet</span>
+                    <div class="kd-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
+                      <span>Taste ${taste} · ${rec.filletsPerServing}f/dish</span>
                       <span>Stock: <strong>${fillets}</strong></span>
                     </div>
-                    <button type="button" class="kd-btn kd-btn-sm kd-btn-warm" style="width:100%;margin-top:6px;" data-action="menu_add_recipe" data-recipe="${rec.id}" ${!canAdd ? "disabled" : ""}>
-                      ${canAdd ? "+ Add Serving" : "In Menu / Empty"}
-                    </button>
+                    ${enhanceCost !== null ? `<div style="font-size:10px;color:#86efac;margin-top:2px;">Lv.${lv + 1}: ${nextPrice}g · Taste ${nextTaste}</div>` : `<div style="font-size:10px;color:#fde047;margin-top:2px;">MAX LEVEL</div>`}
+                    <div class="kd-row" style="gap:4px;margin-top:6px;">
+                      <button type="button" class="kd-btn kd-btn-sm kd-btn-warm" style="flex:1;" data-action="menu_add_recipe" data-recipe="${rec.id}" ${!canAdd ? "disabled" : ""}>+ Serve</button>
+                      ${enhanceCost !== null ? `<button type="button" class="kd-btn kd-btn-sm ${canEnhance ? "kd-auto-on" : ""}" style="flex:1;" data-action="enhance_recipe" data-recipe="${rec.id}" ${!canEnhance ? "disabled" : ""}>Enhance (${enhanceCost}f)</button>` : ""}
+                    </div>
                   </div>
                 `;
               })
               .join("")
           : `<div class="kd-notice" style="grid-column:1/-1;margin:0;">Your cold pantry is empty today! Skip evening to return to morning dive and harvest fresh Shallows fish.</div>`;
+
+      const staffBodyHtml = (() => {
+        const hiredIds = new Set(state.meta.staff.map((s) => s.staffId));
+        const hiredRows =
+          state.meta.staff.length > 0
+            ? state.meta.staff
+                .map((entry) => {
+                  const def = getStaffById(entry.staffId);
+                  if (!def) return "";
+                  const trainCost = getStaffTrainCostGold(def, entry.level);
+                  const canTrain = trainCost !== null && state.meta.gold >= trainCost;
+                  const wage = getStaffDailyWage(def, entry.level);
+                  const hallStats = getHallStaffStats(def, entry.level);
+                  const cookPct = Math.round(getStaffCookSpeedBonus(def, entry.level) * 100);
+                  return `
+                    <div class="kd-menu-slot">
+                      <div class="kd-menu-info">
+                        <div class="kd-menu-title"><strong>${escapeHtml(def.name)}</strong> · ${escapeHtml(def.title)} <span style="color:#fbbf24;">Lv.${entry.level}</span></div>
+                        <div class="kd-menu-meta">Cook +${cookPct}% · Speed ${hallStats.moveSpeed.toFixed(1)}${hallStats.poursPerfectTea ? " · Perfect Tea" : ""} · Wage ${wage}g</div>
+                      </div>
+                      <div class="kd-menu-controls">
+                        <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "kitchen" ? "kd-auto-on" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="kitchen">Kitchen</button>
+                        <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "hall" ? "kd-auto-on" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="hall">Hall</button>
+                        <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "unassigned" ? "kd-tab-active" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="unassigned">Off</button>
+                        <button type="button" class="kd-btn kd-btn-sm kd-btn-warm" data-action="train_staff" data-staff="${def.id}" ${!canTrain ? "disabled" : ""}>${trainCost !== null ? `Train ${trainCost}g` : "Max"}</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")
+            : `<div class="kd-menu-slot empty"><span style="color:#a8a29e;font-size:12px;">No staff hired yet — recruit a Kitchen helper or Hall server →</span></div>`;
+
+        const candidateIds =
+          state.meta.recruitCandidates.length > 0
+            ? state.meta.recruitCandidates.filter((id) => !hiredIds.has(id))
+            : SUSHI_STAFF_CATALOG.filter((s) => !hiredIds.has(s.id)).map((s) => s.id);
+        const recruitCards = candidateIds
+          .map((id) => {
+            const def = getStaffById(id);
+            if (!def) return "";
+            const canHire = state.meta.gold >= def.hireCostGold;
+            return `
+              <div class="kd-pantry-card">
+                <div class="kd-row">
+                  <strong style="font-size:12px;">${escapeHtml(def.name)} (${capitalize(def.preferredRole)})</strong>
+                  <span style="color:#fde047;font-size:11px;font-weight:800;">${def.baseWageGold}g/night</span>
+                </div>
+                <div style="font-size:11px;color:#d6d3d1;margin-top:3px;">${escapeHtml(def.summary)}</div>
+                <button type="button" class="kd-btn kd-btn-sm ${canHire ? "kd-btn-accent" : ""}" style="width:100%;margin-top:6px;" data-action="hire_staff" data-staff="${def.id}" ${!canHire ? "disabled" : ""}>Hire · ${def.hireCostGold}g</button>
+              </div>
+            `;
+          })
+          .join("");
+
+        const adBtns = RECRUIT_AD_TIERS.map(
+          (ad) => `<button type="button" class="kd-btn kd-btn-sm" data-action="recruit_staff" data-tier="${ad.tier}" ${state.meta.gold < ad.costGold ? "disabled" : ""}>${escapeHtml(ad.label)} (${ad.costGold}g)</button>`,
+        ).join("");
+
+        return `
+          <div class="kd-prep-columns">
+            <div>
+              <div class="kd-prep-heading">Roster · Kitchen ${kitchenCount}/${MAX_KITCHEN_STAFF} (×${cookMult.toFixed(2)}) · Hall ${hallCount}/${MAX_HALL_STAFF} · Wages ${activeWages}g</div>
+              <div class="kd-menu-list">${hiredRows}</div>
+            </div>
+            <div>
+              <div class="kd-row" style="margin-bottom:6px;">
+                <div class="kd-prep-heading" style="margin-bottom:0;">Applicants</div>
+                <div class="kd-chip-group" style="gap:4px;">${adBtns}</div>
+              </div>
+              <div class="kd-pantry-grid">${recruitCards || `<div class="kd-notice" style="grid-column:1/-1;margin:0;">Full roster hired!</div>`}</div>
+            </div>
+          </div>
+        `;
+      })();
+
+      const cookstaBodyHtml = (() => {
+        const curPerk = getCookstaRankPerk(state.meta.reputation.rank);
+        const nextPerk = getNextCookstaRankPerk(state.meta.reputation.rank);
+        const likesPct = nextPerk ? Math.min(100, (state.meta.reputation.likes / Math.max(1, nextPerk.minLikes)) * 100) : 100;
+        const tastePct = nextPerk ? Math.min(100, (state.meta.reputation.highestDishTaste / Math.max(1, nextPerk.minTaste)) * 100) : 100;
+        const tiersHtml = COOKSTA_RANK_PERKS.map((perk) => {
+          const reached = getRankIndex(state.meta.reputation.rank) >= getRankIndex(perk.rank);
+          return `
+            <div class="kd-pantry-card" style="border-color:${reached ? perk.accentHex : "rgba(168,162,158,0.25)"};">
+              <div class="kd-row">
+                <strong style="color:${perk.accentHex};font-size:12px;">${escapeHtml(perk.label)}</strong>
+                <span style="font-size:11px;color:#fef3c7;">${perk.unlockedSeats} seats</span>
+              </div>
+              <div style="font-size:10px;color:#d6d3d1;margin-top:2px;">${perk.minLikes} ♥ · Taste ${perk.minTaste}</div>
+              <div style="font-size:10px;color:#86efac;margin-top:2px;">${escapeHtml(perk.perkSummary)}</div>
+            </div>
+          `;
+        }).join("");
+        const eventsHtml = SPECIAL_EVENT_NIGHTS.map(
+          (ev) => `<div class="kd-catch-row"><span><strong style="color:${ev.accentHex};">${escapeHtml(ev.name)}</strong> (every ${ev.cadenceDays} days · ${capitalize(ev.minRank)}+)</span><span>${ev.priceMultiplier}× gold · +${ev.bonusLikesOnFeatured} ♥</span></div>`,
+        ).join("");
+        return `
+          <div class="kd-prep-columns">
+            <div>
+              <div class="kd-prep-heading">Cooksta Standing · ${escapeHtml(curPerk.label)} (${curPerk.unlockedSeats} Counter Seats)</div>
+              <div class="kd-pantry-card" style="margin-bottom:8px;">
+                <div class="kd-mini-head"><span>LIKES</span><span>${state.meta.reputation.likes} / ${nextPerk ? nextPerk.minLikes : curPerk.minLikes} ♥</span></div>
+                <div class="kd-bar-track" style="height:9px;margin-bottom:7px;"><div class="kd-bar-fill kd-bar-clock" style="width:${likesPct.toFixed(1)}%;"></div></div>
+                <div class="kd-mini-head"><span>BEST DISH TASTE</span><span>${state.meta.reputation.highestDishTaste} / ${nextPerk ? nextPerk.minTaste : curPerk.minTaste}</span></div>
+                <div class="kd-bar-track" style="height:9px;"><div class="kd-bar-fill kd-bar-wasabi" style="width:${tastePct.toFixed(1)}%;"></div></div>
+                ${canRankUp ? `<button type="button" class="kd-btn kd-btn-primary kd-btn-sm" style="width:100%;margin-top:8px;" data-action="claim_rank_up">Claim Cooksta Rank Up → ${capitalize(eligibleRank)}!</button>` : `<div style="font-size:11px;color:#d6d3d1;margin-top:7px;">${nextPerk ? `Next unlock: ${escapeHtml(nextPerk.perkSummary)}` : "Highest Cooksta rank reached!"}</div>`}
+              </div>
+              <div class="kd-prep-heading">VIP Special-Event Nights</div>
+              <div class="kd-menu-list">${eventsHtml}</div>
+            </div>
+            <div>
+              <div class="kd-prep-heading">Rank Ladder</div>
+              <div class="kd-pantry-grid">${tiersHtml}</div>
+            </div>
+          </div>
+        `;
+      })();
+
+      const prepMainHtml =
+        this.sushiTab === "menu"
+          ? `<div class="kd-prep-columns">
+              <div>
+                <div class="kd-prep-heading">Menu Slots (1–5) · Toggle Auto to refill from pantry</div>
+                <div class="kd-menu-list">${slotsHtml}</div>
+              </div>
+              <div>
+                <div class="kd-prep-heading">Cold Pantry · Add or Enhance with Surplus Fillets</div>
+                <div class="kd-pantry-grid">${pantryHtml}</div>
+              </div>
+            </div>`
+          : this.sushiTab === "staff"
+            ? staffBodyHtml
+            : cookstaBodyHtml;
 
       this.layerEl.innerHTML = `
         <div class="kd-boat-shell">
@@ -1044,8 +1397,9 @@ export class HudOverlay {
             <div class="kd-chip-group">
               <div class="kd-chip kd-chip-warm">Day ${state.day} · Tide Lantern Sushi</div>
               <div class="kd-chip kd-chip-gold">${state.meta.gold}g Bank</div>
-              <div class="kd-chip kd-chip-warm">Rank: ${capitalize(state.meta.reputation.rank)} (${state.meta.reputation.likes} ♥)</div>
+              <div class="kd-chip kd-chip-warm">Cooksta: ${capitalize(state.meta.reputation.rank)} (${state.meta.reputation.likes} ♥ · ${su.seats.length} seats)</div>
               <div class="kd-chip">Pantry: ${totalFillets} fillets</div>
+              ${activeEvent ? `<div class="kd-chip" style="border-color:${activeEvent.accentHex};color:${activeEvent.accentHex};">★ ${escapeHtml(activeEvent.name)} (${activeEvent.priceMultiplier}×)</div>` : ""}
             </div>
             <div class="kd-chip-group">
               ${muteBtnHtml}
@@ -1055,25 +1409,17 @@ export class HudOverlay {
 
           <div class="kd-panel kd-izakaya-panel kd-prep-card">
             <div class="kd-row" style="margin-bottom:10px;">
-              <div>
-                <div class="kd-kicker" style="color:#fbbf24;margin-bottom:2px;">Evening Menu Prep · Chef Kuro</div>
-                <h2 style="margin:0;font-size:20px;color:#fef3c7;">Tonight&apos;s Board (${totalServings} serving${totalServings === 1 ? "" : "s"} queued)</h2>
+              <div class="kd-tabs" style="margin-bottom:0;">
+                <button type="button" class="kd-btn kd-btn-sm ${this.sushiTab === "menu" ? "kd-tab-active" : ""}" data-action="sushi_tab" data-tab="menu">Menu &amp; Enhance (${totalServings})</button>
+                <button type="button" class="kd-btn kd-btn-sm ${this.sushiTab === "staff" ? "kd-tab-active" : ""}" data-action="sushi_tab" data-tab="staff">Staff (${hallCount + kitchenCount})</button>
+                <button type="button" class="kd-btn kd-btn-sm ${this.sushiTab === "cooksta" ? "kd-tab-active" : ""}" data-action="sushi_tab" data-tab="cooksta">Cooksta${canRankUp ? " ★" : ""}</button>
               </div>
               <div class="kd-chip-group">
                 <button type="button" class="kd-btn kd-btn-sm" data-action="menu_auto_fill" ${totalFillets + totalServings === 0 ? "disabled" : ""}>Auto-Fill Best Menu</button>
                 <button type="button" class="kd-btn kd-btn-primary" data-action="open_service" ${totalServings <= 0 ? "disabled" : ""}>Open Service (${durationSec}s) →</button>
               </div>
             </div>
-            <div class="kd-prep-columns">
-              <div>
-                <div class="kd-prep-heading">Menu Slots (1–5) · Toggle Auto to refill from pantry</div>
-                <div class="kd-menu-list">${slotsHtml}</div>
-              </div>
-              <div>
-                <div class="kd-prep-heading">Cold Pantry · Fresh Shallows Catch</div>
-                <div class="kd-pantry-grid">${pantryHtml}</div>
-              </div>
-            </div>
+            ${prepMainHtml}
             <div class="kd-keys-strip" style="color:#fde68a;margin-top:10px;text-align:center;">
               A/D: Move Along Bar · Shift: Dash-Serve (No Spill!) · Space / E: Pick Up, Serve, Pour Green Tea, Grate Wasabi &amp; Bus Plates · X: Discard
             </div>
@@ -1137,7 +1483,11 @@ export class HudOverlay {
         if (prompt) {
           bottomHtml += `<div class="kd-prompt-pill kd-prompt-warm">${escapeHtml(prompt.label)}</div>`;
         } else {
-          bottomHtml += `<div class="kd-station-hint">Wasabi [Left] · Chef Kuro Pass (${su.passPlates.length} ready) · Tea Urn (${waitingTea} waiting) · Seats 1–6 · Bus [Space] · Dash [Shift]</div>`;
+          const staffNote =
+            su.hallStaff.length + su.kitchenStaff.length > 0
+              ? ` · Staff H${su.hallStaff.length}/K${su.kitchenStaff.length}`
+              : "";
+          bottomHtml += `<div class="kd-station-hint">Wasabi [Left] · Pass (${su.passPlates.length} ready) · Tea (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote} · Bus [Space]</div>`;
         }
       }
 
@@ -1192,7 +1542,7 @@ export class HudOverlay {
           </div>
         </div>
 
-        <div class="kd-hud-bc">${bottomHtml}</div>
+        <div class="kd-hud-bc kd-hud-bc-sushi">${bottomHtml}</div>
         ${toastHtml}
         ${pauseHtml}
         ${fpsHtml}
@@ -1222,7 +1572,8 @@ export class HudOverlay {
               <div class="kd-catch-row"><span>Satisfied / Walkouts</span><strong>${sum?.customersSatisfied ?? 0} happy · ${sum?.customersWalkedOut ?? 0} left</strong></div>
               <div class="kd-catch-row"><span>Wasted Portions</span><strong>${sum?.dishesWasted ?? 0}</strong></div>
               <div class="kd-catch-row"><span>Operating Expense</span><strong style="color:#fda4af;">−${sum?.operatingExpenseGold ?? 0}g</strong></div>
-              <div class="kd-catch-row"><span>Likes Earned · Rank</span><strong style="color:#fb7185;">+${sum?.likesEarned ?? 0} ♥ · ${capitalize(state.meta.reputation.rank)}</strong></div>
+              ${(sum?.staffWagesGold ?? 0) > 0 ? `<div class="kd-catch-row"><span>Staff Wages</span><strong style="color:#fda4af;">−${sum!.staffWagesGold}g</strong></div>` : ""}
+              <div class="kd-catch-row"><span>Likes Earned · Cooksta</span><strong style="color:#fb7185;">+${sum?.likesEarned ?? 0} ♥ · ${capitalize(state.meta.reputation.rank)}</strong></div>
             </div>
             <div class="kd-row">
               <span style="font-size:13px;color:#fef3c7;">Saved Bank: <strong style="color:#fde047;">${state.meta.gold}g</strong></span>

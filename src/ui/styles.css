@@ -415,12 +415,21 @@ body,
 .kd-hud-bc {
   position: absolute;
   left: 50%;
-  bottom: 24px;
+  bottom: max(28px, calc(18px + env(safe-area-inset-bottom, 0px)));
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 0 12px 6px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
+  z-index: 12;
+}
+
+.kd-hud-bc-sushi {
+  bottom: max(36px, calc(24px + env(safe-area-inset-bottom, 0px)));
+  padding-bottom: 10px;
 }
 
 .kd-prompt-pill {
@@ -429,7 +438,11 @@ body,
   color: #e0f2fe;
   font-size: 13px;
   font-weight: 800;
-  padding: 7px 16px;
+  line-height: 1.35;
+  text-align: center;
+  max-width: 100%;
+  white-space: normal;
+  padding: 9px 18px;
   border-radius: 999px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
 }
@@ -765,12 +778,16 @@ body,
 }
 
 .kd-station-hint {
-  background: rgba(22, 12, 7, 0.78);
-  border: 1px solid rgba(245, 158, 11, 0.32);
+  background: rgba(22, 12, 7, 0.84);
+  border: 1px solid rgba(245, 158, 11, 0.36);
   color: #fde68a;
   font-size: 11px;
   font-weight: 600;
-  padding: 5px 14px;
+  line-height: 1.35;
+  text-align: center;
+  max-width: 100%;
+  white-space: normal;
+  padding: 7px 16px;
   border-radius: 999px;
 }
 
@@ -941,4 +958,20 @@ body,
 .kd-stat-warm {
   background: rgba(16, 9, 5, 0.82);
   border-color: rgba(245, 158, 11, 0.32);
+}
+
+.kd-workshop-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #fde047;
+  margin: 2px 0 4px;
+}
+
+.kd-workshop-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
 }

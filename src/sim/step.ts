@@ -13,10 +13,21 @@ import {
   type SimState,
   type StepResult,
 } from "../contracts/index.js";
+import { getSpecialEventNight } from "../data/index.js";
 import { stepDive } from "./dive.js";
-import { advanceToNextDay, applyBuyGearUpgrade } from "./meta.js";
+import {
+  advanceToNextDay,
+  applyAssignStaff,
+  applyBuyGearUpgrade,
+  applyHireStaff,
+  applyRecruitStaff,
+  applyTrainStaff,
+  applyWorkshopFirearmCommand,
+} from "./meta.js";
 import { DeterministicRng, finalizeSimState } from "./prng.js";
 import {
+  applyClaimRankUp,
+  applyEnhanceRecipe,
   applySetMenuSlot,
   closeSushiService,
   createSushiPrepState,
@@ -24,6 +35,7 @@ import {
   refundMenuStockToPantry,
   stepSushiService,
 } from "./sushi.js";
+import { applyWorkshopLoadoutToDive } from "./weapons.js";
 import { createDiveState } from "./worldGen.js";
 
 function handleMenuCommand(
@@ -92,13 +104,18 @@ function handleMenuCommand(
           paused: false,
           hitstopTicks: 0,
           dive: null,
-          sushi: createSushiPrepState(state.day, state.nightDiveUsedToday),
+          sushi: createSushiPrepState(
+            state.day,
+            state.nightDiveUsedToday,
+            state.meta.reputation.rank,
+            state.meta.staff,
+          ),
           meta: state.meta,
         };
       }
       const rng = new DeterministicRng(state.rngState);
       const layoutSeed = rng.nextUint32();
-      const dive = createDiveState(state.meta, layoutSeed, state.day);
+      const dive = applyWorkshopLoadoutToDive(createDiveState(state.meta, layoutSeed, state.day), state.meta.gear);
       events.push({ type: "phase_changed", tick: nextTick, from: "boat", to: "dive" });
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_splash_enter" });
       return {
@@ -141,7 +158,12 @@ function handleMenuCommand(
         paused: false,
         hitstopTicks: 0,
         dive: null,
-        sushi: createSushiPrepState(state.day, state.nightDiveUsedToday),
+        sushi: createSushiPrepState(
+          state.day,
+          state.nightDiveUsedToday,
+          state.meta.reputation.rank,
+          state.meta.staff,
+        ),
         meta: state.meta,
       };
     }
@@ -161,6 +183,7 @@ function handleMenuCommand(
         command.autoSupply,
         nextTick,
         events,
+        getSpecialEventNight(state.day, state.meta.reputation.rank),
       );
       return {
         schemaVersion: state.schemaVersion,
@@ -202,7 +225,15 @@ function handleMenuCommand(
           paused: false,
           hitstopTicks: 0,
           dive: null,
-          sushi: dest === "sushi_prep" ? createSushiPrepState(state.day, state.nightDiveUsedToday) : null,
+          sushi:
+            dest === "sushi_prep"
+              ? createSushiPrepState(
+                  state.day,
+                  state.nightDiveUsedToday,
+                  state.meta.reputation.rank,
+                  state.meta.staff,
+                )
+              : null,
           meta: state.meta,
         };
       }
@@ -265,9 +296,8 @@ function handleMenuCommand(
 
     case "equip_firearm": {
       if (state.phase !== "boat") return null;
-      if (command.weaponId !== null && !state.meta.gear.ownedFirearmIds.includes(command.weaponId)) {
-        return null;
-      }
+      const nextMeta = applyWorkshopFirearmCommand(state.meta, command.weaponId, nextTick, events);
+      if (nextMeta === null) return null;
       return {
         schemaVersion: state.schemaVersion,
         tick: nextTick,
@@ -284,10 +314,7 @@ function handleMenuCommand(
         hitstopTicks: state.hitstopTicks,
         dive: null,
         sushi: null,
-        meta: {
-          ...state.meta,
-          gear: { ...state.meta.gear, equippedFirearmId: command.weaponId },
-        },
+        meta: nextMeta,
       };
     }
 
@@ -317,14 +344,147 @@ function handleMenuCommand(
       };
     }
 
-    // Future Wave meta commands remain deterministic no-ops in Slice 2B
-    case "enhance_recipe":
+    case "enhance_recipe": {
+      if (state.phase !== "sushi_prep" && state.phase !== "boat") return null;
+      const updated = applyEnhanceRecipe(state.meta, state.sushi, command.recipeId, state.day, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: updated.sushi,
+        meta: updated.meta,
+      };
+    }
+
+    case "recruit_staff": {
+      if (state.phase !== "sushi_prep" && state.phase !== "boat") return null;
+      const updated = applyRecruitStaff(state.meta, command.tier, state.rngState, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: updated.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: state.sushi,
+        meta: updated.meta,
+      };
+    }
+
+    case "hire_staff": {
+      if (state.phase !== "sushi_prep" && state.phase !== "boat") return null;
+      const nextMeta = applyHireStaff(state.meta, command.staffId, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: state.sushi,
+        meta: nextMeta,
+      };
+    }
+
+    case "train_staff": {
+      if (state.phase !== "sushi_prep" && state.phase !== "boat") return null;
+      const nextMeta = applyTrainStaff(state.meta, command.staffId, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: state.sushi,
+        meta: nextMeta,
+      };
+    }
+
+    case "assign_staff": {
+      if (state.phase !== "sushi_prep" && state.phase !== "boat") return null;
+      const nextMeta = applyAssignStaff(state.meta, command.staffId, command.assignment, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: state.sushi,
+        meta: nextMeta,
+      };
+    }
+
+    case "claim_rank_up": {
+      if (state.phase !== "sushi_prep" && state.phase !== "boat" && state.phase !== "night_summary") {
+        return null;
+      }
+      const updated = applyClaimRankUp(state.meta, state.sushi, state.day, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: updated.sushi,
+        meta: updated.meta,
+      };
+    }
+
     case "research_recipe":
-    case "recruit_staff":
-    case "hire_staff":
-    case "train_staff":
-    case "assign_staff":
-    case "claim_rank_up":
       return null;
   }
 }

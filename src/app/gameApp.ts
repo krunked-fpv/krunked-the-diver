@@ -4,6 +4,7 @@
  * dual-pack atlas loader, schema-validated SaveManager, synth Web Audio,
  * HUD overlay, dev-only F9 Playtest Drawer, and `globalThis.__KRUNKED_DEBUG__`.
  */
+import { pickCustomPackFilesViaBrowser } from "../assets/customPack.js";
 import { AssetPackLoader, type PackLoadReport } from "../assets/packLoader.js";
 import { SynthAudioEngine } from "../audio/synthAudio.js";
 import {
@@ -60,7 +61,19 @@ export function shouldAutoSave(prev: SimState, next: SimState, events: readonly 
   }
   for (let i = 0; i < events.length; i++) {
     const t = events[i]?.type;
-    if (t === "upgrade_purchased" || t === "day_advanced" || t === "service_closed") return true;
+    if (
+      t === "upgrade_purchased" ||
+      t === "day_advanced" ||
+      t === "service_closed" ||
+      t === "recipe_updated" ||
+      t === "staff_updated" ||
+      t === "reputation_ranked_up"
+    ) {
+      return true;
+    }
+  }
+  if (next.phase === "boat" && prev.meta.gear !== next.meta.gear) {
+    return true;
   }
   return false;
 }
@@ -122,6 +135,8 @@ export class GameApp {
         },
         onUpdateSettings: (partial) => this.updateRenderSettings(partial),
         onSelectAssetPack: (mode) => this.setAssetPackMode(mode),
+        onLoadCustomPack: () => this.loadCustomPackFolder(),
+        onClearCustomPack: () => this.clearCustomPackCache(),
         onTogglePause: () => {
           this.applyStep({ ...createNeutralInputFrame(this.state.tick + 1), pausePressed: true });
           this.renderNow(1, SIM_FIXED_DT);
@@ -156,6 +171,10 @@ export class GameApp {
 
     if (this.renderSettings.assetPack === "custom") {
       this.setAssetPackMode("custom");
+    } else {
+      void this.packLoader.refreshCachedMeta().then((report) => {
+        this.packReport = report;
+      });
     }
 
     if (devMode) {
@@ -301,6 +320,29 @@ export class GameApp {
     void this.packLoader.setMode(mode).then((report) => {
       this.packReport = report;
       this.renderer.uploadAtlas(this.packLoader.getAtlas());
+      this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+    });
+  }
+
+  private loadCustomPackFolder(): void {
+    void pickCustomPackFilesViaBrowser().then(async (picked) => {
+      if (!picked) return;
+      const report = await this.packLoader.importCustomPackFiles(picked.files, picked.label);
+      this.packReport = report;
+      this.renderSettings = { ...this.renderSettings, assetPack: report.mode };
+      this.renderer.uploadAtlas(this.packLoader.getAtlas());
+      this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+      this.hud.pushToast(report.statusMessage, 3000);
+    });
+  }
+
+  private clearCustomPackCache(): void {
+    void this.packLoader.clearCustomPack().then((report) => {
+      this.packReport = report;
+      this.renderSettings = { ...this.renderSettings, assetPack: report.mode };
+      this.renderer.uploadAtlas(this.packLoader.getAtlas());
+      this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+      this.hud.pushToast("Cached Custom Pack cleared — Built-In Art active", 2600);
     });
   }
 
@@ -336,7 +378,12 @@ export class GameApp {
     let sushi: SimState["sushi"] = null;
     if (phase === "sushi_prep") {
       nextMeta = ensureSeededSushiPantry(nextMeta);
-      sushi = createSushiPrepState(this.state.day, this.state.nightDiveUsedToday);
+      sushi = createSushiPrepState(
+        this.state.day,
+        this.state.nightDiveUsedToday,
+        nextMeta.reputation.rank,
+        nextMeta.staff,
+      );
       nextTimeOfDay = "evening";
     } else if (phase === "sushi_service") {
       const seeded = createSeededDebugSushiService(nextMeta, this.state.day, this.state.nightDiveUsedToday);

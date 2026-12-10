@@ -23,11 +23,13 @@ import {
   type SaveDataPayload,
   type SimState,
   type SpeciesDiscoveryRecord,
+  type StaffAssignment,
+  type StaffRosterEntry,
   type TargetFps,
   type TimeOfDay,
   type WeatherKind,
 } from "../contracts/index.js";
-import { getMaxGearLevel, getMinGearLevel } from "../data/index.js";
+import { MAX_STAFF_LEVEL, getMaxGearLevel, getMinGearLevel, getStaffById } from "../data/index.js";
 import { DEFAULT_RNG_SEED, finalizeSimState, refundMenuStockToPantry } from "../sim/index.js";
 
 export interface StorageLike {
@@ -51,6 +53,8 @@ const VALID_PALETTE = new Set<ColorblindPalette>(["none", "deuteranopia", "prota
 const VALID_PIXEL_SCALE = new Set<PixelScaleOption>(["auto", 1, 2, 3, 4]);
 const VALID_PACK = new Set<AssetPackMode>(["builtin", "custom"]);
 const VALID_RANK = new Set<ReputationRank>(["coal", "bronze", "silver", "gold", "platinum", "diamond"]);
+const VALID_STAFF_ASSIGNMENT = new Set<StaffAssignment>(["unassigned", "hall", "kitchen", "dispatch"]);
+const VALID_BLUEPRINT_KEY = /^[a-z0-9:_-]{1,64}$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -179,12 +183,51 @@ function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData }
   }
 
   const ownedFirearmIds = Array.isArray(gearRaw["ownedFirearmIds"])
-    ? gearRaw["ownedFirearmIds"].filter((id): id is string => typeof id === "string" && id.length > 0)
+    ? [...new Set(gearRaw["ownedFirearmIds"].filter((id): id is string => typeof id === "string" && id.length > 0))]
     : [];
   const equippedFirearmId =
     typeof gearRaw["equippedFirearmId"] === "string" && ownedFirearmIds.includes(gearRaw["equippedFirearmId"])
       ? gearRaw["equippedFirearmId"]
       : null;
+
+  const weaponBlueprints: Record<string, number> = {};
+  if (isRecord(gearRaw["weaponBlueprints"])) {
+    for (const [k, v] of Object.entries(gearRaw["weaponBlueprints"])) {
+      if (VALID_BLUEPRINT_KEY.test(k) && typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        const normalized = Math.floor(Math.min(999, v));
+        if (normalized > 0) weaponBlueprints[k] = normalized;
+      }
+    }
+  }
+
+  const seenStaffIds = new Set<string>();
+  const staff: StaffRosterEntry[] = [];
+  if (Array.isArray(metaRaw["staff"])) {
+    for (const entry of metaRaw["staff"]) {
+      if (!isRecord(entry) || typeof entry["staffId"] !== "string" || seenStaffIds.has(entry["staffId"])) {
+        continue;
+      }
+      if (!getStaffById(entry["staffId"])) continue;
+      seenStaffIds.add(entry["staffId"]);
+      const rawAssign = entry["assignment"] as StaffAssignment;
+      staff.push({
+        staffId: entry["staffId"],
+        level: Math.floor(finiteNumber(entry["level"], 1, 1, MAX_STAFF_LEVEL)),
+        assignment: VALID_STAFF_ASSIGNMENT.has(rawAssign) ? rawAssign : "unassigned",
+        dispatchDaysRemaining: Math.floor(finiteNumber(entry["dispatchDaysRemaining"], 0, 0, 30)),
+      });
+    }
+  }
+
+  const recruitCandidates = Array.isArray(metaRaw["recruitCandidates"])
+    ? [
+        ...new Set(
+          metaRaw["recruitCandidates"].filter(
+            (id): id is string => typeof id === "string" && !seenStaffIds.has(id) && Boolean(getStaffById(id)),
+          ),
+        ),
+      ].slice(0, 6)
+    : [];
 
   const recipes: RecipeProgress[] = [];
   if (Array.isArray(metaRaw["recipes"])) {
@@ -225,8 +268,10 @@ function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData }
       salvageDroneLevel: clampGear("salvageDroneLevel", gearRaw["salvageDroneLevel"]),
       ownedFirearmIds,
       equippedFirearmId,
-      weaponBlueprints: {},
+      weaponBlueprints,
     },
+    staff,
+    recruitCandidates,
     discoveredSpecies,
     reputation,
     lifetime: {
