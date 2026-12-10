@@ -1,18 +1,26 @@
 /**
- * Fixed-capacity struct-of-arrays underwater particle & hit-feedback system.
+ * Fixed-capacity struct-of-arrays underwater & izakaya particle / hit-feedback system.
  *
  * ZERO per-frame heap allocations: all slots live inside typed arrays allocated
  * once at construction. Driven purely by SimState snapshots and SimEvent cues.
  */
 import type { RenderSettings, SimEvent, SimState } from "../contracts/index.js";
 
-export const MAX_PARTICLES = 512;
+export const MAX_PARTICLES = 640;
 const FLASH_SLOTS = 32;
 
 export const PARTICLE_SOLID = 0;
 export const PARTICLE_ORB = 1;
 export const PARTICLE_BUBBLE = 2;
 export const PARTICLE_SLASH = 3;
+export const PARTICLE_ROCK = 4;
+export const PARTICLE_CORAL = 5;
+export const PARTICLE_CONE = 6;
+export const PARTICLE_GRAD_V = 7;
+export const PARTICLE_RING = 8;
+export const PARTICLE_KELP = 9;
+export const PARTICLE_SPONGE = 10;
+export const PARTICLE_CAPSULE = 11;
 
 export class ParticlesAndVfx {
   readonly active = new Uint8Array(MAX_PARTICLES);
@@ -21,6 +29,7 @@ export class ParticlesAndVfx {
   readonly vx = new Float32Array(MAX_PARTICLES);
   readonly vy = new Float32Array(MAX_PARTICLES);
   readonly size = new Float32Array(MAX_PARTICLES);
+  readonly grow = new Float32Array(MAX_PARTICLES);
   readonly life = new Float32Array(MAX_PARTICLES);
   readonly maxLife = new Float32Array(MAX_PARTICLES);
   readonly r = new Float32Array(MAX_PARTICLES);
@@ -39,6 +48,7 @@ export class ParticlesAndVfx {
   private shakeX = 0;
   private shakeY = 0;
   private breatheAccum = 0;
+  private finAccum = 0;
   private moteAccum = 0;
 
   // Compact parallel fixed array tracking white hit-flash timers by creature id
@@ -54,6 +64,7 @@ export class ParticlesAndVfx {
     this.shakeX = 0;
     this.shakeY = 0;
     this.breatheAccum = 0;
+    this.finAccum = 0;
     this.moteAccum = 0;
   }
 
@@ -121,6 +132,7 @@ export class ParticlesAndVfx {
     rot = 0,
     drag = 1.6,
     buoyancy = 0,
+    grow = 0,
   ): void {
     const idx = this.cursor;
     this.cursor = (this.cursor + 1) % MAX_PARTICLES;
@@ -130,6 +142,7 @@ export class ParticlesAndVfx {
     this.vx[idx] = vx;
     this.vy[idx] = vy;
     this.size[idx] = size;
+    this.grow[idx] = grow;
     this.life[idx] = maxLife;
     this.maxLife[idx] = maxLife;
     this.r[idx] = r;
@@ -142,117 +155,152 @@ export class ParticlesAndVfx {
     this.buoyancy[idx] = buoyancy;
   }
 
+  private findCustomerX(state: SimState, customerId: number): number {
+    const sushi = state.sushi;
+    if (!sushi) return 0;
+    const list = sushi.customers;
+    for (let j = 0; j < list.length; j++) {
+      const c = list[j]!;
+      if (c.id === customerId) return c.x;
+    }
+    return sushi.server.x;
+  }
+
   ingestEvents(state: SimState, events: readonly SimEvent[], reducedMotion: boolean): void {
     const sushi = state.sushi;
     if (sushi) {
-      const findSeatX = (customerId: number): number => {
-        for (let j = 0; j < sushi.customers.length; j++) {
-          const c = sushi.customers[j]!;
-          if (c.id === customerId) return c.x;
-        }
-        return sushi.server.x;
-      };
       for (let i = 0; i < events.length; i++) {
         const ev = events[i]!;
         switch (ev.type) {
           case "phase_changed":
             this.shakeTrauma = 0;
+            this.damagePulse = 0;
             break;
           case "dish_ready": {
-            const count = reducedMotion ? 3 : 8;
+            // Appetizing rising savory steam plume + crisp warm pass chime ring
+            this.spawn(sushi.kitchenPassX, 0.16, 0, -0.35, 0.9, 0.42, 1.0, 0.88, 0.42, 0.72, PARTICLE_RING, 0, 1.2, 0, 4.2);
+            const count = reducedMotion ? 4 : 11;
             for (let k = 0; k < count; k++) {
               this.spawn(
-                sushi.kitchenPassX + (this.rand() - 0.5) * 1.2,
-                0.15,
-                (this.rand() - 0.5) * 0.7,
-                -1.1 - this.rand() * 1.1,
-                0.28 + this.rand() * 0.22,
-                0.75 + this.rand() * 0.4,
+                sushi.kitchenPassX + (this.rand() - 0.5) * 1.35,
+                0.18 + (this.rand() - 0.5) * 0.18,
+                (this.rand() - 0.5) * 0.75,
+                -1.05 - this.rand() * 1.25,
+                0.32 + this.rand() * 0.28,
+                0.82 + this.rand() * 0.46,
                 1.0,
                 0.96,
-                0.86,
-                0.62,
+                0.88,
+                0.58,
                 PARTICLE_ORB,
                 0,
-                0.8,
-                -0.6,
+                0.75,
+                -0.55,
+                0.85,
               );
             }
             break;
           }
           case "dish_served": {
-            const sx = findSeatX(ev.customerId);
-            const count = reducedMotion ? 5 : 15;
+            const sx = this.findCustomerX(state, ev.customerId);
+            const tipped = ev.tipGold > 0;
+            // Expanding golden service burst ring
+            this.spawn(sx, -0.3, 0, -0.4, 0.75, 0.44, 1.0, 0.86, 0.28, 0.85, PARTICLE_RING, 0, 1.4, 0, 5.2);
+            const count = reducedMotion ? 6 : tipped ? 20 : 16;
             for (let k = 0; k < count; k++) {
               const a = this.rand() * Math.PI * 2;
-              const spd = 1.4 + this.rand() * 3.8;
+              const spd = 1.6 + this.rand() * 4.1;
               const rose = ev.liked && k % 3 === 0;
+              const glint = k % 5 === 0;
               this.spawn(
-                sx,
+                sx + (this.rand() - 0.5) * 0.35,
                 -0.35,
                 Math.cos(a) * spd,
-                Math.sin(a) * spd - 1.5,
-                0.18 + this.rand() * 0.14,
-                0.55 + this.rand() * 0.3,
-                1.0,
-                rose ? 0.42 : 0.88,
-                rose ? 0.58 : 0.24,
+                Math.sin(a) * spd - 1.75,
+                glint ? 0.26 : 0.17 + this.rand() * 0.14,
+                0.56 + this.rand() * 0.32,
+                glint ? 1.0 : 1.0,
+                glint ? 0.98 : rose ? 0.40 : 0.86,
+                glint ? 0.72 : rose ? 0.62 : 0.20,
                 0.96,
                 PARTICLE_ORB,
                 0,
                 2.0,
-                2.2,
+                2.4,
               );
             }
             break;
           }
           case "drink_poured": {
-            const sx = findSeatX(ev.customerId);
+            const sx = this.findCustomerX(state, ev.customerId);
             const perfect = ev.grade === "perfect";
-            const count = reducedMotion ? 4 : perfect ? 16 : 9;
+            const isBeer = ev.drink === "draft_beer";
+            this.spawn(
+              sx,
+              -0.25,
+              0,
+              -0.3,
+              0.7,
+              0.42,
+              perfect ? 1.0 : isBeer ? 1.0 : 0.30,
+              perfect ? 0.90 : isBeer ? 0.80 : 0.96,
+              perfect ? 0.34 : isBeer ? 0.28 : 0.60,
+              0.82,
+              PARTICLE_RING,
+              0,
+              1.4,
+              0,
+              perfect ? 5.6 : 3.8,
+            );
+            const count = reducedMotion ? 5 : perfect ? 20 : 12;
             for (let k = 0; k < count; k++) {
-              const a = (k / count) * Math.PI * 2;
-              const spd = perfect ? 2.4 + this.rand() * 2.6 : 1.3 + this.rand() * 1.8;
-              const gold = perfect && k % 2 === 0;
+              const a = (k / count) * Math.PI * 2 + (this.rand() - 0.5) * 0.22;
+              const spd = perfect ? 2.2 + this.rand() * 2.9 : 1.3 + this.rand() * 2.0;
+              const gold = (perfect && k % 2 === 0) || isBeer;
+              const bubble = k % 3 === 1;
               this.spawn(
                 sx,
                 -0.25,
                 Math.cos(a) * spd,
-                Math.sin(a) * spd - 1.0,
-                perfect ? 0.24 : 0.17,
-                0.55 + this.rand() * 0.25,
+                Math.sin(a) * spd - 1.25,
+                perfect ? 0.22 + this.rand() * 0.08 : 0.16 + this.rand() * 0.08,
+                0.56 + this.rand() * 0.28,
                 gold ? 1.0 : ev.grade === "bad" ? 0.92 : 0.28,
-                gold ? 0.9 : ev.grade === "bad" ? 0.46 : 0.94,
-                gold ? 0.32 : ev.grade === "bad" ? 0.34 : 0.56,
+                gold ? 0.88 : ev.grade === "bad" ? 0.44 : 0.95,
+                gold ? 0.32 : ev.grade === "bad" ? 0.32 : 0.58,
                 0.94,
-                PARTICLE_ORB,
+                bubble ? PARTICLE_BUBBLE : PARTICLE_ORB,
                 0,
-                2.2,
-                0.8,
+                2.0,
+                bubble ? -1.4 : 0.9,
               );
             }
             break;
           }
           case "wasabi_refilled": {
-            const count = reducedMotion ? 4 : 14;
+            // Tactile zesty lime-emerald mist cloud + crisp sparkle fleck burst
+            this.spawn(sushi.wasabiStationX, -0.05, 0, -0.3, 0.72, 0.38, 0.44, 0.99, 0.46, 0.84, PARTICLE_RING, 0, 1.5, 0, 4.6);
+            const count = reducedMotion ? 5 : 18;
             for (let k = 0; k < count; k++) {
               const a = this.rand() * Math.PI * 2;
-              const spd = 1.2 + this.rand() * 3.1;
+              const spd = 1.1 + this.rand() * 3.4;
+              const mist = k % 4 === 0;
               this.spawn(
-                sushi.wasabiStationX,
+                sushi.wasabiStationX + (this.rand() - 0.5) * 0.4,
                 -0.05,
                 Math.cos(a) * spd,
-                Math.sin(a) * spd - 1.2,
-                0.19 + this.rand() * 0.14,
-                0.5 + this.rand() * 0.28,
-                0.38,
-                0.96,
-                0.44,
-                0.92,
+                Math.sin(a) * spd - 1.35,
+                mist ? 0.36 + this.rand() * 0.18 : 0.15 + this.rand() * 0.13,
+                0.48 + this.rand() * 0.30,
+                mist ? 0.62 : 0.34,
+                1.0,
+                mist ? 0.58 : 0.40,
+                mist ? 0.55 : 0.94,
                 PARTICLE_ORB,
                 0,
-                2.4,
-                -0.5,
+                2.3,
+                mist ? -0.9 : 0.6,
+                mist ? 0.75 : 0,
               );
             }
             break;
@@ -260,43 +308,45 @@ export class ParticlesAndVfx {
           case "table_cleaned": {
             const seat = sushi.seats[ev.seatIndex];
             const sx = seat ? seat.x : sushi.server.x;
-            const count = reducedMotion ? 3 : 10;
+            this.spawn(sx, 0.24, 0, -0.25, 0.62, 0.36, 0.52, 0.97, 1.0, 0.82, PARTICLE_RING, 0, 1.8, 0, 4.1);
+            const count = reducedMotion ? 4 : 13;
             for (let k = 0; k < count; k++) {
               const a = (k / count) * Math.PI * 2;
+              const tipSpark = ev.tipGold > 0 && k % 3 === 0;
               this.spawn(
                 sx,
                 0.28,
-                Math.cos(a) * 2.2,
-                Math.sin(a) * 2.0 - 0.8,
-                0.18,
-                0.44,
-                0.48,
-                0.96,
-                1.0,
-                0.92,
-                PARTICLE_ORB,
+                Math.cos(a) * (1.8 + this.rand() * 1.1),
+                Math.sin(a) * 1.9 - 0.95,
+                tipSpark ? 0.20 : 0.16,
+                0.46 + this.rand() * 0.16,
+                tipSpark ? 1.0 : 0.52,
+                tipSpark ? 0.88 : 0.97,
+                tipSpark ? 0.30 : 1.0,
+                0.94,
+                tipSpark ? PARTICLE_ORB : PARTICLE_BUBBLE,
                 0,
-                2.6,
-                -0.4,
+                2.4,
+                -0.9,
               );
             }
             break;
           }
           case "customer_left": {
-            const sx = findSeatX(ev.customerId);
+            const sx = this.findCustomerX(state, ev.customerId);
             if (!ev.satisfied) {
-              this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.22);
-              for (let k = 0; k < (reducedMotion ? 3 : 9); k++) {
+              this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.24);
+              for (let k = 0; k < (reducedMotion ? 3 : 10); k++) {
                 this.spawn(
                   sx + (this.rand() - 0.5) * 0.7,
                   -0.65,
-                  (this.rand() - 0.5) * 1.6,
-                  -1.8 - this.rand() * 1.6,
-                  0.24,
-                  0.48,
-                  1.0,
-                  0.32,
+                  (this.rand() - 0.5) * 1.7,
+                  -1.8 - this.rand() * 1.7,
                   0.26,
+                  0.50,
+                  1.0,
+                  0.30,
+                  0.24,
                   0.88,
                   PARTICLE_ORB,
                   0,
@@ -334,33 +384,34 @@ export class ParticlesAndVfx {
         case "harpoon_fired": {
           const cx = Math.cos(ev.angleRad);
           const cy = Math.sin(ev.angleRad);
-          const count = reducedMotion ? 3 : 8;
+          this.spawn(dx + cx * 0.98, dy + cy * 0.98, cx * 1.2, cy * 1.2, 0.58, 0.26, 0.62, 0.98, 1.0, 0.82, PARTICLE_RING, 0, 2.2, 0, 4.4);
+          const count = reducedMotion ? 4 : 11;
           for (let k = 0; k < count; k++) {
-            const spread = (this.rand() - 0.5) * 0.9;
-            const spd = 2.0 + this.rand() * 4.2;
+            const spread = (this.rand() - 0.5) * 0.88;
+            const spd = 2.2 + this.rand() * 4.8;
             this.spawn(
-              dx + cx * 0.9,
-              dy + cy * 0.9,
+              dx + cx * 0.92,
+              dy + cy * 0.92,
               Math.cos(ev.angleRad + spread) * spd,
               Math.sin(ev.angleRad + spread) * spd,
-              0.12 + this.rand() * 0.14,
-              0.38 + this.rand() * 0.3,
-              0.78,
-              0.96,
+              0.12 + this.rand() * 0.16,
+              0.42 + this.rand() * 0.34,
+              0.56,
+              0.98,
               1.0,
-              0.85,
+              0.88,
               PARTICLE_BUBBLE,
               0,
-              2.6,
-              -2.6,
+              2.5,
+              -2.7,
             );
           }
-          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.16);
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.18);
           break;
         }
 
         case "harpoon_hit": {
-          this.markCreatureFlash(ev.creatureId, 0.14);
+          this.markCreatureFlash(ev.creatureId, 0.15);
           let tx = dive.harpoon.tipX;
           let ty = dive.harpoon.tipY;
           for (let j = 0; j < dive.creatures.length; j++) {
@@ -372,54 +423,72 @@ export class ParticlesAndVfx {
             }
           }
           const shock = dive.harpoon.tip === "shock";
-          const count = reducedMotion ? 4 : 12;
+          this.spawn(
+            tx,
+            ty,
+            0,
+            0,
+            0.78,
+            0.28,
+            shock ? 0.36 : 1.0,
+            shock ? 0.96 : 0.92,
+            shock ? 1.0 : 0.48,
+            0.94,
+            PARTICLE_RING,
+            0,
+            1.6,
+            0,
+            6.8,
+          );
+          const count = reducedMotion ? 5 : 16;
           for (let k = 0; k < count; k++) {
             const a = this.rand() * Math.PI * 2;
-            const spd = 2.5 + this.rand() * 6.5;
+            const spd = 2.4 + this.rand() * 6.8;
+            const isBub = k % 4 === 0;
             this.spawn(
               tx,
               ty,
               Math.cos(a) * spd,
               Math.sin(a) * spd,
-              0.14 + this.rand() * 0.18,
-              0.24 + this.rand() * 0.18,
-              shock ? 0.35 : 1.0,
-              shock ? 0.95 : 0.92,
-              shock ? 1.0 : 0.52,
-              0.95,
-              PARTICLE_ORB,
+              isBub ? 0.16 + this.rand() * 0.14 : 0.14 + this.rand() * 0.18,
+              isBub ? 0.48 + this.rand() * 0.26 : 0.24 + this.rand() * 0.18,
+              isBub ? 0.62 : shock ? 0.35 : 1.0,
+              isBub ? 0.98 : shock ? 0.96 : 0.92,
+              isBub ? 1.0 : shock ? 1.0 : 0.48,
+              0.96,
+              isBub ? PARTICLE_BUBBLE : PARTICLE_ORB,
               0,
-              4.2,
-              -0.4,
+              isBub ? 2.1 : 4.2,
+              isBub ? -2.6 : -0.4,
             );
           }
-          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.34);
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.36);
           break;
         }
 
         case "harpoon_deflected": {
-          const count = reducedMotion ? 3 : 8;
+          const count = reducedMotion ? 4 : 10;
           for (let k = 0; k < count; k++) {
             const a = this.rand() * Math.PI * 2;
-            const spd = 3.0 + this.rand() * 5.0;
+            const spd = 3.2 + this.rand() * 5.4;
             this.spawn(
               dive.harpoon.tipX,
               dive.harpoon.tipY,
               Math.cos(a) * spd,
               Math.sin(a) * spd,
-              0.12,
-              0.22,
+              0.13,
+              0.24,
               1.0,
-              0.84,
-              0.42,
-              0.95,
+              0.86,
+              0.40,
+              0.96,
               PARTICLE_SOLID,
               a,
-              5.0,
+              4.8,
               0.8,
             );
           }
-          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.25);
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.26);
           break;
         }
 
@@ -427,24 +496,24 @@ export class ParticlesAndVfx {
           const ang = dive.diver.aimAngleRad;
           const cx = Math.cos(ang);
           const cy = Math.sin(ang);
-          this.spawn(dx + cx * 1.15, dy + cy * 1.15, 0, 0, 0.75, 0.11, 1.0, 0.93, 0.55, 0.92, PARTICLE_ORB, 0, 0, 0);
-          for (let k = 0; k < (reducedMotion ? 2 : 7); k++) {
-            const spread = (this.rand() - 0.5) * 0.7;
-            const spd = 2.8 + this.rand() * 4.5;
+          this.spawn(dx + cx * 1.15, dy + cy * 1.15, 0, 0, 0.88, 0.12, 1.0, 0.94, 0.56, 0.96, PARTICLE_ORB, 0, 0, 0);
+          for (let k = 0; k < (reducedMotion ? 3 : 9); k++) {
+            const spread = (this.rand() - 0.5) * 0.72;
+            const spd = 2.8 + this.rand() * 4.8;
             this.spawn(
               dx + cx * 1.05,
               dy + cy * 1.05,
               Math.cos(ang + spread) * spd,
               Math.sin(ang + spread) * spd,
-              0.11 + this.rand() * 0.12,
-              0.42,
-              0.85,
-              0.98,
+              0.11 + this.rand() * 0.13,
+              0.44,
+              0.72,
+              0.99,
               1.0,
-              0.8,
+              0.84,
               PARTICLE_BUBBLE,
               0,
-              3.1,
+              3.0,
               -2.9,
             );
           }
@@ -456,85 +525,93 @@ export class ParticlesAndVfx {
           const cx = Math.cos(ev.angleRad);
           const cy = Math.sin(ev.angleRad);
           this.spawn(
-            dx + cx * 1.35,
-            dy + cy * 1.35,
-            cx * 1.8,
-            cy * 1.8,
-            2.15,
-            0.16,
-            0.88,
+            dx + cx * 1.38,
+            dy + cy * 1.38,
+            cx * 1.9,
+            cy * 1.9,
+            2.32,
+            0.17,
+            0.78,
             0.99,
             1.0,
-            0.92,
+            0.95,
             PARTICLE_SLASH,
             ev.angleRad,
-            4.0,
+            3.8,
             0,
           );
           break;
         }
 
         case "creature_captured": {
-          for (let k = 0; k < (reducedMotion ? 4 : 14); k++) {
+          const gold = ev.starRank === 3;
+          // Crisp twin capture pop rings + celebratory turquoise bubble & gold shimmer burst
+          this.spawn(dx, dy, 0, 0, 0.92, 0.42, gold ? 1.0 : 0.34, gold ? 0.90 : 0.99, gold ? 0.30 : 0.96, 0.92, PARTICLE_RING, 0, 1.3, 0, 6.6);
+          this.spawn(dx, dy, 0, 0, 0.55, 0.30, 0.88, 1.0, 1.0, 0.85, PARTICLE_RING, 0, 1.6, 0, 4.8);
+          const count = reducedMotion ? 6 : 22;
+          for (let k = 0; k < count; k++) {
             const a = this.rand() * Math.PI * 2;
-            const spd = 1.6 + this.rand() * 4.4;
-            const gold = ev.starRank === 3;
+            const spd = 1.6 + this.rand() * 4.9;
+            const isBub = k % 2 === 0;
             this.spawn(
-              dx,
-              dy,
+              dx + (this.rand() - 0.5) * 0.5,
+              dy + (this.rand() - 0.5) * 0.5,
               Math.cos(a) * spd,
-              Math.sin(a) * spd - 0.8,
-              0.16 + this.rand() * 0.16,
-              0.48 + this.rand() * 0.25,
-              gold ? 1.0 : 0.45,
-              gold ? 0.88 : 0.96,
-              gold ? 0.30 : 0.88,
-              0.95,
-              PARTICLE_ORB,
+              Math.sin(a) * spd - 1.15,
+              isBub ? 0.16 + this.rand() * 0.20 : 0.16 + this.rand() * 0.15,
+              isBub ? 0.62 + this.rand() * 0.36 : 0.48 + this.rand() * 0.25,
+              isBub ? 0.42 : gold ? 1.0 : 0.40,
+              isBub ? 0.98 : gold ? 0.89 : 0.98,
+              isBub ? 1.0 : gold ? 0.28 : 0.92,
+              0.96,
+              isBub ? PARTICLE_BUBBLE : PARTICLE_ORB,
               0,
-              2.5,
-              -1.8,
+              isBub ? 1.6 : 2.5,
+              isBub ? -2.9 : -1.4,
             );
           }
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.22);
           break;
         }
 
         case "oxygen_refilled": {
-          for (let k = 0; k < (reducedMotion ? 5 : 18); k++) {
+          this.spawn(dx, dy, 0, 0, 0.85, 0.46, 0.32, 0.98, 1.0, 0.84, PARTICLE_RING, 0, 1.4, 0, 5.4);
+          for (let k = 0; k < (reducedMotion ? 6 : 22); k++) {
             this.spawn(
-              dx + (this.rand() - 0.5) * 1.8,
+              dx + (this.rand() - 0.5) * 1.9,
               dy + (this.rand() - 0.5) * 1.0,
-              (this.rand() - 0.5) * 1.8,
-              -2.2 - this.rand() * 3.6,
-              0.16 + this.rand() * 0.22,
-              0.65 + this.rand() * 0.45,
-              0.48,
-              0.97,
+              (this.rand() - 0.5) * 1.9,
+              -2.3 - this.rand() * 3.8,
+              0.16 + this.rand() * 0.23,
+              0.68 + this.rand() * 0.48,
+              0.42,
+              0.98,
               1.0,
-              0.92,
+              0.94,
               PARTICLE_BUBBLE,
               0,
               0.8,
-              -2.4,
+              -2.5,
             );
           }
           break;
         }
 
         case "pickup_collected": {
-          for (let k = 0; k < (reducedMotion ? 4 : 12); k++) {
-            const a = (k / 12) * Math.PI * 2;
+          this.spawn(dx, dy, 0, 0, 0.65, 0.34, 1.0, 0.90, 0.38, 0.82, PARTICLE_RING, 0, 1.8, 0, 4.8);
+          for (let k = 0; k < (reducedMotion ? 4 : 14); k++) {
+            const a = (k / 14) * Math.PI * 2;
             this.spawn(
               dx,
               dy,
-              Math.cos(a) * 3.4,
-              Math.sin(a) * 3.4,
-              0.2,
-              0.42,
+              Math.cos(a) * 3.6,
+              Math.sin(a) * 3.6,
+              0.20,
+              0.44,
               1.0,
-              0.88,
-              0.36,
-              0.95,
+              0.89,
+              0.34,
+              0.96,
               PARTICLE_ORB,
               0,
               2.8,
@@ -545,28 +622,32 @@ export class ParticlesAndVfx {
         }
 
         case "diver_damaged": {
-          this.shakeTrauma = Math.min(1, this.shakeTrauma + (ev.cause === "creature" ? 0.65 : 0.24));
+          const isBite = ev.cause === "creature";
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + (isBite ? 0.72 : 0.24));
           this.damagePulse = Math.max(
             this.damagePulse,
-            ev.cause === "creature" ? 1.0 : ev.cause === "hazard" ? 0.78 : 0.48,
+            isBite ? 1.0 : ev.cause === "hazard" ? 0.80 : 0.36,
           );
-          for (let k = 0; k < (reducedMotion ? 4 : 14); k++) {
+          if (isBite) {
+            this.spawn(dx, dy, 0, 0, 0.95, 0.34, 1.0, 0.22, 0.28, 0.92, PARTICLE_RING, 0, 1.5, 0, 7.6);
+          }
+          for (let k = 0; k < (reducedMotion ? 4 : isBite ? 18 : 10); k++) {
             const a = this.rand() * Math.PI * 2;
-            const spd = 2.0 + this.rand() * 5.2;
+            const spd = 2.2 + this.rand() * 5.8;
             this.spawn(
               dx,
               dy,
               Math.cos(a) * spd,
               Math.sin(a) * spd,
-              0.18 + this.rand() * 0.16,
-              0.36,
+              0.18 + this.rand() * 0.18,
+              0.38,
               1.0,
+              0.26,
               0.32,
-              0.36,
-              0.9,
+              0.92,
               PARTICLE_ORB,
               0,
-              3.2,
+              3.0,
               -1.4,
             );
           }
@@ -580,15 +661,13 @@ export class ParticlesAndVfx {
   }
 
   update(dt: number, state: SimState, camX: number, camY: number, settings: RenderSettings): void {
-    // Decay creature white flash slots
     for (let i = 0; i < FLASH_SLOTS; i++) {
       const rem = this.flashTime[i] ?? 0;
       if (rem > 0) this.flashTime[i] = Math.max(0, rem - dt);
     }
 
-    // Decay trauma-squared camera shake & crimson hit-vignette pulse
-    this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.1);
-    this.damagePulse = Math.max(0, this.damagePulse - dt * 2.4);
+    this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.05);
+    this.damagePulse = Math.max(0, this.damagePulse - dt * 1.9);
     if (settings.reducedMotion || this.shakeTrauma <= 0.001) {
       this.shakeX = 0;
       this.shakeY = 0;
@@ -598,51 +677,80 @@ export class ParticlesAndVfx {
       this.shakeY = (this.rand() * 2 - 1) * mag;
     }
 
-    // Emit ambient diver regulator bubbles, dash plume, clam fizz & sunlit marine snow
     const dive = state.dive;
     if (dive && !state.paused) {
-      const rate = dive.diver.dashActive ? 0.035 : 0.24;
+      // Regulator exhalation bubbles drifting gracefully upward from mask
+      const rate = dive.diver.dashActive ? 0.04 : 0.20;
       this.breatheAccum += dt;
       while (this.breatheAccum >= rate) {
         this.breatheAccum -= rate;
-        const backX = dive.diver.dashActive ? -dive.diver.facing * 0.85 : dive.diver.facing * 0.45;
         this.spawn(
-          dive.diver.x + backX + (this.rand() - 0.5) * 0.25,
-          dive.diver.y - 0.18 + (this.rand() - 0.5) * 0.2,
-          (this.rand() - 0.5) * 0.7 - (dive.diver.dashActive ? dive.diver.vx * 0.2 : 0),
-          -1.4 - this.rand() * 1.4,
-          dive.diver.dashActive ? 0.14 + this.rand() * 0.14 : 0.11 + this.rand() * 0.11,
-          0.7 + this.rand() * 0.65,
-          0.76,
-          0.97,
+          dive.diver.x + dive.diver.facing * 0.56 + (this.rand() - 0.5) * 0.18,
+          dive.diver.y - 0.22 + (this.rand() - 0.5) * 0.14,
+          (this.rand() - 0.5) * 0.55 - dive.diver.vx * 0.08,
+          -1.45 - this.rand() * 1.35,
+          0.11 + this.rand() * 0.13,
+          0.78 + this.rand() * 0.65,
+          0.56,
+          0.99,
           1.0,
-          0.78,
+          0.84,
           PARTICLE_BUBBLE,
           0,
-          0.9,
-          -1.85,
+          0.85,
+          -1.9,
         );
       }
 
-      // Ready O2 clam pearls emit inviting drifting aqua bubbles
+      // Crisp turquoise fin-kick bubble & slipstream trail behind diver flippers
+      const swimSpd = Math.hypot(dive.diver.vx, dive.diver.vy);
+      if (swimSpd > 0.65 || dive.diver.dashActive) {
+        const finRate = settings.reducedMotion ? 0.18 : dive.diver.dashActive ? 0.024 : 0.068;
+        this.finAccum += dt;
+        const tailX = dive.diver.x - dive.diver.facing * 1.12;
+        const tailY = dive.diver.y + 0.12;
+        while (this.finAccum >= finRate) {
+          this.finAccum -= finRate;
+          const kickOff = (this.rand() - 0.5) * 0.44;
+          const isPearl = !dive.diver.dashActive && this.rand() < 0.35;
+          this.spawn(
+            tailX + (this.rand() - 0.5) * 0.22,
+            tailY + kickOff,
+            -dive.diver.vx * 0.26 + (this.rand() - 0.5) * 0.65,
+            -dive.diver.vy * 0.18 - 0.55 - this.rand() * 0.75,
+            dive.diver.dashActive ? 0.22 + this.rand() * 0.20 : 0.14 + this.rand() * 0.14,
+            dive.diver.dashActive ? 0.72 + this.rand() * 0.42 : 0.56 + this.rand() * 0.34,
+            0.22,
+            0.97,
+            0.99,
+            dive.diver.dashActive ? 0.94 : 0.82,
+            isPearl ? PARTICLE_ORB : PARTICLE_BUBBLE,
+            0,
+            1.45,
+            isPearl ? -0.6 : -1.75,
+          );
+        }
+      }
+
+      // Ready O2 clam pearls emit inviting rising aqua bubbles
       for (let i = 0; i < dive.oxygenNodes.length; i++) {
         const n = dive.oxygenNodes[i]!;
-        if (n.cooldownTicks === 0 && this.rand() < dt * 2.8) {
+        if (n.cooldownTicks === 0 && this.rand() < dt * 3.1) {
           this.spawn(
-            n.x + (this.rand() - 0.5) * 0.5,
+            n.x + (this.rand() - 0.5) * 0.55,
             n.y - 0.25,
             (this.rand() - 0.5) * 0.4,
-            -1.9 - this.rand() * 1.1,
-            0.13 + this.rand() * 0.14,
+            -1.95 - this.rand() * 1.15,
+            0.13 + this.rand() * 0.15,
             0.95 + this.rand() * 0.5,
-            0.42,
-            0.96,
+            0.34,
+            0.98,
             1.0,
-            0.84,
+            0.88,
             PARTICLE_BUBBLE,
             0,
             0.5,
-            -1.2,
+            -1.25,
           );
         }
       }
@@ -654,44 +762,74 @@ export class ParticlesAndVfx {
     if (isSushiPhase) {
       const sushi = state.sushi;
       if (sushi && !state.paused) {
-        // Gentle fragrant steam rising from cast-iron green tea urn & active kitchen pass
+        let cookingActive = false;
+        for (let i = 0; i < sushi.cookingSlots.length; i++) {
+          if (sushi.cookingSlots[i]!.recipeId !== null) {
+            cookingActive = true;
+            break;
+          }
+        }
         this.breatheAccum += dt;
-        const steamRate = settings.reducedMotion ? 0.36 : 0.14;
+        const steamRate = settings.reducedMotion ? 0.34 : 0.115;
         while (this.breatheAccum >= steamRate) {
           this.breatheAccum -= steamRate;
+          // Fragrant pale-jade steam ribbon drifting from cast-iron green tea urn
           this.spawn(
-            sushi.drinkStationX + 0.28 + (this.rand() - 0.5) * 0.28,
-            -0.65,
-            (this.rand() - 0.5) * 0.24,
-            -0.85 - this.rand() * 0.55,
+            sushi.drinkStationX + 0.22 + (this.rand() - 0.5) * 0.26,
+            -0.68,
+            (this.rand() - 0.5) * 0.26,
+            -0.88 - this.rand() * 0.56,
             0.22 + this.rand() * 0.18,
-            1.05 + this.rand() * 0.45,
-            0.94,
+            1.15 + this.rand() * 0.45,
+            0.88,
             0.99,
-            0.92,
-            0.38,
+            0.90,
+            0.34,
             PARTICLE_ORB,
             0,
-            0.5,
-            -0.35,
+            0.48,
+            -0.36,
+            0.52,
           );
-          const cookingActive = sushi.cookingSlots.some((c) => c.recipeId !== null);
+          // Sizzling warm ivory steam puffs curling beneath Chef Kuro's kitchen pass hood
           if (cookingActive || sushi.passPlates.length > 0) {
             this.spawn(
-              sushi.kitchenPassX + (this.rand() - 0.5) * 1.1,
-              0.05,
-              (this.rand() - 0.5) * 0.3,
-              -0.95 - this.rand() * 0.65,
-              0.24 + this.rand() * 0.2,
-              0.95 + this.rand() * 0.4,
+              sushi.kitchenPassX + (this.rand() - 0.5) * 1.25,
+              -0.05,
+              (this.rand() - 0.5) * 0.36,
+              -1.08 - this.rand() * 0.72,
+              0.28 + this.rand() * 0.24,
+              1.05 + this.rand() * 0.45,
               1.0,
-              0.95,
-              0.84,
-              0.42,
+              0.96,
+              0.86,
+              0.44,
               PARTICLE_ORB,
               0,
-              0.6,
-              -0.35,
+              0.56,
+              -0.38,
+              0.68,
+            );
+          }
+          // Soft ambient savory steam curl rising toward the right-side stainless exhaust hood
+          if (this.rand() < 0.55) {
+            const hoodX = Math.max(9.2, sushi.trashBinX - 0.85);
+            this.spawn(
+              hoodX + (this.rand() - 0.5) * 1.35,
+              -0.42,
+              (this.rand() - 0.5) * 0.22,
+              -0.92 - this.rand() * 0.52,
+              0.24 + this.rand() * 0.22,
+              1.0 + this.rand() * 0.42,
+              0.98,
+              0.95,
+              0.88,
+              0.26,
+              PARTICLE_ORB,
+              0,
+              0.42,
+              -0.34,
+              0.58,
             );
           }
           if (sushi.server.moveMode === "sprint") {
@@ -701,11 +839,11 @@ export class ParticlesAndVfx {
               -sushi.server.facing * (1.2 + this.rand() * 0.9),
               -0.35 - this.rand() * 0.4,
               0.24 + this.rand() * 0.12,
-              0.32,
-              0.98,
+              0.34,
+              0.99,
               0.88,
-              0.68,
-              0.48,
+              0.66,
+              0.50,
               PARTICLE_ORB,
               0,
               3.2,
@@ -715,22 +853,22 @@ export class ParticlesAndVfx {
         }
       }
 
-      // Cozy floating golden lantern dust motes
-      const moteRate = settings.reducedMotion ? 0.36 : 0.16;
+      // Warm floating amber lantern dust motes across the breezy veranda
+      const moteRate = settings.reducedMotion ? 0.34 : 0.14;
       this.moteAccum += dt;
       while (this.moteAccum >= moteRate) {
         this.moteAccum -= moteRate;
         this.spawn(
-          camX + (this.rand() - 0.5) * 22,
-          camY + (this.rand() - 0.5) * 9.5,
-          (this.rand() - 0.5) * 0.32,
-          -0.18 - this.rand() * 0.22,
-          0.11 + this.rand() * 0.08,
+          camX + (this.rand() - 0.5) * 23,
+          camY + (this.rand() - 0.5) * 10,
+          (this.rand() - 0.5) * 0.36,
+          -0.16 - this.rand() * 0.24,
+          0.10 + this.rand() * 0.08,
           2.2 + this.rand() * 1.4,
           1.0,
           0.84,
-          0.46,
-          0.36,
+          0.44,
+          0.38,
           PARTICLE_ORB,
           0,
           0.15,
@@ -738,24 +876,25 @@ export class ParticlesAndVfx {
         );
       }
     } else {
-      // Subtle sunlit plankton dust floating underwater across camera frustum
-      const moteRate = settings.reducedMotion ? 0.22 : 0.08;
+      // Drifting sunlit marine snow (Shallows/Medium) & eerie glowing teal bioluminescent motes (Depths)
+      const moteRate = settings.reducedMotion ? 0.22 : 0.068;
       this.moteAccum += dt;
       while (this.moteAccum >= moteRate) {
         this.moteAccum -= moteRate;
-        const my = camY + (this.rand() - 0.5) * 16;
-        if (my > 0.8) {
+        const my = camY + (this.rand() - 0.5) * 16.5;
+        if (my > 0.7) {
+          const isDeep = my >= 126;
           this.spawn(
-            camX + (this.rand() - 0.5) * 28,
+            camX + (this.rand() - 0.5) * 29,
             my,
-            (this.rand() - 0.5) * 0.45,
-            -0.25 - this.rand() * 0.3,
-            0.09 + this.rand() * 0.08,
-            2.1 + this.rand() * 1.6,
-            0.86,
-            0.99,
-            0.94,
-            0.42,
+            (this.rand() - 0.5) * 0.46,
+            -0.22 - this.rand() * 0.30,
+            isDeep ? 0.11 + this.rand() * 0.10 : 0.09 + this.rand() * 0.08,
+            2.2 + this.rand() * 1.6,
+            isDeep ? 0.22 : 0.84,
+            isDeep ? 0.98 : 0.99,
+            isDeep ? 0.92 : 0.94,
+            isDeep ? 0.56 : 0.42,
             PARTICLE_ORB,
             0,
             0.2,
@@ -782,6 +921,10 @@ export class ParticlesAndVfx {
       this.vy[i] = nvy;
       this.x[i] = (this.x[i] ?? 0) + nvx * dt;
       this.y[i] = (this.y[i] ?? 0) + nvy * dt;
+      const gRate = this.grow[i] ?? 0;
+      if (gRate !== 0) {
+        this.size[i] = (this.size[i] ?? 0.15) + gRate * dt;
+      }
     }
   }
 }
