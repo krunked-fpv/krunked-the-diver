@@ -13,7 +13,7 @@ import {
   type SerializedFile,
 } from "./unityfs-reader.js";
 
-type ProvenanceTag = "extracted" | "measured";
+type ProvenanceTag = "extracted" | "measured" | "estimated" | "design";
 
 interface TaggedValue<T> {
   value: T;
@@ -26,6 +26,53 @@ const tag = <T>(value: T, source: ProvenanceTag, origin: string): TaggedValue<T>
   source,
   origin,
 });
+
+function requireNumber(raw: unknown, label: string): number {
+  if (raw === undefined || raw === null || raw === "") {
+    throw new Error(`Missing extracted numeric field: ${label}`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Non-finite extracted numeric field ${label}: ${String(raw)}`);
+  }
+  return n;
+}
+
+function requireString(raw: unknown, label: string): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new Error(`Missing extracted string field: ${label}`);
+  }
+  return raw;
+}
+
+function countProvenanceTags(root: unknown): Record<ProvenanceTag, number> {
+  const counts: Record<ProvenanceTag, number> = {
+    extracted: 0,
+    measured: 0,
+    estimated: 0,
+    design: 0,
+  };
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    const rec = cur as Record<string, unknown>;
+    const src = rec["source"];
+    if (src === "extracted" || src === "measured" || src === "estimated" || src === "design") {
+      counts[src] += 1;
+    }
+    for (const [k, v] of Object.entries(rec)) {
+      if (k !== "provenanceLegend" && k !== "provenanceSummary") {
+        stack.push(v);
+      }
+    }
+  }
+  return counts;
+}
 
 function parseArgs(argv: string[]): { steamDir: string; outPath: string } {
   let steamDir = process.env["DAVE_STEAM_DIR"] ?? DEFAULT_STEAM_DIR;
@@ -273,6 +320,7 @@ function resolveCabBundle(
 }
 
 function extractOdinDashFields(rawBytes: Uint8Array): {
+  dashLevel: number | null;
   dashSpeedParam: number | null;
   breathDebuffId: number | null;
   animSpeedParam: number | null;
@@ -283,10 +331,12 @@ function extractOdinDashFields(rawBytes: Uint8Array): {
     const idx = buf.indexOf(needle);
     return idx >= 0 ? idx + needle.length : -1;
   };
+  const lPos = readAfterUtf16("dashLevel");
   const dPos = readAfterUtf16("dashSpeedParam");
   const bPos = readAfterUtf16("breathDebuffID");
   const aPos = readAfterUtf16("animSpeedParam");
   return {
+    dashLevel: lPos >= 0 ? buf.readInt32LE(lPos) : null,
     dashSpeedParam: dPos >= 0 ? Number(buf.readFloatLE(dPos).toFixed(4)) : null,
     breathDebuffId: bPos >= 0 ? buf.readInt32LE(bPos) : null,
     animSpeedParam: aPos >= 0 ? Number(buf.readFloatLE(aPos).toFixed(4)) : null,
@@ -397,7 +447,12 @@ function main(): void {
   let moveProp: Record<string, unknown> | null = null;
   let overweightProp: Record<string, unknown> | null = null;
   let harpoonHandler: Record<string, unknown> | null = null;
-  let dashOdin = { dashSpeedParam: null as number | null, breathDebuffId: null as number | null, animSpeedParam: null as number | null };
+  let dashOdin = {
+    dashLevel: null as number | null,
+    dashSpeedParam: null as number | null,
+    breathDebuffId: null as number | null,
+    animSpeedParam: null as number | null,
+  };
 
   if (playerGroupBundle) {
     const pgSf = loadPrimarySerialized(playerGroupBundle, true);
@@ -749,13 +804,50 @@ function main(): void {
     return out;
   };
 
+  const baseMoveSpeed = requireNumber(moveProp?.["moveSpeed"], "moveProperty.asset.moveSpeed");
+  const dashSpeedParam = requireNumber(
+    dashOdin.dashSpeedParam,
+    "InitialStatus.asset.DashAbilityData.dashSpeedParam",
+  );
+  const dashAdditiveEstimate = Number(((baseMoveSpeed + dashSpeedParam) / baseMoveSpeed).toFixed(4));
+  const eveningDurationSec = requireNumber(gv["EveningHours"], "GameConstValue.EveningHours");
+  const nightDivePenaltySec = requireNumber(
+    gv["NightDivingPenalty"],
+    "GameConstValue.NightDivingPenalty",
+  );
+  const recipeMaxLevel = recipeRows.reduce(
+    (max, r) => Math.max(max, requireNumber(r["MaxLevel"], "Recipe.MaxLevel")),
+    0,
+  );
+  const glacialPassageStats = sceneHeightsByArea[13];
+  const suitLv6Depth = requireNumber(
+    subGroups.divingSuit?.find((s) => Number(s["level"]) === 6)?.["maxDepthMeters"],
+    "SubEquipment.divingSuit[level=6].maxDepthMeters",
+  );
+  const suitLv8Depth = requireNumber(
+    subGroups.divingSuit?.find((s) => Number(s["level"]) === 8)?.["maxDepthMeters"],
+    "SubEquipment.divingSuit[level=8].maxDepthMeters",
+  );
+
   const oracle = {
     schemaVersion: 1,
     generatedAtIso: new Date().toISOString(),
     readOnlyPolicy: "Generated strictly read-only from local retail install; gitignored under .diver-assets/.",
     provenanceLegend: {
-      extracted: "Read verbatim from local Unity headers, SerializedFiles, Addressables bundles, or plaintext GameDataSheet JSON tables.",
-      measured: "Baseline gameplay estimate or compiled IL2CPP runtime constant not directly serialized as a standalone float in inspected assets.",
+      extracted:
+        "Read verbatim from local Unity headers, SerializedFiles, Addressables bundles, or plaintext GameDataSheet JSON tables without fallback substitution.",
+      measured:
+        "Reserved strictly for values backed by a recorded runtime measurement against the local retail binary (0 entries recorded in Wave 0).",
+      estimated:
+        "Provisional Wave 0 assumption, unverified formula/proxy, or unextracted runtime constant not directly serialized in inspected assets; NOT retail ground truth.",
+      design:
+        "Original Krunked design choice (for example, original biome anchor palettes), authored independently rather than read from retail data.",
+    },
+    provenanceSummary: {
+      extracted: 0,
+      measured: 0,
+      estimated: 0,
+      design: 0,
     },
     engine: {
       source: "extracted" as const,
@@ -806,54 +898,89 @@ function main(): void {
       timeManager: tag(ggm.timeManager, "extracted", "globalgamemanagers (TimeManager RationalTime)"),
       physics2DGravity: tag(ggm.physics2DGravity, "extracted", "globalgamemanagers (Physics2DSettings)"),
       physics3DGravity: tag(ggm.physics3DGravity, "extracted", "globalgamemanagers (PhysicsManager)"),
-      meterUnit: tag(Number(gv["meter_unit"] ?? 1), "extracted", "GameConstValue.meter_unit"),
-      feetUnit: tag(Number(gv["Feet_unit"] ?? 10), "extracted", "GameConstValue.Feet_unit"),
+      meterUnit: tag(requireNumber(gv["meter_unit"], "GameConstValue.meter_unit"), "extracted", "GameConstValue.meter_unit"),
+      feetUnit: tag(requireNumber(gv["Feet_unit"], "GameConstValue.Feet_unit"), "extracted", "GameConstValue.Feet_unit"),
     },
     diver: {
       swimMovement: {
-        baseMoveSpeedUnitsPerSec: tag(Number(moveProp?.["moveSpeed"] ?? 0), "extracted", "moveProperty.asset"),
-        moveDeceleration: tag(Number(moveProp?.["MoveDeaccelation"] ?? 0), "extracted", "moveProperty.asset"),
-        forceDeceleration: tag(Number(moveProp?.["ForceDeaccelation"] ?? 0), "extracted", "moveProperty.asset"),
-        joystickApplyThreshold: tag(Number(moveProp?.["joystickApplyThreshold"] ?? 0), "extracted", "moveProperty.asset"),
-        joystickDeadzoneThreshold: tag(Number(moveProp?.["joystickDeadzoneThreshold"] ?? 0), "extracted", "moveProperty.asset"),
-        hitFreezeDurationSec: tag(Number(moveProp?.["freezeDuration"] ?? 0), "extracted", "moveProperty.asset"),
-        villageMoveBuffTid: tag(Number(moveProp?.["villageMoveBuffID"] ?? 0), "extracted", "moveProperty.asset"),
-        dashLevel: tag(1, "extracted", "InitialStatus.asset (DashAbilityData)"),
-        dashSpeedParam: tag(dashOdin.dashSpeedParam, "extracted", "InitialStatus.asset (DashAbilityData.dashSpeedParam)"),
-        dashBreathDebuffTid: tag(dashOdin.breathDebuffId, "extracted", "InitialStatus.asset (DashAbilityData.breathDebuffID)"),
-        dashAnimSpeedParam: tag(dashOdin.animSpeedParam, "extracted", "InitialStatus.asset (DashAbilityData.animSpeedParam)"),
+        baseMoveSpeedUnitsPerSec: tag(baseMoveSpeed, "extracted", "moveProperty.asset"),
+        moveDeceleration: tag(requireNumber(moveProp?.["MoveDeaccelation"], "moveProperty.MoveDeaccelation"), "extracted", "moveProperty.asset"),
+        forceDeceleration: tag(requireNumber(moveProp?.["ForceDeaccelation"], "moveProperty.ForceDeaccelation"), "extracted", "moveProperty.asset"),
+        joystickApplyThreshold: tag(requireNumber(moveProp?.["joystickApplyThreshold"], "moveProperty.joystickApplyThreshold"), "extracted", "moveProperty.asset"),
+        joystickDeadzoneThreshold: tag(requireNumber(moveProp?.["joystickDeadzoneThreshold"], "moveProperty.joystickDeadzoneThreshold"), "extracted", "moveProperty.asset"),
+        hitFreezeDurationSec: tag(requireNumber(moveProp?.["freezeDuration"], "moveProperty.freezeDuration"), "extracted", "moveProperty.asset"),
+        villageMoveBuffTid: tag(requireNumber(moveProp?.["villageMoveBuffID"], "moveProperty.villageMoveBuffID"), "extracted", "moveProperty.asset"),
+        dashLevel:
+          dashOdin.dashLevel !== null
+            ? tag(dashOdin.dashLevel, "extracted", "InitialStatus.asset (DashAbilityData.dashLevel)")
+            : tag(null, "estimated", "dashLevel field not directly decoded from Odin SerializedBytes; not hardcoded as extracted"),
+        dashSpeedParam: tag(dashSpeedParam, "extracted", "InitialStatus.asset (DashAbilityData.dashSpeedParam)"),
+        dashBreathDebuffTid: tag(
+          requireNumber(dashOdin.breathDebuffId, "InitialStatus.asset.DashAbilityData.breathDebuffID"),
+          "extracted",
+          "InitialStatus.asset (DashAbilityData.breathDebuffID)",
+        ),
+        dashAnimSpeedParam: tag(
+          requireNumber(dashOdin.animSpeedParam, "InitialStatus.asset.DashAbilityData.animSpeedParam"),
+          "extracted",
+          "InitialStatus.asset (DashAbilityData.animSpeedParam)",
+        ),
         dashEffectiveMultiplier: tag(
-          1.4913,
-          "measured",
-          "Estimated (2.3 + 1.13) / 2.3 additive dash modifier; exact operator lives inside compiled IL2CPP PlayerCharacter",
+          dashAdditiveEstimate,
+          "estimated",
+          "Unverified estimate assuming additive (baseMoveSpeed + dashSpeedParam) / baseMoveSpeed; exact operator is compiled inside IL2CPP PlayerCharacter",
         ),
         swimAccelerationUnitsPerSec2: tag(
           10.0,
-          "measured",
-          "Matches companion diver NPC _moveAcceleration=10.0 in shared diving bundle",
+          "estimated",
+          "Provisional tuning assumption (not extracted from PlayerCharacter.asset and not backed by a recorded runtime measurement)",
         ),
       },
       oxygenAndPressure: {
-        warningPercent: tag(Number(gv["warning_percent"] ?? 0.3), "extracted", "GameConstValue.warning_percent"),
-        urgentWarningPercent: tag(Number(gv["urgent_warning_Percent"] ?? 0.1), "extracted", "GameConstValue.urgent_warning_Percent"),
-        warningOxygenCap: tag(Number(gv["Warning_Oxygen_MaxValue"] ?? 50), "extracted", "GameConstValue.Warning_Oxygen_MaxValue"),
-        urgentWarningOxygenCap: tag(Number(gv["Urgent_Warning_Oxygen_MaxValue"] ?? 17), "extracted", "GameConstValue.Urgent_Warning_Oxygen_MaxValue"),
-        depthWarningBufferMeters: tag(Number(gv["depth_warning_notify"] ?? 10), "extracted", "GameConstValue.depth_warning_notify"),
-        maxLimitDepthOverMeters: tag(Number(gv["Max_Limit_Depth"] ?? 15), "extracted", "GameConstValue.Max_Limit_Depth"),
-        normalDepthDamage: tag(Number(gv["Nomal_Depth_Damage"] ?? 1), "extracted", "GameConstValue.Nomal_Depth_Damage"),
-        dangerDepthDamage: tag(Number(gv["Danger_Depth_Damage"] ?? 2), "extracted", "GameConstValue.Danger_Depth_Damage"),
-        limitDepthDamage: tag(Number(gv["Limit_Depth_Damage"] ?? 4), "extracted", "GameConstValue.Limit_Depth_Damage"),
-        surfaceReturnHoldSec: tag(Number(gv["cobraship_returntime"] ?? 2), "extracted", "GameConstValue.cobraship_returntime"),
-        divingWaitTimeSec: tag(Number(divingCfg?.["divingWaitTime"] ?? 3), "extracted", "DivingConfig.asset"),
-        idleDrainO2PerSec: tag(1.0, "measured", "Runtime breath drain curve resolved inside compiled IL2CPP"),
-        swimDrainO2PerSec: tag(1.5, "measured", "Runtime swim exertion multiplier resolved inside compiled IL2CPP"),
-        dashDrainO2PerSec: tag(3.5, "measured", "Runtime dash breathDebuffID 14083302 drain per second"),
-        pressureTickIntervalSec: tag(1.0, "measured", "Standard 1 Hz depth pressure tick paired with Nomal/Danger/Limit_Depth_Damage"),
+        warningPercent: tag(requireNumber(gv["warning_percent"], "GameConstValue.warning_percent"), "extracted", "GameConstValue.warning_percent"),
+        urgentWarningPercent: tag(requireNumber(gv["urgent_warning_Percent"], "GameConstValue.urgent_warning_Percent"), "extracted", "GameConstValue.urgent_warning_Percent"),
+        warningOxygenCap: tag(requireNumber(gv["Warning_Oxygen_MaxValue"], "GameConstValue.Warning_Oxygen_MaxValue"), "extracted", "GameConstValue.Warning_Oxygen_MaxValue"),
+        urgentWarningOxygenCap: tag(requireNumber(gv["Urgent_Warning_Oxygen_MaxValue"], "GameConstValue.Urgent_Warning_Oxygen_MaxValue"), "extracted", "GameConstValue.Urgent_Warning_Oxygen_MaxValue"),
+        depthWarningBufferMeters: tag(requireNumber(gv["depth_warning_notify"], "GameConstValue.depth_warning_notify"), "extracted", "GameConstValue.depth_warning_notify"),
+        maxLimitDepthOverMeters: tag(requireNumber(gv["Max_Limit_Depth"], "GameConstValue.Max_Limit_Depth"), "extracted", "GameConstValue.Max_Limit_Depth"),
+        normalDepthDamage: tag(requireNumber(gv["Nomal_Depth_Damage"], "GameConstValue.Nomal_Depth_Damage"), "extracted", "GameConstValue.Nomal_Depth_Damage"),
+        dangerDepthDamage: tag(requireNumber(gv["Danger_Depth_Damage"], "GameConstValue.Danger_Depth_Damage"), "extracted", "GameConstValue.Danger_Depth_Damage"),
+        limitDepthDamage: tag(requireNumber(gv["Limit_Depth_Damage"], "GameConstValue.Limit_Depth_Damage"), "extracted", "GameConstValue.Limit_Depth_Damage"),
+        surfaceReturnHoldSec: tag(requireNumber(gv["cobraship_returntime"], "GameConstValue.cobraship_returntime"), "extracted", "GameConstValue.cobraship_returntime"),
+        divingWaitTimeSec: tag(requireNumber(divingCfg?.["divingWaitTime"], "DivingConfig.divingWaitTime"), "extracted", "DivingConfig.asset"),
+        idleDrainO2PerSec: tag(
+          1.0,
+          "estimated",
+          "Provisional tuning placeholder; runtime idle O2 drain is not serialized in inspected GameDataSheet or CharacterProperty assets",
+        ),
+        swimDrainO2PerSec: tag(
+          1.5,
+          "estimated",
+          "Provisional tuning placeholder; runtime swim O2 drain is not serialized in inspected assets",
+        ),
+        dashDrainO2PerSec: tag(
+          3.5,
+          "estimated",
+          "Provisional tuning placeholder for dash breathDebuffID 14083302; debuff magnitude was not found in plaintext GameDataSheet tables",
+        ),
+        pressureTickIntervalSec: tag(
+          1.0,
+          "estimated",
+          "Provisional 1 Hz pressure interval assumption paired with extracted Nomal/Danger/Limit_Depth_Damage; not directly extracted or measured",
+        ),
       },
       overweight: {
         debuffs: tag(overweightProp?.["_debuffs"] ?? [], "extracted", "OverweightProperty.asset"),
-        tier0SpeedMultiplier: tag(0.7, "measured", "Estimated speed scale for buff TID 14083201 (above cargoCapacityKg)"),
-        tier1SpeedMultiplier: tag(0.4, "measured", "Estimated speed scale for buff TID 14083202 (at/above overweightLimitKg)"),
+        tier0SpeedMultiplier: tag(
+          0.7,
+          "estimated",
+          "Provisional speed multiplier for buff TID 14083201 (above cargoCapacityKg); buff effect was not found in plaintext GameDataSheet tables",
+        ),
+        tier1SpeedMultiplier: tag(
+          0.4,
+          "estimated",
+          "Provisional speed multiplier for buff TID 14083202 (at/above overweightLimitKg); buff effect was not found in plaintext GameDataSheet tables",
+        ),
         note: "Exact kg breakpoints per cargo upgrade tier are extracted under weaponsAndProgression.iDiver.cargoBox.",
       },
     },
@@ -861,59 +988,74 @@ function main(): void {
       depthZones: [
         {
           id: "blue_hole_shallows",
-          rangeMeters: tag([0, 50], "extracted", "FishFarmArea[1] / SourcePath 1040003"),
+          rangeMeters: tag([0, 50], "extracted", "FishFarmArea[1] detailKey=0-50m / SourcePath 1040003"),
           sceneAreaCode: tag(10, "extracted", "GameScene A*"),
           sceneStats: tag(sceneHeightsByArea[10] ?? null, "extracted", "GameScene Height"),
           suitGateLevel: tag(1, "extracted", "SubEquipment 3060101 (40m) / 3060102 (80m)"),
-          paletteHex: tag(["#48CAE4", "#0096C7", "#023E8A", "#90E0EF", "#F4A261"], "measured", "Original Krunked sunlit reef anchor palette"),
+          paletteHex: tag(["#48CAE4", "#0096C7", "#023E8A", "#90E0EF", "#F4A261"], "design", "Original Krunked sunlit reef anchor palette (not retail data)"),
         },
         {
           id: "blue_hole_medium",
-          rangeMeters: tag([50, 130], "extracted", "FishFarmArea[2] / SourcePath 1040004"),
+          rangeMeters: tag([50, 130], "extracted", "FishFarmArea[2] detailKey=50-130m / SourcePath 1040004"),
           sceneAreaCode: tag(11, "extracted", "GameScene B*"),
           sceneStats: tag(sceneHeightsByArea[11] ?? null, "extracted", "GameScene Height"),
           suitGateLevel: tag(3, "extracted", "SubEquipment 3060103 (150m)"),
-          paletteHex: tag(["#0077B6", "#023E8A", "#031D44", "#2EC4B6", "#E9C46A"], "measured", "Original Krunked twilight kelp anchor palette"),
+          paletteHex: tag(["#0077B6", "#023E8A", "#031D44", "#2EC4B6", "#E9C46A"], "design", "Original Krunked twilight kelp anchor palette (not retail data)"),
         },
         {
           id: "blue_hole_depths",
-          rangeMeters: tag([130, 250], "extracted", "FishFarmArea[3] / SourcePath 1040007"),
+          rangeMeters: tag([130, 250], "extracted", "FishFarmArea[3] detailKey=130-250m / SourcePath 1040007"),
           sceneAreaCode: tag(12, "extracted", "GameScene C*"),
           sceneStats: tag(sceneHeightsByArea[12] ?? null, "extracted", "GameScene Height"),
           suitGateLevel: tag(4, "extracted", "SubEquipment 3060104 (230m)"),
-          paletteHex: tag(["#0B132B", "#1C2541", "#090C1A", "#5BC0BE", "#C77DFF"], "measured", "Original Krunked bioluminescent abyss palette"),
+          paletteHex: tag(["#0B132B", "#1C2541", "#090C1A", "#5BC0BE", "#C77DFF"], "design", "Original Krunked bioluminescent abyss palette (not retail data)"),
         },
         {
           id: "glacial_passage",
-          rangeMeters: tag([250, 373], "extracted", "GameScene GlacialPassage_Area01..03"),
+          rangeMeters: tag(
+            [
+              requireNumber(glacialPassageStats?.minH, "sceneHeightsByArea[13].minH"),
+              requireNumber(glacialPassageStats?.maxH, "sceneHeightsByArea[13].maxH"),
+            ],
+            "extracted",
+            "GameScene GlacialPassage_Area01..03 (minH..maxH)",
+          ),
           sceneAreaCode: tag(13, "extracted", "GameScene GlacialPassage*"),
-          sceneStats: tag(sceneHeightsByArea[13] ?? null, "extracted", "GameScene Height"),
+          sceneStats: tag(glacialPassageStats ?? null, "extracted", "GameScene Height"),
           suitGateLevel: tag(5, "extracted", "SubEquipment 3060105 (375m)"),
-          paletteHex: tag(["#1D3557", "#2B4C7E", "#102138", "#A8DADC", "#E0FBFC"], "measured", "Original Krunked frost trench palette"),
+          paletteHex: tag(["#1D3557", "#2B4C7E", "#102138", "#A8DADC", "#E0FBFC"], "design", "Original Krunked frost trench palette (not retail data)"),
         },
         {
           id: "glacial_area",
-          rangeMeters: tag([373, 540], "extracted", "GameScene GlacialArea_* + SubEquipment 3060106"),
+          rangeMeters: tag(
+            [requireNumber(glacialPassageStats?.maxH, "sceneHeightsByArea[13].maxH"), suitLv6Depth],
+            "extracted",
+            "GameScene area 13 maxH to SubEquipment divingSuit Lv.6 maxDepthMeters",
+          ),
           sceneAreaCode: tag(14, "extracted", "GameScene GlacialArea*"),
           sceneStats: tag(sceneHeightsByArea[14] ?? null, "extracted", "GameScene Height"),
           suitGateLevel: tag(6, "extracted", "SubEquipment 3060106 (540m)"),
-          paletteHex: tag(["#244B6E", "#16324F", "#0D1F33", "#CAF0F8", "#72EFDD"], "measured", "Original Krunked glacial basin palette"),
+          paletteHex: tag(["#244B6E", "#16324F", "#0D1F33", "#CAF0F8", "#72EFDD"], "design", "Original Krunked glacial basin palette (not retail data)"),
         },
         {
           id: "hydrothermal_vents",
-          rangeMeters: tag([540, 800], "extracted", "FishFarmArea[6] (LA) + SubEquipment 3060502 (800m)"),
+          rangeMeters: tag(
+            [suitLv6Depth, suitLv8Depth],
+            "extracted",
+            "SubEquipment divingSuit Lv.6 maxDepthMeters to Lv.8 maxDepthMeters (FishFarmArea[6] LA)",
+          ),
           sceneAreaCode: tag(14, "extracted", "Lower GlacialArea / LA source tag 1040019"),
-          sceneStats: tag(null, "measured", "Extended thermal basin depth band capped at suit Lv.8 (800m)"),
+          sceneStats: tag(null, "estimated", "No distinct GameScene Height area code extracted for lower thermal basin"),
           suitGateLevel: tag(8, "extracted", "SubEquipment 3060502 (800m)"),
-          paletteHex: tag(["#2B1918", "#4A1C1A", "#140A0A", "#FF6B35", "#FFD166"], "measured", "Original Krunked hydrothermal vent palette"),
+          paletteHex: tag(["#2B1918", "#4A1C1A", "#140A0A", "#FF6B35", "#FFD166"], "design", "Original Krunked hydrothermal vent palette (not retail data)"),
         },
         {
           id: "night_blue_hole",
           rangeMeters: tag([0, 130], "extracted", "FishFarmArea[7] (IsNightArea=true, Simple_Source_130)"),
           sceneAreaCode: tag(10, "extracted", "GameScene A*_Night / B*_Night"),
           sceneStats: tag(sceneHeightsByArea[10] ?? null, "extracted", "GameScene Night Height"),
-          suitGateLevel: tag(1, "extracted", "Unlocked via night diving slot"),
-          paletteHex: tag(["#0B192C", "#07111F", "#03070E", "#38BDF8", "#F43F5E"], "measured", "Original Krunked nocturnal dive palette"),
+          suitGateLevel: tag(1, "estimated", "Base suit tier assumption; night dive entry is gated by night slot unlock rather than a separate suit row"),
+          paletteHex: tag(["#0B192C", "#07111F", "#03070E", "#38BDF8", "#F43F5E"], "design", "Original Krunked nocturnal dive palette (not retail data)"),
         },
       ],
       fishFarmAreas: tag(
@@ -929,23 +1071,23 @@ function main(): void {
       ),
       timeOfDaySlots: tag(
         {
-          morning: { enumIndex: 0, label: gv["TodayMorningTime"] ?? "6:00:52 AM", diveAllowed: true },
-          afternoon: { enumIndex: 1, label: gv["TodayAfternoonTime"] ?? "12:00:52 PM", diveAllowed: true },
+          morning: { enumIndex: 0, label: requireString(gv["TodayMorningTime"], "GameConstValue.TodayMorningTime"), diveAllowed: true },
+          afternoon: { enumIndex: 1, label: requireString(gv["TodayAfternoonTime"], "GameConstValue.TodayAfternoonTime"), diveAllowed: true },
           evening: {
             enumIndex: 2,
-            startLabel: gv["TodayEveningStartTime"] ?? "6:00:52 PM",
-            endLabel: gv["TodayEveningEndTime"] ?? "11:00:52 PM",
-            maxNightDivingCount: Number(gv["MaxNightDivingCount"] ?? 1),
-            serviceDurationSec: Number(gv["EveningHours"] ?? 90),
-            nightDivePenaltySec: Number(gv["NightDivingPenalty"] ?? 36),
+            startLabel: requireString(gv["TodayEveningStartTime"], "GameConstValue.TodayEveningStartTime"),
+            endLabel: requireString(gv["TodayEveningEndTime"], "GameConstValue.TodayEveningEndTime"),
+            maxNightDivingCount: requireNumber(gv["MaxNightDivingCount"], "GameConstValue.MaxNightDivingCount"),
+            serviceDurationSec: eveningDurationSec,
+            nightDivePenaltySec,
             eveningWarningRemainingRatio: eveningWarningValue,
           },
           weather: {
             enumValues: ["Sunny", "Rain", "HeavyRain", "Fog"],
-            forecastDays: Number(gv["Weather_Forecast_Days"] ?? 2),
-            sunnyRate: Number(gv["Weather_Sunny_Rate"] ?? 0.8),
-            rainyRate: Number(gv["Weather_Rainy_Rate"] ?? 0.2),
-            fogMinIntervalDays: Number(gv["weather_fog_minimum_interval_days"] ?? 6),
+            forecastDays: requireNumber(gv["Weather_Forecast_Days"], "GameConstValue.Weather_Forecast_Days"),
+            sunnyRate: requireNumber(gv["Weather_Sunny_Rate"], "GameConstValue.Weather_Sunny_Rate"),
+            rainyRate: requireNumber(gv["Weather_Rainy_Rate"], "GameConstValue.Weather_Rainy_Rate"),
+            fogMinIntervalDays: requireNumber(gv["weather_fog_minimum_interval_days"], "GameConstValue.weather_fog_minimum_interval_days"),
           },
         },
         "extracted",
@@ -962,8 +1104,8 @@ function main(): void {
           ExchangeMedium: { star1: 2, star2: 3, star3: 5 },
           ExchangeLarge: { star1: 3, star2: 5, star3: 7 },
         },
-        "measured",
-        "Standard 1-star (lethal gun/blade) / 2-star (harpoon) / 3-star (intact tranq/net) fillet multipliers keyed by extracted Items.DataExchangeFormula",
+        "estimated",
+        "Provisional 1-star / 2-star / 3-star fillet yield assumption keyed by extracted Items.DataExchangeFormula names; exact formula rules were not found in inspected plaintext tables",
       ),
       species,
     },
@@ -971,30 +1113,30 @@ function main(): void {
       equipmentItemTypeCounts: tag(equipTypeCounts, "extracted", "DR_GameData_Equipment.EquipmentItem"),
       subWeaponCaps: tag(
         {
-          maxPower: Number(gv["SubWeaponMaxPower"] ?? 100),
-          maxDistance: Number(gv["SubWeaponMaxDistance"] ?? 100),
-          maxAmmo: Number(gv["SubWeaponMaxAmmo"] ?? 99),
+          maxPower: requireNumber(gv["SubWeaponMaxPower"], "GameConstValue.SubWeaponMaxPower"),
+          maxDistance: requireNumber(gv["SubWeaponMaxDistance"], "GameConstValue.SubWeaponMaxDistance"),
+          maxAmmo: requireNumber(gv["SubWeaponMaxAmmo"], "GameConstValue.SubWeaponMaxAmmo"),
         },
         "extracted",
         "GameConstValue",
       ),
       harpoonPhysics: tag(
         {
-          recallSpeed: Number(harpoonHandler?.["recallSpeed"] ?? 0),
-          hookPullSpeed: Number(harpoonHandler?.["hookPullSpeed"] ?? 0),
-          reflectForce: Number(harpoonHandler?.["reflectForce"] ?? 0),
-          reflectionTimeSec: Number(harpoonHandler?.["reflectionTime"] ?? 0),
-          missingZoomReleaseTimeSec: Number(harpoonHandler?.["missingZoomReleaseTime"] ?? 0),
-          pushBackDist: Number(harpoonHandler?.["pushBackDist"] ?? 0),
-          pushBackAngleDeg: Number(harpoonHandler?.["pushBackAngle"] ?? 0),
-          shockResistHandicap: Number(harpoonHandler?.["shockResistHandicap"] ?? 0),
-          shockTimeHandicap: Number(harpoonHandler?.["shockTimeHandicap"] ?? 0),
-          shockStunTimeSec: Number(harpoonHandler?.["shockStunTime"] ?? 0),
-          pointerIntervalTimeSec: Number(harpoonHandler?.["pointerIntervalTime"] ?? 0),
-          resetTermSec: Number(harpoonHandler?.["resetTerm"] ?? 0),
-          greenZoneTap: Number(harpoonHandler?.["greenZoneTap"] ?? 0),
-          yellowZoneTap: Number(harpoonHandler?.["yellowZoneTap"] ?? 0),
-          orangeZoneTap: Number(harpoonHandler?.["orangeZoneTap"] ?? 0),
+          recallSpeed: requireNumber(harpoonHandler?.["recallSpeed"], "HarpoonHandler.recallSpeed"),
+          hookPullSpeed: requireNumber(harpoonHandler?.["hookPullSpeed"], "HarpoonHandler.hookPullSpeed"),
+          reflectForce: requireNumber(harpoonHandler?.["reflectForce"], "HarpoonHandler.reflectForce"),
+          reflectionTimeSec: requireNumber(harpoonHandler?.["reflectionTime"], "HarpoonHandler.reflectionTime"),
+          missingZoomReleaseTimeSec: requireNumber(harpoonHandler?.["missingZoomReleaseTime"], "HarpoonHandler.missingZoomReleaseTime"),
+          pushBackDist: requireNumber(harpoonHandler?.["pushBackDist"], "HarpoonHandler.pushBackDist"),
+          pushBackAngleDeg: requireNumber(harpoonHandler?.["pushBackAngle"], "HarpoonHandler.pushBackAngle"),
+          shockResistHandicap: requireNumber(harpoonHandler?.["shockResistHandicap"], "HarpoonHandler.shockResistHandicap"),
+          shockTimeHandicap: requireNumber(harpoonHandler?.["shockTimeHandicap"], "HarpoonHandler.shockTimeHandicap"),
+          shockStunTimeSec: requireNumber(harpoonHandler?.["shockStunTime"], "HarpoonHandler.shockStunTime"),
+          pointerIntervalTimeSec: requireNumber(harpoonHandler?.["pointerIntervalTime"], "HarpoonHandler.pointerIntervalTime"),
+          resetTermSec: requireNumber(harpoonHandler?.["resetTerm"], "HarpoonHandler.resetTerm"),
+          greenZoneTap: requireNumber(harpoonHandler?.["greenZoneTap"], "HarpoonHandler.greenZoneTap"),
+          yellowZoneTap: requireNumber(harpoonHandler?.["yellowZoneTap"], "HarpoonHandler.yellowZoneTap"),
+          orangeZoneTap: requireNumber(harpoonHandler?.["orangeZoneTap"], "HarpoonHandler.orangeZoneTap"),
           stickStruggleLevels: stickQte?.["datas"] ?? [],
         },
         "extracted",
@@ -1015,40 +1157,39 @@ function main(): void {
     sushiBar: {
       serviceConstants: tag(
         {
-          eveningDurationSec: Number(gv["EveningHours"] ?? 90),
-          nightDivePenaltySec: Number(gv["NightDivingPenalty"] ?? 36),
-          remainingAfterNightDiveSec:
-            Number(gv["EveningHours"] ?? 90) - Number(gv["NightDivingPenalty"] ?? 36),
-          lastSpurtRemainingRatio: eveningWarningValue,
-          maxTables: Number(gv["Max_Sushibar_Table"] ?? 14),
-          tableCleanTimeSec: Number(gv["Max_Sushibar_CleanTime"] ?? 2),
-          trashHoldTimeSec: staffDaveTrashHoldSec,
-          servingOffsetUnits,
-          tipCostRate: Number(gv["GiveTip_Cost_Rate"] ?? 0.1),
-          tipChanceFactor: Number(gv["GiveTip_Chance_Factor"] ?? 0.0075),
-          minTipRecipePrice: Number(gv["Min_Tip_Recipe_Price"] ?? 3),
-          tableChanceFactor: Number(gv["Sushibar_Table_Chance_Factor"] ?? 0.005),
-          customerFavourMiddle: Number(gv["Customer_Favour_Middle"] ?? 40),
-          customerFavourHigh: Number(gv["Customer_Favour_High"] ?? 80),
-          staffReturnHallMultiplier: Number(gv["Staff_Return_Hall_Variable"] ?? 1.3),
-          offlineLikeMultiplier: Number(gv["Offline_Like_Variable"] ?? 0.8),
-          defaultMenuRating: Number(gv["DefalutMenuRating"] ?? 2),
-          minPartyCustomerCount: Number(gv["MinPartyCustomerCount"] ?? 4),
-          maxPartyCustomerCount: Number(gv["MaxPartyCustomerCount"] ?? 7),
-          enterPartyCustomerRate: Number(gv["EnterPartyCustomerRate"] ?? 0.7),
-          startGold: Number(gv["Start_Gold"] ?? -100),
+          eveningDurationSec,
+          nightDivePenaltySec,
+          remainingAfterNightDiveSec: eveningDurationSec - nightDivePenaltySec,
+          lastSpurtRemainingRatio: requireNumber(eveningWarningValue, "DR_SushiBar.eveningWarningValue"),
+          maxTables: requireNumber(gv["Max_Sushibar_Table"], "GameConstValue.Max_Sushibar_Table"),
+          tableCleanTimeSec: requireNumber(gv["Max_Sushibar_CleanTime"], "GameConstValue.Max_Sushibar_CleanTime"),
+          trashHoldTimeSec: requireNumber(staffDaveTrashHoldSec, "Staff_Dave.trashHoldTime"),
+          servingOffsetUnits: requireNumber(servingOffsetUnits, "DR_SushiBar.m_ServingOffset"),
+          tipCostRate: requireNumber(gv["GiveTip_Cost_Rate"], "GameConstValue.GiveTip_Cost_Rate"),
+          tipChanceFactor: requireNumber(gv["GiveTip_Chance_Factor"], "GameConstValue.GiveTip_Chance_Factor"),
+          minTipRecipePrice: requireNumber(gv["Min_Tip_Recipe_Price"], "GameConstValue.Min_Tip_Recipe_Price"),
+          tableChanceFactor: requireNumber(gv["Sushibar_Table_Chance_Factor"], "GameConstValue.Sushibar_Table_Chance_Factor"),
+          customerFavourMiddle: requireNumber(gv["Customer_Favour_Middle"], "GameConstValue.Customer_Favour_Middle"),
+          customerFavourHigh: requireNumber(gv["Customer_Favour_High"], "GameConstValue.Customer_Favour_High"),
+          staffReturnHallMultiplier: requireNumber(gv["Staff_Return_Hall_Variable"], "GameConstValue.Staff_Return_Hall_Variable"),
+          offlineLikeMultiplier: requireNumber(gv["Offline_Like_Variable"], "GameConstValue.Offline_Like_Variable"),
+          defaultMenuRating: requireNumber(gv["DefalutMenuRating"], "GameConstValue.DefalutMenuRating"),
+          minPartyCustomerCount: requireNumber(gv["MinPartyCustomerCount"], "GameConstValue.MinPartyCustomerCount"),
+          maxPartyCustomerCount: requireNumber(gv["MaxPartyCustomerCount"], "GameConstValue.MaxPartyCustomerCount"),
+          enterPartyCustomerRate: requireNumber(gv["EnterPartyCustomerRate"], "GameConstValue.EnterPartyCustomerRate"),
+          startGold: requireNumber(gv["Start_Gold"], "GameConstValue.Start_Gold"),
         },
         "extracted",
         "GameConstValue + DR_SushiBar.unity + Staff_Dave.prefab",
       ),
       serverMovement: tag(
         {
-          defaultSpeed: staffDaveDefaultSpeed,
-          staminaInit: Number(staffDaveMoveData?.["staminaInit"] ?? 100),
-          staminaMax: Number(staffDaveMoveData?.["staminaMax"] ?? 100),
-          staminaZeroPenaltyTimeSec: Number(staffDaveMoveData?.["staminaZeroPenaltyTime"] ?? 1.2),
-          staminaZeroPenaltyRecover: Number(staffDaveMoveData?.["staminaZeroPenaltyRecover"] ?? 20),
-          moveThreshold: Number(staffDaveMoveData?.["moveThreshold"] ?? 0.2),
+          defaultSpeed: requireNumber(staffDaveDefaultSpeed, "Staff_Dave.speed"),
+          staminaInit: requireNumber(staffDaveMoveData?.["staminaInit"], "DaveMoveDataData.staminaInit"),
+          staminaMax: requireNumber(staffDaveMoveData?.["staminaMax"], "DaveMoveDataData.staminaMax"),
+          staminaZeroPenaltyTimeSec: requireNumber(staffDaveMoveData?.["staminaZeroPenaltyTime"], "DaveMoveDataData.staminaZeroPenaltyTime"),
+          staminaZeroPenaltyRecover: requireNumber(staffDaveMoveData?.["staminaZeroPenaltyRecover"], "DaveMoveDataData.staminaZeroPenaltyRecover"),
+          moveThreshold: requireNumber(staffDaveMoveData?.["moveThreshold"], "DaveMoveDataData.moveThreshold"),
           modes: staffDaveMoveData?.["_datas"] ?? [],
         },
         "extracted",
@@ -1056,24 +1197,24 @@ function main(): void {
       ),
       greenTeaPour: tag(
         {
-          preCheckDelaySec: Number(greenTeaChecker?.["m_PreCheckDelay"] ?? 0.7),
-          autoCheckTimeSec: Number(greenTeaChecker?.["m_AutoCheckTime"] ?? 15),
-          maxCountInGlass: Number(greenTeaChecker?.["m_MaxCountInGlass"] ?? 250),
+          preCheckDelaySec: requireNumber(greenTeaChecker?.["m_PreCheckDelay"], "greenTeaChecker.m_PreCheckDelay"),
+          autoCheckTimeSec: requireNumber(greenTeaChecker?.["m_AutoCheckTime"], "greenTeaChecker.m_AutoCheckTime"),
+          maxCountInGlass: requireNumber(greenTeaChecker?.["m_MaxCountInGlass"], "greenTeaChecker.m_MaxCountInGlass"),
           resultGoodRangeHint: greenTeaChecker?.["m_ResultGoodRange"] ?? null,
           thresholds: greenTeaTable?.["m_Probability"] ?? [],
           bands: greenTeaTable?.["m_OriginObj"] ?? [],
           payoutMultipliers: toPairMap(liquidRates),
           drinkBasePayByBit: toPairMap(liquidPay),
-          exitAfterDelaySec: Number(liquidSettings?.["m_ExitAfterDelay"] ?? 1.1),
+          exitAfterDelaySec: requireNumber(liquidSettings?.["m_ExitAfterDelay"], "QTECoreLiquidSettings.m_ExitAfterDelay"),
         },
         "extracted",
         "DR_SushiBar.unity + QTECoreLiquidSettings.asset",
       ),
       draftBeerPour: tag(
         {
-          preCheckDelaySec: Number(draftBeerChecker?.["m_PreCheckDelay"] ?? 0.8),
-          autoCheckTimeSec: Number(draftBeerChecker?.["m_AutoCheckTime"] ?? 1.25),
-          maxCountInGlass: Number(draftBeerChecker?.["m_MaxCountInGlass"] ?? 200),
+          preCheckDelaySec: requireNumber(draftBeerChecker?.["m_PreCheckDelay"], "draftBeerChecker.m_PreCheckDelay"),
+          autoCheckTimeSec: requireNumber(draftBeerChecker?.["m_AutoCheckTime"], "draftBeerChecker.m_AutoCheckTime"),
+          maxCountInGlass: requireNumber(draftBeerChecker?.["m_MaxCountInGlass"], "draftBeerChecker.m_MaxCountInGlass"),
           resultGoodRangeHint: draftBeerChecker?.["m_ResultGoodRange"] ?? null,
           thresholds: draftBeerTable?.["m_Probability"] ?? [],
           bands: draftBeerTable?.["m_OriginObj"] ?? [],
@@ -1082,17 +1223,29 @@ function main(): void {
         "DR_SushiBar.unity",
       ),
       wasabi: {
-        wheelSpeed: tag(Number(wasabiSettings?.["m_WheelSpeed"] ?? 5), "extracted", "QTEWasabiGratersSettings.asset"),
-        gratersThreshold: tag(Number(wasabiSettings?.["m_GratersThreshold"] ?? 0.5), "extracted", "QTEWasabiGratersSettings.asset"),
-        gratersDelaySec: tag(Number(wasabiSettings?.["m_GratersDelay"] ?? 0.175), "extracted", "QTEWasabiGratersSettings.asset"),
-        resultAfterDelaySec: tag(Number(wasabiSettings?.["m_ResultAfterDelay"] ?? 1.5), "extracted", "QTEWasabiGratersSettings.asset"),
-        lowWarningBlinkRatio: tag(wasabiBlinkRatio, "extracted", "DR_SushiBar.unity (WasabiGauge)"),
-        consumePerServedDish: tag(1, "measured", "Each plated sushi consumes 1 charge from CookStar.MaxWasibiCount; serving pauses at 0"),
+        wheelSpeed: tag(requireNumber(wasabiSettings?.["m_WheelSpeed"], "QTEWasabiGratersSettings.m_WheelSpeed"), "extracted", "QTEWasabiGratersSettings.asset"),
+        gratersThreshold: tag(requireNumber(wasabiSettings?.["m_GratersThreshold"], "QTEWasabiGratersSettings.m_GratersThreshold"), "extracted", "QTEWasabiGratersSettings.asset"),
+        gratersDelaySec: tag(requireNumber(wasabiSettings?.["m_GratersDelay"], "QTEWasabiGratersSettings.m_GratersDelay"), "extracted", "QTEWasabiGratersSettings.asset"),
+        resultAfterDelaySec: tag(requireNumber(wasabiSettings?.["m_ResultAfterDelay"], "QTEWasabiGratersSettings.m_ResultAfterDelay"), "extracted", "QTEWasabiGratersSettings.asset"),
+        lowWarningBlinkRatio: tag(requireNumber(wasabiBlinkRatio, "DR_SushiBar.WasabiGauge.m_TweenBlinkRate"), "extracted", "DR_SushiBar.unity (WasabiGauge)"),
+        consumePerServedDish: tag(
+          1,
+          "estimated",
+          "Provisional assumption of 1 charge consumed per plated dish against extracted CookStar.MaxWasibiCount; not extracted from a serialized field or runtime measurement",
+        ),
       },
       dishScaling: {
-        maxLevel: tag(10, "extracted", "DR_GameData_SushiBar.Recipe.MaxLevel"),
-        priceLevelMultiplierAtMax: tag(3.7, "measured", "Standard level 1..10 enhancement multiplier curve (+30% linear step approximated)"),
-        enhanceIngredientCurve: tag([2, 3, 5, 8, 12, 18, 27, 40, 60], "measured", "Typical escalating ingredient count from Lv.1->Lv.10"),
+        maxLevel: tag(recipeMaxLevel, "extracted", "DR_GameData_SushiBar.Recipe.MaxLevel (max across rows)"),
+        priceLevelMultiplierAtMax: tag(
+          3.7,
+          "estimated",
+          "Provisional Lv.1..10 enhancement multiplier (+30% linear step assumption); not serialized as a standalone field in Recipe",
+        ),
+        enhanceIngredientCurve: tag(
+          [2, 3, 5, 8, 12, 18, 27, 40, 60],
+          "estimated",
+          "Provisional escalating ingredient count curve for Lv.1->Lv.10; not extracted from Recipe",
+        ),
         recipeCount: tag(recipeRows.length, "extracted", "DR_GameData_SushiBar.Recipe"),
       },
       recipes: recipeRows.map((r) => ({
@@ -1218,13 +1371,16 @@ function main(): void {
     },
   };
 
+  oracle.provenanceSummary = countProvenanceTags(oracle);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, `${JSON.stringify(oracle, null, 2)}\n`, "utf-8");
 
   console.log(
     `[oracle-dump] Wrote ${outPath} (Unity ${ggm.unityVersion}, ${ggm.timeManager["tickRateHz"] ?? "?"} Hz, ` +
       `${species.length} fish [${fishSpecByTid.size} with speed specs], ${recipeRows.length} recipes, ` +
-      `${cookStars.length} rank tiers, ${staffRows.length} staff).`,
+      `${cookStars.length} rank tiers, ${staffRows.length} staff; ` +
+      `tags: extracted=${oracle.provenanceSummary.extracted}, measured=${oracle.provenanceSummary.measured}, ` +
+      `estimated=${oracle.provenanceSummary.estimated}, design=${oracle.provenanceSummary.design}).`,
   );
 }
 

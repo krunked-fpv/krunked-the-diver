@@ -1,4 +1,6 @@
-# Local-only markdown documentation (keep README.md tracked)
+# Local-only markdown documentation (mandatory IP firewall: keep only README.md tracked).
+# ARCHITECTURE.md and SPEC.md stay local-only because they record raw local recon references;
+# the IP-clean frozen layer boundaries, contract summary, and acceptance checks live in README.md.
 *.md
 !README.md
 
