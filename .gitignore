@@ -1,0 +1,44 @@
+# Local-only markdown documentation (keep README.md tracked)
+*.md
+!README.md
+
+# DNA vault exports & local soak/meta verification scripts
+dna/
+export-dna.ts
+scripts/verify/playtest-100.ts
+scripts/verify/verify-all.ts
+
+# Retail extraction, oracle artifacts, and QA captures (strict IP firewall)
+.diver-assets/
+.krunked-qa/
+raw-exports/
+public/custom-pack/
+
+# Blocked retail / proprietary container and binary formats
+*.pck
+*.pak
+*.bundle
+*.assetbundle
+*.assets
+*.resource
+*.resS
+*.bank
+*.fsb
+*.dat
+*.dll
+*.exe
+*.skel
+*.skel.bytes
+*.unity3d
+*.obb
+
+# Dependencies, build output, virtual environments, caches, backups
+node_modules/
+dist/
+.venv/
+*.bak
+*.log
+coverage/
+.vite/
+.DS_Store
+Thumbs.db

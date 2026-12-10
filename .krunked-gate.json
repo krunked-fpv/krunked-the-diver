@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "project": "krunked-the-diver",
+  "npmScripts": [
+    "typecheck",
+    "test",
+    "verify:assets",
+    "verify:sim",
+    "build"
+  ]
+}
