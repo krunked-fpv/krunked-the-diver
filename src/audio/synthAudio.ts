@@ -1,7 +1,9 @@
 /**
  * Procedural Web Audio synthesizer and depth-adaptive music engine for Krunked the Diver.
  *
- * - Zero external sound files or embedded audio payloads.
+ * - Zero bundled sound files or embedded audio payloads; optional decoded
+ *   user-owned Custom Pack AudioBuffers override matching manifest keys per
+ *   cue/track with seamless procedural fallback.
  * - Lazy autoplay unlock on first user gesture (safe silent no-op when blocked/headless).
  * - Master / Music-Ambient / SFX buses behind a soft compressor with persisted gain/mute.
  * - Strict voice polyphony cap (`MAX_ACTIVE_VOICES`) reserving headroom for combat/service SFX.
@@ -19,6 +21,15 @@ const MUSIC_VOICE_RESERVE = 4 as const;
 const DEPTHS_THRESHOLD_METERS = 28 as const;
 
 export type MusicLayerId = "none" | "surface" | "shallows" | "depths" | "boss" | "izakaya";
+
+type LoopingSlot = "music" | "ambient" | "pour";
+
+interface LoopingTrackHandle {
+  readonly key: string;
+  readonly buffer: AudioBuffer;
+  readonly source: AudioBufferSourceNode;
+  readonly gain: GainNode;
+}
 
 const SHALLOWS_MARIMBA_HZ: readonly number[] = [
   523.25, // C5
@@ -98,6 +109,38 @@ export function selectMusicLayer(state: SimState): MusicLayerId {
   return "surface";
 }
 
+/** Ordered canonical AUDIO_MANIFEST music keys eligible to override a music layer. */
+export function selectMusicTrackKeyCandidates(state: SimState, layer: MusicLayerId): readonly string[] {
+  if (layer === "none") return [];
+  if (state.phase === "title") return ["bgm_title"];
+  if (state.phase === "dive" && state.dive) {
+    if (state.dive.isNightDive) return ["bgm_dive_night", "bgm_dive_depths"];
+    if (state.dive.currentZone === "frost_passage" || state.dive.currentZone === "glacial_basin") {
+      return ["bgm_dive_glacial", "bgm_dive_depths"];
+    }
+    if (layer === "boss") return ["bgm_dive_depths"];
+    if (state.dive.currentZone === "twilight_kelp") return ["bgm_dive_medium", "bgm_dive_depths"];
+    if (layer === "depths") return ["bgm_dive_depths", "bgm_dive_medium"];
+    return ["bgm_dive_shallows"];
+  }
+  if (state.phase === "sushi_service") {
+    return state.sushi?.lastSpurtActive
+      ? ["bgm_sushi_last_spurt", "bgm_sushi_service"]
+      : ["bgm_sushi_service"];
+  }
+  if (state.phase === "sushi_prep" || state.phase === "night_summary") {
+    return ["bgm_sushi_prep"];
+  }
+  return ["bgm_boat_day"];
+}
+
+function selectAmbientTrackKey(layer: MusicLayerId): string | null {
+  if (layer === "surface") return "amb_surface_waves";
+  if (layer === "shallows" || layer === "depths" || layer === "boss") return "amb_underwater_hum";
+  if (layer === "izakaya") return "amb_sushi_chatter";
+  return null;
+}
+
 function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0;
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -116,6 +159,10 @@ export class SynthAudioEngine {
   private padFilter: BiquadFilterNode | null = null;
   private padGain: GainNode | null = null;
   private currentLayer: MusicLayerId = "none";
+  private customBuffers = new Map<string, AudioBuffer>();
+  private customMusicTrack: LoopingTrackHandle | null = null;
+  private customAmbientTrack: LoopingTrackHandle | null = null;
+  private customPourTrack: LoopingTrackHandle | null = null;
 
   private unlocked = false;
   private activeVoices = 0;
@@ -141,6 +188,124 @@ export class SynthAudioEngine {
 
   isUnlocked(): boolean {
     return this.unlocked;
+  }
+
+  getDecodeContext(): AudioContext | null {
+    return this.ctx && typeof this.ctx.decodeAudioData === "function" ? this.ctx : null;
+  }
+
+  getCustomAudioCount(): number {
+    return this.customBuffers.size;
+  }
+
+  getActiveCustomMusicKey(): string | null {
+    return this.customMusicTrack?.key ?? null;
+  }
+
+  setCustomAudioBuffers(buffers: ReadonlyMap<string, AudioBuffer>): void {
+    this.customBuffers = new Map(buffers);
+    for (const slot of ["music", "ambient", "pour"] as const) {
+      const active = this.getLoopingTrack(slot);
+      if (active && this.customBuffers.get(active.key) !== active.buffer) {
+        this.stopLoopingTrack(slot);
+      }
+    }
+  }
+
+  private getLoopingTrack(slot: LoopingSlot): LoopingTrackHandle | null {
+    if (slot === "music") return this.customMusicTrack;
+    if (slot === "ambient") return this.customAmbientTrack;
+    return this.customPourTrack;
+  }
+
+  private setLoopingTrack(slot: LoopingSlot, handle: LoopingTrackHandle | null): void {
+    if (slot === "music") this.customMusicTrack = handle;
+    else if (slot === "ambient") this.customAmbientTrack = handle;
+    else this.customPourTrack = handle;
+  }
+
+  private stopLoopingTrack(slot: LoopingSlot): void {
+    const active = this.getLoopingTrack(slot);
+    if (!active) return;
+    this.setLoopingTrack(slot, null);
+    try {
+      active.source.stop();
+    } catch {
+      // Source already stopped
+    }
+    active.source.disconnect();
+    active.gain.disconnect();
+  }
+
+  private resolveCustomKey(candidates: readonly string[]): string | null {
+    for (let i = 0; i < candidates.length; i++) {
+      const key = candidates[i]!;
+      if (this.customBuffers.has(key)) return key;
+    }
+    return null;
+  }
+
+  private syncLoopingTrack(
+    slot: LoopingSlot,
+    desiredKey: string | null,
+    dest: GainNode | null,
+    targetGain: number,
+  ): boolean {
+    const buffer = desiredKey ? this.customBuffers.get(desiredKey) ?? null : null;
+    if (!desiredKey || !buffer) {
+      this.stopLoopingTrack(slot);
+      return false;
+    }
+    const ctx = this.ctx;
+    if (!ctx || !dest || targetGain <= 0.0005) {
+      this.stopLoopingTrack(slot);
+      return true;
+    }
+    const existing = this.getLoopingTrack(slot);
+    if (existing && existing.key === desiredKey && existing.buffer === buffer) {
+      existing.gain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.08);
+      return true;
+    }
+    this.stopLoopingTrack(slot);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(targetGain, ctx.currentTime);
+    source.connect(gain);
+    gain.connect(dest);
+    const handle: LoopingTrackHandle = { key: desiredKey, buffer, source, gain };
+    source.onended = () => {
+      source.disconnect();
+      gain.disconnect();
+      if (this.getLoopingTrack(slot) === handle) {
+        this.setLoopingTrack(slot, null);
+      }
+    };
+    this.setLoopingTrack(slot, handle);
+    source.start(ctx.currentTime);
+    return true;
+  }
+
+  private playCustomSfx(buffer: AudioBuffer, v: number): void {
+    const ctx = this.ctx;
+    const dest = this.sfxGain;
+    if (!ctx || !dest || v <= 0.001) return;
+    const release = this.reserveVoice("sfx");
+    if (!release) return;
+    const now = ctx.currentTime;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(clamp01(v), now);
+    source.connect(gain);
+    gain.connect(dest);
+    source.onended = () => {
+      source.disconnect();
+      gain.disconnect();
+      release();
+    };
+    source.start(now);
   }
 
   private nextRand(): number {
@@ -397,9 +562,24 @@ export class SynthAudioEngine {
     this.swayPhaseRad = (this.swayPhaseRad + safeDt * 0.7) % (Math.PI * 2);
     const sway = Math.sin(this.swayPhaseRad);
     const now = this.ctx.currentTime;
+    const musicAudible = master > 0.005 && music > 0.005;
+    const desiredMusicKey = this.resolveCustomKey(selectMusicTrackKeyCandidates(state, layer));
+    const hasCustomMusic = this.syncLoopingTrack(
+      "music",
+      desiredMusicKey,
+      this.musicGain,
+      musicAudible ? (state.paused ? 0.3 : 0.85) : 0,
+    );
+    const desiredAmbientKey = selectAmbientTrackKey(layer);
+    const hasCustomAmbient = this.syncLoopingTrack(
+      "ambient",
+      desiredAmbientKey,
+      this.musicGain,
+      musicAudible ? (state.paused ? 0.14 : 0.42) : 0,
+    );
 
     if (this.padOscA && this.padOscB && this.padFilter && this.padGain) {
-      if (master <= 0.005 || music <= 0.005) {
+      if (!musicAudible || hasCustomMusic) {
         this.padGain.gain.setTargetAtTime(0.0001, now, 0.08);
       } else if (layer === "shallows") {
         const shallowFrac = state.dive ? clamp01(state.dive.depthMeters / DEPTHS_THRESHOLD_METERS) : 0;
@@ -442,7 +622,10 @@ export class SynthAudioEngine {
       }
     }
 
-    if (master <= 0.005 || state.paused) return;
+    if (master <= 0.005 || state.paused) {
+      this.stopLoopingTrack("pour");
+      return;
+    }
 
     // Shark lunge telegraph warning sting
     const sharkWarningNow =
@@ -456,8 +639,8 @@ export class SynthAudioEngine {
     }
     this.sharkTelegraphActive = sharkWarningNow;
 
-    // Advance depth-adaptive procedural music stem sequencer
-    if (music > 0.01 && layer !== "surface") {
+    // Advance depth-adaptive procedural music stem sequencer when no custom music clip covers this layer
+    if (!hasCustomMusic && music > 0.01 && layer !== "surface") {
       this.musicStepTimerSec -= safeDt;
       if (this.musicStepTimerSec <= 0) {
         this.stepMusicSequencer(layer, state);
@@ -465,7 +648,7 @@ export class SynthAudioEngine {
     }
 
     // Ambient rising underwater bubble flecks during exploration layers
-    if ((layer === "shallows" || layer === "depths") && music > 0.01) {
+    if (!hasCustomAmbient && (layer === "shallows" || layer === "depths") && music > 0.01) {
       this.bubbleTimerSec -= safeDt;
       if (this.bubbleTimerSec <= 0) {
         this.bubbleTimerSec = (layer === "shallows" ? 1.0 : 1.55) + this.nextRand() * 1.4;
@@ -474,18 +657,22 @@ export class SynthAudioEngine {
       }
     }
 
-    // Rising pitch-tracking Green Tea pour glug cues during pour minigame
+    // Rising pitch-tracking Green Tea pour glug cues during pour minigame (or custom pour loop)
     const qte = state.sushi?.activeQte;
     if (qte && qte.kind === "pour_drink" && qte.pouring && sfx > 0.005) {
-      this.pourGlugTimerSec -= safeDt;
-      if (this.pourGlugTimerSec <= 0) {
-        this.pourGlugTimerSec = 0.075;
-        const fill = clamp01(qte.fillRatio);
-        const pitch = 340 + fill * 640;
-        this.noiseBurst("sfx", "bandpass", pitch, pitch * 1.24, 5.2, 0.068, 0.13);
-        this.tone("sfx", "sine", pitch * 0.72, pitch * 0.98, 0.055, 0.065);
+      const hasCustomPour = this.syncLoopingTrack("pour", "sfx_pour_stream", this.sfxGain, 0.75);
+      if (!hasCustomPour) {
+        this.pourGlugTimerSec -= safeDt;
+        if (this.pourGlugTimerSec <= 0) {
+          this.pourGlugTimerSec = 0.075;
+          const fill = clamp01(qte.fillRatio);
+          const pitch = 340 + fill * 640;
+          this.noiseBurst("sfx", "bandpass", pitch, pitch * 1.24, 5.2, 0.068, 0.13);
+          this.tone("sfx", "sine", pitch * 0.72, pitch * 0.98, 0.055, 0.065);
+        }
       }
     } else {
+      this.stopLoopingTrack("pour");
       this.pourGlugTimerSec = 0;
     }
   }
@@ -503,6 +690,11 @@ export class SynthAudioEngine {
   }
 
   private triggerCue(key: string, v: number): void {
+    const customBuffer = this.customBuffers.get(key);
+    if (customBuffer) {
+      this.playCustomSfx(customBuffer, v);
+      return;
+    }
     switch (key) {
       case "sfx_harpoon_fire":
         this.tone("triangle", 520, 128, 0.16, 0.19 * v);
@@ -737,6 +929,10 @@ export class SynthAudioEngine {
   }
 
   dispose(): void {
+    this.stopLoopingTrack("music");
+    this.stopLoopingTrack("ambient");
+    this.stopLoopingTrack("pour");
+    this.customBuffers.clear();
     try {
       this.padOscA?.stop();
       this.padOscB?.stop();

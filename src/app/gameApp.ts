@@ -75,15 +75,21 @@ export function shouldAutoSave(prev: SimState, next: SimState, events: readonly 
   if (next.phase === "boat" && prev.meta.gear !== next.meta.gear) {
     return true;
   }
+  if (
+    (next.phase === "boat" || next.phase === "sushi_prep") &&
+    (prev.meta.recruitCandidates !== next.meta.recruitCandidates || prev.meta.gold !== next.meta.gold)
+  ) {
+    return true;
+  }
   return false;
 }
 
 export class GameApp {
   private readonly canvas: HTMLCanvasElement;
-  private readonly packLoader = new AssetPackLoader();
+  private readonly audio = new SynthAudioEngine();
+  private readonly packLoader = new AssetPackLoader(undefined, () => this.audio.getDecodeContext());
   private readonly renderer: WebGL2DiverRenderer;
   private readonly input: InputDriver;
-  private readonly audio = new SynthAudioEngine();
   private readonly saveManager = new SaveManager();
   private readonly hud: HudOverlay;
 
@@ -130,12 +136,18 @@ export class GameApp {
       wrapper,
       {
         onCommand: (cmd) => {
-          this.audio.unlock();
+          this.unlockAudio();
           this.input.enqueueCommand(cmd);
         },
         onUpdateSettings: (partial) => this.updateRenderSettings(partial),
-        onSelectAssetPack: (mode) => this.setAssetPackMode(mode),
-        onLoadCustomPack: () => this.loadCustomPackFolder(),
+        onSelectAssetPack: (mode) => {
+          this.audio.unlock();
+          this.setAssetPackMode(mode);
+        },
+        onLoadCustomPack: () => {
+          this.audio.unlock();
+          this.loadCustomPackFolder();
+        },
         onClearCustomPack: () => this.clearCustomPackCache(),
         onTogglePause: () => {
           this.applyStep({ ...createNeutralInputFrame(this.state.tick + 1), pausePressed: true });
@@ -191,8 +203,15 @@ export class GameApp {
     this.rafId = requestAnimationFrame(this.loop);
   }
 
-  private readonly onUnlockAudio = (): void => {
+  private unlockAudio(): void {
     this.audio.unlock();
+    if (this.packLoader.hasPendingAudioDecode()) {
+      this.setAssetPackMode("custom");
+    }
+  }
+
+  private readonly onUnlockAudio = (): void => {
+    this.unlockAudio();
   };
 
   private readonly onResize = (): void => {
@@ -315,12 +334,18 @@ export class GameApp {
     return { ...this.renderSettings };
   }
 
+  private applyPackReport(report: PackLoadReport): void {
+    this.packReport = report;
+    this.renderSettings = { ...this.renderSettings, assetPack: report.mode };
+    this.renderer.uploadAtlas(this.packLoader.getAtlas());
+    this.audio.setCustomAudioBuffers(this.packLoader.getAudioBuffers());
+    this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+  }
+
   private setAssetPackMode(mode: AssetPackMode): void {
     this.renderSettings = { ...this.renderSettings, assetPack: mode };
     void this.packLoader.setMode(mode).then((report) => {
-      this.packReport = report;
-      this.renderer.uploadAtlas(this.packLoader.getAtlas());
-      this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+      this.applyPackReport(report);
     });
   }
 
@@ -328,20 +353,14 @@ export class GameApp {
     void pickCustomPackFilesViaBrowser().then(async (picked) => {
       if (!picked) return;
       const report = await this.packLoader.importCustomPackFiles(picked.files, picked.label);
-      this.packReport = report;
-      this.renderSettings = { ...this.renderSettings, assetPack: report.mode };
-      this.renderer.uploadAtlas(this.packLoader.getAtlas());
-      this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+      this.applyPackReport(report);
       this.hud.pushToast(report.statusMessage, 3000);
     });
   }
 
   private clearCustomPackCache(): void {
     void this.packLoader.clearCustomPack().then((report) => {
-      this.packReport = report;
-      this.renderSettings = { ...this.renderSettings, assetPack: report.mode };
-      this.renderer.uploadAtlas(this.packLoader.getAtlas());
-      this.saveManager.saveSettings(this.renderSettings, this.controlsProfile);
+      this.applyPackReport(report);
       this.hud.pushToast("Cached Custom Pack cleared — Built-In Art active", 2600);
     });
   }

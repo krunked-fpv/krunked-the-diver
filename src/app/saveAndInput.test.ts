@@ -149,6 +149,53 @@ describe("iDiver upgrade persistence and corruption recovery", () => {
     mgr.save(closeRes.state, DEFAULT_RENDER_SETTINGS, DEFAULT_CONTROLS_PROFILE);
     expect(mgr.load().data.meta.pantry["cobalt_sardine"]).toBe(1);
   });
+
+  it("triggers autosave on successful staff recruitment in boat and sushi_prep without saving rejected attempts", () => {
+    const mem = createMemoryStorage();
+    const mgr = new SaveManager(mem);
+
+    let boat = createInitialSimState(4242);
+    boat = stepSim(boat, { ...createNeutralInputFrame(1), command: { type: "start_new_game", seed: 4242 } }).state;
+
+    // Insufficient gold leaves gold and candidates unchanged -> no autosave
+    const rejected = stepSim(boat, { ...createNeutralInputFrame(2), command: { type: "recruit_staff", tier: 0 } });
+    expect(rejected.state.meta.gold).toBe(boat.meta.gold);
+    expect(rejected.state.meta.recruitCandidates).toEqual([]);
+    expect(shouldAutoSave(boat, rejected.state, rejected.events)).toBe(false);
+
+    // Successful recruitment in boat deducts gold, populates candidates, and triggers autosave
+    const fundedBoat = finalizeSimState({
+      ...boat,
+      meta: { ...boat.meta, gold: 500, pantry: { cobalt_sardine: 4 } },
+    });
+    const boatRecruit = stepSim(fundedBoat, {
+      ...createNeutralInputFrame(3),
+      command: { type: "recruit_staff", tier: 0 },
+    });
+    expect(boatRecruit.state.meta.gold).toBeLessThan(500);
+    expect(boatRecruit.state.meta.recruitCandidates.length).toBeGreaterThan(0);
+    expect(shouldAutoSave(fundedBoat, boatRecruit.state, boatRecruit.events)).toBe(true);
+
+    // Successful recruitment in sushi_prep triggers autosave while refunding stocked menu servings on disk
+    let prep = stepSim(boatRecruit.state, { ...createNeutralInputFrame(4), command: { type: "enter_sushi_prep" } }).state;
+    prep = stepSim(prep, {
+      ...createNeutralInputFrame(5),
+      command: { type: "set_menu_slot", slotIndex: 0, recipeId: "sushi_cobalt_sardine", servings: 3, autoSupply: false },
+    }).state;
+    const prepRecruit = stepSim(prep, {
+      ...createNeutralInputFrame(6),
+      command: { type: "recruit_staff", tier: 1 },
+    });
+    expect(prepRecruit.state.meta.gold).toBeLessThan(prep.meta.gold);
+    expect(shouldAutoSave(prep, prepRecruit.state, prepRecruit.events)).toBe(true);
+
+    mgr.save(prepRecruit.state, DEFAULT_RENDER_SETTINGS, DEFAULT_CONTROLS_PROFILE);
+    const reloaded = mgr.load();
+    expect(reloaded.ok).toBe(true);
+    expect(reloaded.data.meta.gold).toBe(prepRecruit.state.meta.gold);
+    expect(reloaded.data.meta.recruitCandidates).toEqual(prepRecruit.state.meta.recruitCandidates);
+    expect(reloaded.data.meta.pantry["cobalt_sardine"]).toBe(4);
+  });
 });
 
 describe("AxisBaselineCalibrator", () => {

@@ -661,14 +661,200 @@ describe("Wave 3B: Save-migration compatibility, depth-adaptive audio, and custo
     expect(importReport.mode).toBe("custom");
     expect(importReport.hasCachedPack).toBe(true);
     expect(importReport.cachedLabel).toBe("Reef HD");
-    expect(importReport.audioKeys).toBe(1);
+    // Without a Web Audio decode context, audio stays staged instead of falsely reporting active
+    expect(importReport.audioKeys).toBe(0);
+    expect(loader.getAudioBuffers().size).toBe(0);
+    expect(loader.hasPendingAudioDecode()).toBe(true);
+    expect(importReport.statusMessage).toContain("staged");
 
     const builtInReport = await loader.setMode("builtin");
     expect(builtInReport.mode).toBe("builtin");
     expect(builtInReport.hasCachedPack).toBe(true);
+    expect(loader.hasPendingAudioDecode()).toBe(false);
 
     const cleared = await loader.clearCustomPack();
     expect(cleared.hasCachedPack).toBe(false);
     expect(cleared.mode).toBe("builtin");
+  });
+
+  it("decodes custom pack audio into SynthAudioEngine, plays overrides with procedural fallback, and clears on builtin", async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const validMusicBytes = new Uint8Array([0x11, 0x22, 0x33, 0x44]).buffer;
+    const validSfxBytes = new Uint8Array([0x55, 0x66, 0x77, 0x88]).buffer;
+    const corruptSfxBytes = new Uint8Array([0xff, 0x00]).buffer;
+    const decodedMusic = { tag: "bgm_sushi_service" } as unknown as AudioBuffer;
+    const decodedSfx = { tag: "sfx_harpoon_fire" } as unknown as AudioBuffer;
+    const startedSources: Array<{
+      buffer: unknown;
+      loop: boolean;
+      stopped: boolean;
+      onended: null | (() => void);
+    }> = [];
+    let oscillatorCount = 0;
+
+    const mkParam = () => ({
+      value: 0,
+      setValueAtTime: () => {},
+      linearRampToValueAtTime: () => {},
+      exponentialRampToValueAtTime: () => {},
+      setTargetAtTime: () => {},
+    });
+
+    class FakeAudioContext {
+      state: AudioContextState = "running";
+      currentTime = 0;
+      sampleRate = 44100;
+      destination = {};
+      resume = () => Promise.resolve();
+      close = () => Promise.resolve();
+      decodeAudioData = async (buf: ArrayBuffer): Promise<AudioBuffer> => {
+        const view = new Uint8Array(buf);
+        if (view[0] === 0x11) {
+          expect(buf).not.toBe(validMusicBytes);
+          return decodedMusic;
+        }
+        if (view[0] === 0x55) {
+          expect(buf).not.toBe(validSfxBytes);
+          return decodedSfx;
+        }
+        throw new Error("corrupt audio");
+      };
+      createDynamicsCompressor = () => ({
+        threshold: mkParam(),
+        knee: mkParam(),
+        ratio: mkParam(),
+        attack: mkParam(),
+        release: mkParam(),
+        connect: () => {},
+      });
+      createGain = () => ({ gain: mkParam(), connect: () => {}, disconnect: () => {} });
+      createBiquadFilter = () => ({
+        type: "lowpass",
+        frequency: mkParam(),
+        Q: mkParam(),
+        connect: () => {},
+        disconnect: () => {},
+      });
+      createBuffer = (_ch: number, len: number) => ({ getChannelData: () => new Float32Array(len) });
+      createOscillator = () => {
+        oscillatorCount += 1;
+        return {
+          type: "sine",
+          frequency: mkParam(),
+          connect: () => {},
+          disconnect: () => {},
+          onended: null as null | (() => void),
+          start: () => {},
+          stop: () => {},
+        };
+      };
+      createBufferSource = () => {
+        const rec = {
+          buffer: null as unknown,
+          loop: false,
+          stopped: false,
+          onended: null as null | (() => void),
+          connect: () => {},
+          disconnect: () => {},
+          start: () => {
+            startedSources.push(rec);
+          },
+          stop: () => {
+            rec.stopped = true;
+            rec.onended?.();
+          },
+        };
+        return rec;
+      };
+    }
+
+    (globalThis as { window?: unknown }).window = { AudioContext: FakeAudioContext };
+    try {
+      const audio = new SynthAudioEngine();
+      audio.unlock();
+      const baseOscillators = oscillatorCount;
+
+      const store = new CustomPackStore(createMemoryPackBackend());
+      const loader = new AssetPackLoader(store, () => audio.getDecodeContext());
+      const report = await loader.importCustomPackFiles(
+        [
+          {
+            relativePath: "pack/audio/bgm_sushi_service.wav",
+            name: "bgm_sushi_service.wav",
+            mimeType: "audio/wav",
+            bytes: validMusicBytes,
+          },
+          {
+            relativePath: "pack/audio/sfx_harpoon_fire.wav",
+            name: "sfx_harpoon_fire.wav",
+            mimeType: "audio/wav",
+            bytes: validSfxBytes,
+          },
+          {
+            relativePath: "pack/audio/sfx_catch_confirm.wav",
+            name: "sfx_catch_confirm.wav",
+            mimeType: "audio/wav",
+            bytes: corruptSfxBytes,
+          },
+        ],
+        "Audio Pack",
+      );
+      expect(report.audioKeys).toBe(2);
+      expect(loader.getAudioBuffers().get("bgm_sushi_service")).toBe(decodedMusic);
+      expect(loader.getAudioBuffers().get("sfx_harpoon_fire")).toBe(decodedSfx);
+      expect(loader.getAudioBuffers().has("sfx_catch_confirm")).toBe(false);
+      expect(loader.hasPendingAudioDecode()).toBe(false);
+
+      audio.setCustomAudioBuffers(loader.getAudioBuffers());
+      expect(audio.getCustomAudioCount()).toBe(2);
+
+      // Start sushi_service and verify custom BGM loops without firing procedural sequencer oscillators
+      let s = startBoatWithGold(3010, 0);
+      s = finalizeSimState({ ...s, meta: { ...s.meta, pantry: { sunburst_tang: 3 } } });
+      s = stepWith(s, { command: { type: "enter_sushi_prep" } }).state;
+      s = stepWith(s, {
+        command: { type: "set_menu_slot", slotIndex: 0, recipeId: "sushi_sunburst_tang", servings: 2, autoSupply: false },
+      }).state;
+      s = stepWith(s, { command: { type: "open_sushi_service" } }).state;
+
+      audio.updateAmbience(s, DEFAULT_RENDER_SETTINGS, 0.1);
+      audio.updateAmbience(s, DEFAULT_RENDER_SETTINGS, 0.1);
+      expect(audio.getActiveCustomMusicKey()).toBe("bgm_sushi_service");
+      expect(startedSources).toHaveLength(1);
+      expect(startedSources[0]!.buffer).toBe(decodedMusic);
+      expect(startedSources[0]!.loop).toBe(true);
+      expect(oscillatorCount).toBe(baseOscillators);
+
+      // Custom SFX overrides procedural oscillators and releases voice cleanly on end
+      audio.playEvents([{ type: "sfx_cue", tick: 1, key: "sfx_harpoon_fire", gain: 0.9 }], DEFAULT_RENDER_SETTINGS);
+      expect(startedSources).toHaveLength(2);
+      expect(startedSources[1]!.buffer).toBe(decodedSfx);
+      expect(startedSources[1]!.loop).toBe(false);
+      expect(oscillatorCount).toBe(baseOscillators);
+      expect(audio.getActiveVoiceCount()).toBe(1);
+      startedSources[1]!.onended?.();
+      expect(audio.getActiveVoiceCount()).toBe(0);
+
+      // Undecoded cue falls back seamlessly to procedural synth tones
+      audio.playEvents([{ type: "sfx_cue", tick: 2, key: "sfx_catch_confirm", gain: 0.9 }], DEFAULT_RENDER_SETTINGS);
+      expect(oscillatorCount).toBeGreaterThan(baseOscillators);
+
+      // Switching back to built-in clears custom buffers and halts looping custom BGM immediately
+      const builtIn = await loader.setMode("builtin");
+      expect(builtIn.audioKeys).toBe(0);
+      expect(loader.getAudioBuffers().size).toBe(0);
+      audio.setCustomAudioBuffers(loader.getAudioBuffers());
+      expect(audio.getCustomAudioCount()).toBe(0);
+      expect(audio.getActiveCustomMusicKey()).toBeNull();
+      expect(startedSources[0]!.stopped).toBe(true);
+
+      audio.dispose();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });
