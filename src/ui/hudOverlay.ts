@@ -702,6 +702,12 @@ export class HudOverlay {
     packReport: PackLoadReport,
     measuredFps: number,
   ): void {
+    if (this.latestState && this.latestState.phase !== state.phase) {
+      this.toasts.length = 0;
+      this.zoneBannerUntilMs = 0;
+      this.damageFlashUntilMs = 0;
+      this.lastSignature = "";
+    }
     this.latestState = state;
     this.latestSettings = settings;
     if (settings.masterVolume > 0.005) this.lastNonZeroVolume = settings.masterVolume;
@@ -773,6 +779,8 @@ export class HudOverlay {
             d.activeSlot,
             d.harpoon.tip,
             d.harpoon.phase,
+            d.knifeCooldownTicks > 0 ? 1 : 0,
+            d.droneExtractionsRemaining,
             d.harpoon.struggle ? `${d.harpoon.struggle.kind}:${Math.round(d.harpoon.struggle.gauge)}:${d.harpoon.struggle.pointerPos.toFixed(2)}:${d.harpoon.struggle.expectedSide}` : "",
             d.primaryFirearm ? `${d.primaryFirearm.weaponId}:${d.primaryFirearm.ammoInMag}/${d.primaryFirearm.reserveAmmo}:${d.primaryFirearm.reloadTicks > 0 ? 1 : 0}` : "",
             d.catchesCount,
@@ -1133,64 +1141,60 @@ export class HudOverlay {
             : d.diver.pressureTier === "warning"
               ? "warn"
               : "safe";
-      const pressureLabel =
+      const pressureTag =
         d.diver.pressureTier === "safe"
-          ? `SUIT SAFE · ${d.diver.safeDepthMeters}m`
-          : `${d.diver.pressureTier.toUpperCase()} PRESSURE · LIMIT ${d.diver.safeDepthMeters}m`;
+          ? ""
+          : `<span class="kd-dc-flag ${pressureCls}">${d.diver.pressureTier === "limit" ? "CRUSH" : d.diver.pressureTier.toUpperCase()}</span>`;
+      const firearmName = d.primaryFirearm ? getFirearmById(d.primaryFirearm.weaponId).shortName : "Rifle";
       const firearmLabel = d.primaryFirearm
         ? d.primaryFirearm.reloadTicks > 0
-          ? "RELOAD…"
+          ? "RELOAD"
           : `${d.primaryFirearm.ammoInMag}/${d.primaryFirearm.reserveAmmo}`
         : "—";
+      const dialRadius = 38;
+      const dialCirc = 2 * Math.PI * dialRadius;
+      const dialOffset = dialCirc * (1 - o2Pct / 100);
+      const dialStateCls = showDamagePulse ? "urgent" : o2Cls || (pressureCls === "limit" ? "urgent" : pressureCls === "danger" ? "warn" : "");
 
-      const zoneBannerHtml = `
-        <div class="kd-hud-tc">
-          <div class="kd-zone-banner ${zoneBannerFlash ? "flash" : ""}" style="--zone-accent:${zoneDef.accentHex};">
-            <span class="kd-zone-dot"></span>
-            <span class="kd-zone-name">${d.isNightDive ? "NIGHT DIVE · " : ""}${escapeHtml(zoneDef.name)}</span>
-            <span class="kd-zone-range">${zoneDef.minDepthMeters}–${zoneDef.maxDepthMeters}m</span>
-          </div>
-          ${
-            activeBoss
-              ? (() => {
-                  const bossPct = Math.max(0, Math.min(100, (activeBoss.hp / Math.max(1, activeBoss.maxHp)) * 100));
-                  const phaseRoman = activeBoss.phase === 3 ? "III" : activeBoss.phase === 2 ? "II" : "I";
-                  const statusTag =
-                    activeBoss.aiState === "telegraph"
-                      ? `<span class="kd-boss-tag alert">⚠ ${escapeHtml(activeBoss.attackLabel)}</span>`
-                      : activeBoss.isVulnerable
-                        ? `<span class="kd-boss-tag vuln">EXPOSED · CRIT!</span>`
-                        : activeBoss.isArmoredFront
-                          ? `<span class="kd-boss-tag armor">SHELL ARMORED</span>`
-                          : "";
-                  return `
-                    <div class="kd-boss-hud">
-                      <div class="kd-boss-head">
-                        <div>
-                          <span class="kd-boss-name">${escapeHtml(activeBoss.name.toUpperCase())}</span>
-                          <span class="kd-boss-title">${escapeHtml(activeBoss.title)}</span>
-                        </div>
-                        <div class="kd-boss-badges">
-                          ${statusTag}
-                          <span class="kd-boss-phase">PHASE ${phaseRoman}</span>
-                        </div>
-                      </div>
-                      <div class="kd-boss-track">
-                        <div class="kd-boss-fill" style="width:${bossPct.toFixed(1)}%;"></div>
-                        <span class="kd-boss-tick" style="left:33%;"></span>
-                        <span class="kd-boss-tick" style="left:66%;"></span>
-                      </div>
-                      <div class="kd-boss-foot">
-                        <span>${escapeHtml(activeBoss.weakPointHint)}</span>
-                        <span class="kd-num">${activeBoss.hp} / ${activeBoss.maxHp} HP</span>
-                      </div>
+      const bossBannerHtml = activeBoss
+        ? (() => {
+            const bossPct = Math.max(0, Math.min(100, (activeBoss.hp / Math.max(1, activeBoss.maxHp)) * 100));
+            const phaseRoman = activeBoss.phase === 3 ? "III" : activeBoss.phase === 2 ? "II" : "I";
+            const statusTag =
+              activeBoss.aiState === "telegraph"
+                ? `<span class="kd-boss-tag alert">⚠ ${escapeHtml(activeBoss.attackLabel)}</span>`
+                : activeBoss.isVulnerable
+                  ? `<span class="kd-boss-tag vuln">EXPOSED · CRIT!</span>`
+                  : activeBoss.isArmoredFront
+                    ? `<span class="kd-boss-tag armor">SHELL ARMORED</span>`
+                    : "";
+            return `
+              <div class="kd-hud-tc">
+                <div class="kd-boss-hud">
+                  <div class="kd-boss-head">
+                    <div>
+                      <span class="kd-boss-name">${escapeHtml(activeBoss.name.toUpperCase())}</span>
+                      <span class="kd-boss-title">${escapeHtml(activeBoss.title)}</span>
                     </div>
-                  `;
-                })()
-              : ""
-          }
-        </div>
-      `;
+                    <div class="kd-boss-badges">
+                      ${statusTag}
+                      <span class="kd-boss-phase">PHASE ${phaseRoman}</span>
+                    </div>
+                  </div>
+                  <div class="kd-boss-track">
+                    <div class="kd-boss-fill" style="width:${bossPct.toFixed(1)}%;"></div>
+                    <span class="kd-boss-tick" style="left:33%;"></span>
+                    <span class="kd-boss-tick" style="left:66%;"></span>
+                  </div>
+                  <div class="kd-boss-foot">
+                    <span>${escapeHtml(activeBoss.weakPointHint)}</span>
+                    <span class="kd-num">${activeBoss.hp} / ${activeBoss.maxHp} HP</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          })()
+        : "";
 
       let bottomHtml = "";
       if (d.harpoon.phase === "struggle" && d.harpoon.struggle) {
@@ -1306,56 +1310,116 @@ export class HudOverlay {
         d.diver.overweightTier > 0 && releaseItem
           ? `<button type="button" class="kd-btn kd-btn-sm kd-drop-btn" data-action="drop_bag_item" data-uid="${releaseItem.uid}">[X] Drop ${escapeHtml(releaseItemName)} (−${(releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1)} kg)</button>`
           : "";
-      const scooterBadgeHtml = scooterInfo?.active
-        ? `<div class="kd-scooter-badge">⚡ SEA SCOOTER · ${Math.ceil(scooterInfo.ratio * 100)}% FUEL</div>`
+      const itemSlotHtml = scooterInfo?.active
+        ? `
+          <div class="kd-dc-slot utility-active">
+            <span class="kd-dc-key">SHIFT</span>
+            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" fill="currentColor" />
+            </svg>
+            <span class="kd-dc-slot-name">Scooter</span>
+            <span class="kd-dc-slot-meta kd-num">${Math.ceil(scooterInfo.ratio * 100)}%</span>
+          </div>
+        `
+        : `
+          <div class="kd-dc-slot ${d.droneExtractionsRemaining <= 0 ? "depleted" : ""}">
+            <span class="kd-dc-key">F</span>
+            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="2" />
+              <path d="M4 8h5M15 8h5M6.5 8l2 3M17.5 8l-2 3M12 16.2V20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            <span class="kd-dc-slot-name">Drone</span>
+            <span class="kd-dc-slot-meta kd-num">×${d.droneExtractionsRemaining}</span>
+          </div>
+        `;
+
+      const firearmKeyLabel = d.primaryFirearm && d.primaryFirearm.ammoInMag === 0 && d.primaryFirearm.reserveAmmo > 0 ? "R" : "2";
+      const diveToastHtml = this.toasts.length
+        ? `<div class="kd-toast-stack kd-toast-dive">${this.toasts.map((t) => `<div class="kd-toast">${escapeHtml(t.text)}</div>`).join("")}</div>`
         : "";
 
       this.layerEl.innerHTML = `
         ${damageVignetteHtml}
-        <div class="kd-hud-tl kd-dive-tl">
-          <div class="kd-meter-box kd-dive-meter ${showDamagePulse ? "urgent" : o2Cls || (pressureCls === "limit" ? "urgent" : pressureCls === "danger" ? "warn" : "")}">
-            <div class="kd-dive-head">
-              <span class="kd-dive-label">O₂ TANK / HP</span>
-              <span class="kd-dive-value kd-num">${Math.ceil(d.diver.oxygen)}<small> / ${d.diver.maxOxygen}</small></span>
+        ${bossBannerHtml}
+
+        <div class="kd-dive-bl">
+          ${quickReleaseHtml}
+          <div class="kd-dc-cluster ${dialStateCls}" style="--zone-accent:${zoneDef.accentHex};">
+            <div class="kd-dc-dial ${dialStateCls}" aria-label="Oxygen ${Math.ceil(d.diver.oxygen)} of ${d.diver.maxOxygen}">
+              <svg class="kd-dc-svg" viewBox="0 0 92 92" aria-hidden="true">
+                <circle class="kd-dc-ticks" cx="46" cy="46" r="42" />
+                <circle class="kd-dc-track" cx="46" cy="46" r="${dialRadius}" />
+                <circle
+                  class="kd-dc-ring ${o2Cls}"
+                  cx="46"
+                  cy="46"
+                  r="${dialRadius}"
+                  stroke-dasharray="${dialCirc.toFixed(2)}"
+                  stroke-dashoffset="${dialOffset.toFixed(2)}"
+                />
+              </svg>
+              <div class="kd-dc-dial-readout">
+                <span class="kd-dc-o2-tag">O₂</span>
+                <span class="kd-dc-o2-val kd-num">${Math.ceil(d.diver.oxygen)}</span>
+                <span class="kd-dc-o2-max kd-num">/${d.diver.maxOxygen}</span>
+              </div>
             </div>
-            <div class="kd-bar-track kd-dive-bar">
-              <div class="kd-bar-fill kd-bar-o2 ${o2Cls}" style="width:${o2Pct.toFixed(1)}%;"></div>
+
+            <div class="kd-dc-readouts">
+              <div class="kd-dc-depth-line">
+                <span class="kd-dc-depth kd-num">${d.depthMeters.toFixed(1)}<small>m</small></span>
+                ${pressureTag}
+                ${headlampOn ? `<span class="kd-dc-lamp" title="Headlamp Active">◉</span>` : ""}
+              </div>
+              <div class="kd-dc-zone ${zoneBannerFlash ? "flash" : ""}">
+                <span class="kd-dc-zone-dot"></span>
+                <span>${d.isNightDive ? "Night · " : ""}${escapeHtml(zoneDef.shortName)}</span>
+              </div>
+              <div class="kd-dc-weight ${wtCls}">
+                <div class="kd-dc-weight-row">
+                  <span>WT</span>
+                  <span class="kd-num">${d.diver.weightKg.toFixed(1)} / ${d.diver.cargoCapacityKg.toFixed(1)} kg</span>
+                </div>
+                <div class="kd-dc-wt-track">
+                  <div class="kd-bar-fill kd-bar-wt ${wtCls}" style="width:${wtPct.toFixed(1)}%;"></div>
+                </div>
+              </div>
             </div>
-            <div class="kd-dive-depth-row">
-              <span class="kd-dive-depth kd-num">${d.depthMeters.toFixed(1)}m</span>
-              <span class="kd-pressure-pill ${pressureCls}">${pressureLabel}</span>
-            </div>
-            ${headlampOn ? `<div class="kd-lamp-badge">◉ HEADLAMP AUTO-ON · ${d.isNightDive ? "NIGHT DIVE" : "DEPTHS"}</div>` : ""}
-            ${scooterBadgeHtml}
           </div>
         </div>
 
-        ${zoneBannerHtml}
-
-        <div class="kd-hud-tr kd-dive-tr">
-          <div class="kd-meter-box kd-dive-meter ${wtCls}">
-            <div class="kd-dive-head">
-              <span class="kd-dive-label">CARGO${d.diver.overweightTier === 2 ? " · HEAVY!" : d.diver.overweightTier === 1 ? " · OVER" : ""}</span>
-              <span class="kd-dive-value kd-num">${d.diver.weightKg.toFixed(1)}<small> / ${d.diver.cargoCapacityKg} kg</small></span>
+        <div class="kd-dive-br">
+          <div class="kd-dc-slots">
+            <div class="kd-dc-slot ${d.activeSlot === "harpoon" ? "active" : ""}">
+              <span class="kd-dc-key">Q</span>
+              <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 19L19 5M19 5l-5.5.8M19 5l-.8 5.5M14.5 9.5l-2-2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+              </svg>
+              <span class="kd-dc-slot-name">Harpoon</span>
+              <span class="kd-dc-slot-meta kd-num">${d.harpoon.tip.toUpperCase()}</span>
             </div>
-            <div class="kd-bar-track kd-dive-bar">
-              <div class="kd-bar-fill kd-bar-wt ${wtCls}" style="width:${wtPct.toFixed(1)}%;"></div>
+            <div class="kd-dc-slot ${d.activeSlot === "firearm" ? "active" : ""}">
+              <span class="kd-dc-key">${firearmKeyLabel}</span>
+              <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 11h14l4-1.5v3L17 14h-4l-1.5 5H8.5l1.2-5H6l-3 2v-5z" fill="currentColor" />
+              </svg>
+              <span class="kd-dc-slot-name">${escapeHtml(firearmName)}</span>
+              <span class="kd-dc-slot-meta kd-num">${firearmLabel}</span>
             </div>
-            <div class="kd-dive-meta">
-              <span>Catch: <strong class="kd-num">${d.catchesCount}</strong></span>
-              <span style="color:#fde047;">Found: <strong class="kd-num">+${getDiveCarriedGold(d)}g</strong></span>
+            <div class="kd-dc-slot ${d.activeSlot === "knife" ? "active" : ""}">
+              <span class="kd-dc-key">RMB</span>
+              <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 20l5-5m0 0l9-10c1 3.2.2 6.8-2.4 9.2L11 16.8 9 15z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="currentColor" fill-opacity="0.28" />
+              </svg>
+              <span class="kd-dc-slot-name">Knife</span>
+              <span class="kd-dc-slot-meta kd-num">${d.knifeCooldownTicks > 0 ? "WAIT" : "MELEE"}</span>
             </div>
-            ${quickReleaseHtml}
-          </div>
-          <div class="kd-slots kd-dive-slots">
-            <div class="kd-slot kd-dive-slot ${d.activeSlot === "harpoon" ? "active" : ""}">[Q] Harpoon · ${d.harpoon.tip.toUpperCase()}</div>
-            <div class="kd-slot kd-dive-slot ${d.activeSlot === "firearm" ? "active" : ""}">${escapeHtml(d.primaryFirearm ? getFirearmById(d.primaryFirearm.weaponId).shortName : "Rifle")} · ${firearmLabel}</div>
-            <div class="kd-slot kd-dive-slot ${d.activeSlot === "knife" ? "active" : ""}">Knife [RMB]</div>
+            ${itemSlotHtml}
           </div>
         </div>
 
-        <div class="kd-hud-bc kd-hud-bc-sushi">${bottomHtml}</div>
-        ${toastHtml}
+        <div class="kd-hud-bc kd-hud-bc-dive">${bottomHtml}</div>
+        ${diveToastHtml}
         ${rescueModalHtml}
         ${pauseHtml}
         ${fpsHtml}

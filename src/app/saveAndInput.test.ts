@@ -395,87 +395,16 @@ describe("InputDriver aimActive and dash gating", () => {
   });
 });
 
-describe("WebGL2DiverRenderer zero-subarray batch upload", () => {
-  it("uploads sprite and primitive batches via WebGL2 srcOffset/length without subarray allocations", () => {
+describe("WebGL2DiverRenderer Three.js perspective batch contract", () => {
+  it("configures a 38-42 deg PerspectiveCamera, NearestFilter sprite atlas, and zero-subarray dynamic batches", () => {
     const prevWindow = (globalThis as { window?: unknown }).window;
     (globalThis as { window: unknown }).window = { devicePixelRatio: 1 };
-    const bufferSubDataCalls: unknown[][] = [];
-
-    const fakeGl = {
-      ARRAY_BUFFER: 0x8892,
-      ELEMENT_ARRAY_BUFFER: 0x8893,
-      STATIC_DRAW: 0x88e4,
-      DYNAMIC_DRAW: 0x88e8,
-      VERTEX_SHADER: 0x8b31,
-      FRAGMENT_SHADER: 0x8b30,
-      COMPILE_STATUS: 0x8b81,
-      LINK_STATUS: 0x8b82,
-      FLOAT: 0x1406,
-      UNSIGNED_SHORT: 0x1403,
-      TRIANGLES: 0x0004,
-      TEXTURE0: 0x84c0,
-      TEXTURE_2D: 0x0de1,
-      TEXTURE_MIN_FILTER: 0x2801,
-      TEXTURE_MAG_FILTER: 0x2800,
-      TEXTURE_WRAP_S: 0x2802,
-      TEXTURE_WRAP_T: 0x2803,
-      NEAREST: 0x2600,
-      CLAMP_TO_EDGE: 0x812f,
-      UNPACK_ALIGNMENT: 0x0cf5,
-      RGBA: 0x1908,
-      UNSIGNED_BYTE: 0x1401,
-      BLEND: 0x0be2,
-      SRC_ALPHA: 0x0302,
-      ONE_MINUS_SRC_ALPHA: 0x0303,
-      createShader: () => ({}),
-      shaderSource: () => {},
-      compileShader: () => {},
-      getShaderParameter: () => true,
-      deleteShader: () => {},
-      createProgram: () => ({}),
-      attachShader: () => {},
-      linkProgram: () => {},
-      getProgramParameter: () => true,
-      deleteProgram: () => {},
-      getUniformLocation: () => ({}),
-      createVertexArray: () => ({}),
-      bindVertexArray: () => {},
-      deleteVertexArray: () => {},
-      createBuffer: () => ({}),
-      bindBuffer: () => {},
-      bufferData: () => {},
-      bufferSubData: (...args: unknown[]) => {
-        bufferSubDataCalls.push(args);
-      },
-      deleteBuffer: () => {},
-      enableVertexAttribArray: () => {},
-      vertexAttribPointer: () => {},
-      enable: () => {},
-      blendFunc: () => {},
-      createTexture: () => ({}),
-      deleteTexture: () => {},
-      activeTexture: () => {},
-      bindTexture: () => {},
-      texParameteri: () => {},
-      pixelStorei: () => {},
-      texImage2D: () => {},
-      viewport: () => {},
-      isContextLost: () => false,
-      useProgram: () => {},
-      uniform1i: () => {},
-      uniform1f: () => {},
-      uniform2f: () => {},
-      uniform3f: () => {},
-      uniform4f: () => {},
-      drawArrays: () => {},
-      drawElements: () => {},
-    } as unknown as WebGL2RenderingContext;
 
     const canvasHub = createEventHub();
     const canvas = {
       width: 1280,
       height: 720,
-      getContext: () => fakeGl,
+      getContext: () => null,
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
       addEventListener: canvasHub.addEventListener,
       removeEventListener: canvasHub.removeEventListener,
@@ -484,23 +413,24 @@ describe("WebGL2DiverRenderer zero-subarray batch upload", () => {
     const subarraySpy = vi.spyOn(Float32Array.prototype, "subarray");
     try {
       const renderer = new WebGL2DiverRenderer(canvas, buildProceduralAtlas());
+      expect(renderer.getCameraFov()).toBeGreaterThanOrEqual(38);
+      expect(renderer.getCameraFov()).toBeLessThanOrEqual(42);
+      const filters = renderer.getAtlasTextureFilters();
+      expect(filters.minFilter).toBe(filters.magFilter);
+
       const diveState = createFakeDiveState();
       subarraySpy.mockClear();
-      bufferSubDataCalls.length = 0;
 
       renderer.render(diveState, diveState, 1, 0.02, DEFAULT_RENDER_SETTINGS, [], true);
 
       expect(subarraySpy).not.toHaveBeenCalled();
-      expect(bufferSubDataCalls.length).toBe(2);
-      for (const call of bufferSubDataCalls) {
-        expect(call).toHaveLength(5);
-        expect(call[1]).toBe(0);
-        expect(call[2]).toBeInstanceOf(Float32Array);
-        expect(call[3]).toBe(0);
-        expect(typeof call[4]).toBe("number");
-        expect(call[4] as number).toBeGreaterThan(0);
-        expect(call[4] as number).toBeLessThanOrEqual((call[2] as Float32Array).length);
-      }
+      const counts = renderer.getLastBatchCounts();
+      expect(counts.sprites).toBeGreaterThan(0);
+      expect(counts.prims).toBeGreaterThan(0);
+      expect(renderer.getDiverNormalizedScreenX()).toBeGreaterThan(0);
+      expect(renderer.getDiverNormalizedScreenX()).toBeLessThan(1);
+      expect(renderer.getDiverNormalizedScreenY()).toBeGreaterThan(0);
+      expect(renderer.getDiverNormalizedScreenY()).toBeLessThan(1);
       renderer.dispose();
     } finally {
       subarraySpy.mockRestore();
