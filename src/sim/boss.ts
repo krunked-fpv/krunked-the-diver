@@ -991,8 +991,16 @@ export function getActiveBossHud(dive: DiveState): BossHudSnapshot | null {
   for (let i = 0; i < dive.creatures.length; i++) {
     const c = dive.creatures[i]!;
     if (c.behavior !== "boss" || c.aiState === "dead" || c.aiState === "carvable") continue;
+    const def = BOSS_BY_ID.get(c.speciesId);
+    if (!def) continue;
     const dist = Math.hypot(dive.diver.x - c.x, dive.diver.y - c.y);
-    if (dist <= 21.5 || c.aggroTargetActive || c.hp < c.maxHp) {
+    const inLair =
+      dive.diver.x >= def.lairMinX - 2.5 &&
+      dive.diver.x <= def.lairMaxX + 2.5 &&
+      dive.diver.y >= def.lairMinY - 4.0 &&
+      dive.diver.y <= def.lairMaxY + 4.0;
+    if (dist > def.deaggroRadius && !inLair) continue;
+    if (dist <= 21.5 || inLair || c.aggroTargetActive || c.hp < c.maxHp) {
       if (dist < bestDist) {
         best = c;
         bestDist = dist;

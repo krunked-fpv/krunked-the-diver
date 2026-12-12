@@ -397,6 +397,7 @@ export class GameApp {
       this.state.paused,
       this.state.dive?.exitReason === "oxygen_depleted",
       this.state.dive?.activeSlot ?? null,
+      this.state.hitstopTicks > 0,
     );
   }
 

@@ -28,6 +28,7 @@ import {
   getSpeciesById,
   getWeaponTierSpec,
 } from "../data/index.js";
+import { computeBossDamage } from "./boss.js";
 import { quantize } from "./prng.js";
 
 export const SLEEP_DURATION_TICKS = SIM_TICK_HZ * 8;
@@ -146,7 +147,14 @@ export function applyHarpoonTipOnHit(
       for (let i = 0; i < creatures.length; i++) {
         const other = creatures[i]!;
         if (other.id === target.id) continue;
-        if (other.aiState === "dead" || other.aiState === "carvable") continue;
+        if (
+          other.aiState === "dead" ||
+          other.aiState === "carvable" ||
+          other.aiState === "sleeping" ||
+          other.aiState === "netted"
+        ) {
+          continue;
+        }
         const dist = Math.hypot(other.x - target.x, other.y - target.y);
         if (dist <= spec.chainRadiusUnits + other.radius) {
           candidates.push({ creature: other, dist });
@@ -156,6 +164,24 @@ export function applyHarpoonTipOnHit(
       const count = Math.min(spec.chainMaxTargets, candidates.length);
       for (let i = 0; i < count; i++) {
         const arcTarget = candidates[i]!.creature;
+        if (arcTarget.behavior === "boss") {
+          // Indirect chain lightning respects boss frontal armor (never bypasses Mantis Shrimp's raised carapace)
+          const bossArc = computeBossDamage(arcTarget, target.x, target.y, spec.chainDamage, {
+            isHarpoon: true,
+            isShockTip: false,
+          });
+          arcTarget.aggroTargetActive = true;
+          if (bossArc.deflected || bossArc.damage <= 0) {
+            events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_deflect", gain: 0.65 });
+            continue;
+          }
+          arcTarget.hp = Math.max(0, arcTarget.hp - bossArc.damage);
+          arcTarget.shockTicks = Math.max(arcTarget.shockTicks, Math.round(spec.statusTicks * 0.65));
+          if (arcTarget.hp <= 0) {
+            onDefeat(arcTarget, 3);
+          }
+          continue;
+        }
         arcTarget.hp = Math.max(0, arcTarget.hp - spec.chainDamage);
         arcTarget.shockTicks = Math.max(arcTarget.shockTicks, Math.round(spec.statusTicks * 0.65));
         if (arcTarget.hp <= 0) {
@@ -380,7 +406,7 @@ export function resolveSpecialProjectileHit(
   return null;
 }
 
-/** Collect any sleeping (Tranq) or netted (Net Gun) creatures near the diver at guaranteed 3-star rank. */
+/** Collect any non-apex sleeping (Tranq) or netted (Net Gun) creatures near the diver at guaranteed 3-star rank. */
 export function collectSubduedCreaturesNearDiver(
   diverX: number,
   diverY: number,
@@ -392,6 +418,8 @@ export function collectSubduedCreaturesNearDiver(
   for (let i = 0; i < creatures.length; i++) {
     const c = creatures[i]!;
     if (c.aiState !== "sleeping" && c.aiState !== "netted") continue;
+    const spec = getSpeciesById(c.speciesId);
+    if (spec?.isApexPredator || c.behavior === "boss") continue;
     if (Math.hypot(diverX - c.x, diverY - c.y) <= collectRadius + c.radius) {
       onCapture(c, 3);
       collected += 1;

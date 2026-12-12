@@ -170,27 +170,38 @@ describe("iDiver upgrade persistence and corruption recovery", () => {
     // Successful recruitment in boat deducts gold, expands candidates, and triggers autosave
     const fundedBoat = finalizeSimState({
       ...boat,
-      meta: { ...boat.meta, gold: 500, pantry: { cobalt_sardine: 4 } },
+      meta: { ...boat.meta, gold: 750, pantry: { cobalt_sardine: 4 } },
     });
     const boatRecruit = stepSim(fundedBoat, {
       ...createNeutralInputFrame(3),
       command: { type: "recruit_staff", tier: 1 },
     });
-    expect(boatRecruit.state.meta.gold).toBeLessThan(500);
+    expect(boatRecruit.state.meta.gold).toBeLessThan(750);
     expect(boatRecruit.state.meta.recruitCandidates.length).toBeGreaterThan(STARTER_RECRUIT_CANDIDATES.length);
     expect(shouldAutoSave(fundedBoat, boatRecruit.state, boatRecruit.events)).toBe(true);
 
-    // Successful recruitment in sushi_prep triggers autosave while refunding stocked menu servings on disk
-    let prep = stepSim(boatRecruit.state, { ...createNeutralInputFrame(4), command: { type: "enter_sushi_prep" } }).state;
+    // Re-running an already-exhausted ad tier (tier 0 or tier 1) does not waste gold or autosave
+    const dupTier1 = stepSim(boatRecruit.state, {
+      ...createNeutralInputFrame(4),
+      command: { type: "recruit_staff", tier: 1 },
+    });
+    expect(dupTier1.state.meta.gold).toBe(boatRecruit.state.meta.gold);
+    expect(shouldAutoSave(boatRecruit.state, dupTier1.state, dupTier1.events)).toBe(false);
+
+    // Successful Tier-2 recruitment in sushi_prep triggers autosave while refunding stocked menu servings on disk
+    let prep = stepSim(boatRecruit.state, { ...createNeutralInputFrame(5), command: { type: "enter_sushi_prep" } }).state;
     prep = stepSim(prep, {
-      ...createNeutralInputFrame(5),
+      ...createNeutralInputFrame(6),
       command: { type: "set_menu_slot", slotIndex: 0, recipeId: "sushi_cobalt_sardine", servings: 3, autoSupply: false },
     }).state;
     const prepRecruit = stepSim(prep, {
-      ...createNeutralInputFrame(6),
-      command: { type: "recruit_staff", tier: 1 },
+      ...createNeutralInputFrame(7),
+      command: { type: "recruit_staff", tier: 2 },
     });
     expect(prepRecruit.state.meta.gold).toBeLessThan(prep.meta.gold);
+    expect(prepRecruit.state.meta.recruitCandidates.length).toBeGreaterThan(
+      boatRecruit.state.meta.recruitCandidates.length,
+    );
     expect(shouldAutoSave(prep, prepRecruit.state, prepRecruit.events)).toBe(true);
 
     mgr.save(prepRecruit.state, DEFAULT_RENDER_SETTINGS, DEFAULT_CONTROLS_PROFILE);
@@ -648,6 +659,41 @@ describe("Sprint 1: 90 FPS save compatibility, clean bindings, F9/Esc aim hygien
       expect(postOverlayFrame.aimY).toBeGreaterThan(0.6);
       expect(postOverlayFrame.moveX).toBe(0);
       expect(postOverlayFrame.moveY).toBe(0);
+
+      // Verify Enter and NumpadEnter emit confirmPressed cleanly (not wiped by keysPressed.clear())
+      driver.syncGameState("dive", false, false, "harpoon");
+      winHub.dispatch("keydown", { code: "Enter", repeat: false, preventDefault: () => {} });
+      expect(driver.sample(10).confirmPressed).toBe(true);
+      winHub.dispatch("keyup", { code: "Enter" });
+      winHub.dispatch("keydown", { code: "NumpadEnter", repeat: false, preventDefault: () => {} });
+      expect(driver.sample(11).confirmPressed).toBe(true);
+      winHub.dispatch("keyup", { code: "NumpadEnter" });
+
+      // Direct slot switch buffered across full harpoon cast/retract (> 12 ticks)
+      driver.syncGameState("dive", false, false, "harpoon");
+      winHub.dispatch("keydown", { code: "Digit3", repeat: false, preventDefault: () => {} });
+      for (let t = 0; t < 35; t++) {
+        driver.syncGameState("dive", false, false, "harpoon");
+        expect(driver.sample(12 + t).weaponSwapPressed).toBe(true);
+      }
+      winHub.dispatch("keyup", { code: "Digit3" });
+      driver.syncGameState("dive", false, false, "knife");
+      expect(driver.sample(50).weaponSwapPressed).toBe(false);
+
+      // Brief hitstop preserves combat edge latches (knife/interact) until hitstop clears while not double-firing G
+      driver.syncGameState("dive", false, false, "harpoon", true);
+      winHub.dispatch("keydown", { code: "KeyK", repeat: false, preventDefault: () => {} });
+      winHub.dispatch("keydown", { code: "KeyG", repeat: false, preventDefault: () => {} });
+      const duringHitstop = driver.sample(51);
+      expect(duringHitstop.secondaryPressed).toBe(true);
+      expect(duringHitstop.useGadgetPressed).toBe(true);
+      driver.syncGameState("dive", false, false, "harpoon", false);
+      const afterHitstop = driver.sample(52);
+      expect(afterHitstop.secondaryPressed).toBe(true);
+      expect(afterHitstop.useGadgetPressed).toBe(false);
+      winHub.dispatch("keyup", { code: "KeyK" });
+      winHub.dispatch("keyup", { code: "KeyG" });
+      expect(driver.sample(53).secondaryPressed).toBe(false);
 
       driver.dispose();
     } finally {

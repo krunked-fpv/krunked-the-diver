@@ -45,6 +45,7 @@ export class InputDriver {
   private currentWeaponSlot: WeaponSlot | null = null;
   private desiredWeaponSlot: WeaponSlot | null = null;
   private desiredWeaponTicksLeft = 0;
+  private hitstopActive = false;
   private touchOverlayActiveForPhase = false;
 
   private mouseDownLeft = false;
@@ -188,12 +189,14 @@ export class InputDriver {
     paused: boolean,
     rescueModalOpen: boolean,
     activeSlot: WeaponSlot | null,
+    hitstopActive = false,
   ): void {
     const phaseChanged = phase !== this.currentPhase;
     const unpausedNow = this.wasPaused && !paused;
     this.wasPaused = paused;
     this.currentPhase = phase;
     this.currentWeaponSlot = activeSlot;
+    this.hitstopActive = hitstopActive && phase === "dive" && !paused && !rescueModalOpen;
     if (unpausedNow) {
       this.restoreLiveMouseTracking();
     }
@@ -227,7 +230,7 @@ export class InputDriver {
       return;
     }
     this.desiredWeaponSlot = slot;
-    this.desiredWeaponTicksLeft = 8;
+    this.desiredWeaponTicksLeft = 65;
   }
 
   requestDroneExtract(): void {
@@ -750,7 +753,9 @@ export class InputDriver {
         this.desiredWeaponTicksLeft = 0;
       } else {
         directSlotSwap = true;
-        this.desiredWeaponTicksLeft -= 1;
+        if (!this.hitstopActive) {
+          this.desiredWeaponTicksLeft -= 1;
+        }
       }
     }
 
@@ -776,6 +781,7 @@ export class InputDriver {
       this.touchSwapPressed ||
       directSlotSwap;
     let pausePressed = wasPressed(kb["pause"]) || wasPressed("KeyP");
+    const enterPressed = wasPressed("Enter") || wasPressed("NumpadEnter");
     const cancelPressed = wasPressed("Escape") || (this.currentPhase === "dive" && this.mousePressedRight);
     let qteLeftPressed = wasPressed(kb["moveLeft"]) || wasPressed("ArrowLeft") || this.touchQteLeftPressed;
     let qteRightPressed = wasPressed(kb["moveRight"]) || wasPressed("ArrowRight") || this.touchQteRightPressed;
@@ -914,21 +920,40 @@ export class InputDriver {
     this.lastAimActive = aimActive;
     const command = this.commandQueue.shift() ?? null;
 
-    // Reset per-tick edge latches
-    this.keysPressed.clear();
-    this.mousePressedLeft = false;
-    this.mousePressedRight = false;
-    this.wheelSwapPending = false;
-    this.touchPrimaryPressed = false;
-    this.touchSecondaryPressed = false;
-    this.touchInteractPressed = false;
-    this.touchSwapPressed = false;
-    this.touchReloadPressed = false;
-    this.touchDronePressed = false;
-    this.touchGadgetPressed = false;
-    this.touchQteLeftPressed = false;
-    this.touchQteRightPressed = false;
-    this.touchGrateDelta = 0;
+    // Reset per-tick edge latches (preserve combat action latches during brief hitstop frames
+    // while clearing inputs already handled immediately by stepSim/stepDiveDuringHitstop).
+    if (this.hitstopActive) {
+      this.keysPressed.delete("Escape");
+      this.keysPressed.delete("KeyP");
+      this.keysPressed.delete("KeyG");
+      this.keysPressed.delete("Digit4");
+      this.keysPressed.delete("Digit1");
+      this.keysPressed.delete("Digit2");
+      this.keysPressed.delete("Digit3");
+      if (kb["pause"]) this.keysPressed.delete(kb["pause"]);
+      if (kb["droneExtract"]) this.keysPressed.delete(kb["droneExtract"]);
+      if (kb["weaponSwap"]) this.keysPressed.delete(kb["weaponSwap"]);
+      this.mousePressedRight = false;
+      this.wheelSwapPending = false;
+      this.touchSwapPressed = false;
+      this.touchDronePressed = false;
+      this.touchGadgetPressed = false;
+    } else {
+      this.keysPressed.clear();
+      this.mousePressedLeft = false;
+      this.mousePressedRight = false;
+      this.wheelSwapPending = false;
+      this.touchPrimaryPressed = false;
+      this.touchSecondaryPressed = false;
+      this.touchInteractPressed = false;
+      this.touchSwapPressed = false;
+      this.touchReloadPressed = false;
+      this.touchDronePressed = false;
+      this.touchGadgetPressed = false;
+      this.touchQteLeftPressed = false;
+      this.touchQteRightPressed = false;
+      this.touchGrateDelta = 0;
+    }
 
     return {
       ...base,
@@ -955,7 +980,7 @@ export class InputDriver {
       pourHeld: interactHeld || primaryHeld || isDown(kb["moveDown"]) || isDown("ArrowDown"),
       grateDelta,
       pausePressed,
-      confirmPressed: interactPressed || wasPressed("Enter"),
+      confirmPressed: interactPressed || enterPressed,
       cancelPressed,
       command,
     };

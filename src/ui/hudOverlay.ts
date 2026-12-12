@@ -37,6 +37,7 @@ import {
   SIGNATURE_RECIPES,
   SPECIAL_EVENT_NIGHTS,
   SUSHI_RECIPES,
+  SUSHI_STAFF_CATALOG,
   TUNING,
   WORKSHOP_CMD,
   canForgeCharm,
@@ -1171,9 +1172,17 @@ export class HudOverlay {
       })
       .join("");
 
-    const adBtns = RECRUIT_AD_TIERS.map(
-      (ad) => `<button type="button" class="kd-btn kd-btn-sm" data-action="recruit_staff" data-tier="${ad.tier}" ${state.meta.gold < ad.costGold ? "disabled" : ""} title="Scouts up to Tier ${ad.maxStaffTier} applicants">${escapeHtml(ad.label)} (${ad.costGold}g)</button>`,
-    ).join("");
+    const candidateSet = new Set(candidateIds);
+    const adBtns = RECRUIT_AD_TIERS.map((ad) => {
+      const hasUnseen = SUSHI_STAFF_CATALOG.some(
+        (s) => !hiredIds.has(s.id) && !candidateSet.has(s.id) && s.tier <= ad.maxStaffTier,
+      );
+      const disabled = state.meta.gold < ad.costGold || !hasUnseen;
+      const title = hasUnseen
+        ? `Scouts up to Tier ${ad.maxStaffTier} applicants`
+        : `All Tier 0–${ad.maxStaffTier} applicants already scouted or hired`;
+      return `<button type="button" class="kd-btn kd-btn-sm" data-action="recruit_staff" data-tier="${ad.tier}" ${disabled ? "disabled" : ""} title="${title}">${escapeHtml(ad.label)} (${ad.costGold}g)</button>`;
+    }).join("");
 
     return `
       <div class="kd-prep-columns">
@@ -2991,7 +3000,7 @@ export class HudOverlay {
             : "Placing hot cup onto tray…"
           : isBeer
             ? touchActive
-              ? "HOLD TO POUR DRAFT BEER — RELEASE FOR 62%–78% LIQUID + CREAMY HEAD (NO FOAM-OVER)!"
+              ? "HOLD TO POUR DRAFT BEER — RELEASE FOR 60%–74% LIQUID + CREAMY HEAD (NO FOAM-OVER)!"
               : "HOLD SPACE / CLICK / S TO POUR BEER — RELEASE BEFORE FOAM-OVER (76%–98% TOTAL)!"
             : touchActive
               ? "HOLD BELOW OR SERVE TO POUR — RELEASE IN GREEN (72%–88%)!"

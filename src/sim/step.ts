@@ -14,7 +14,7 @@ import {
   type StepResult,
 } from "../contracts/index.js";
 import { STARTER_RECRUIT_CANDIDATES, getSpecialEventNight } from "../data/index.js";
-import { dropDiveBagItem, stepDive } from "./dive.js";
+import { dropDiveBagItem, stepDive, stepDiveDuringHitstop } from "./dive.js";
 import {
   advanceToNextDay,
   applyAssignStaff,
@@ -594,13 +594,16 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
     }
   }
 
-  const harpoonStruggleActive =
+  const rescueModalActive =
+    state.phase === "dive" &&
+    state.dive?.exitReason === "oxygen_depleted";
+  const harpoonAbortableActive =
     state.phase === "dive" &&
     !state.paused &&
-    state.dive?.harpoon.phase === "struggle" &&
-    state.dive.harpoon.struggle !== null;
+    (state.dive?.harpoon.phase === "hooked" ||
+      (state.dive?.harpoon.phase === "struggle" && state.dive.harpoon.struggle !== null));
   const canPause =
-    (state.phase === "dive" && !harpoonStruggleActive) ||
+    (state.phase === "dive" && !harpoonAbortableActive && !rescueModalActive) ||
     (state.phase === "sushi_service" && state.sushi?.activeQte === null);
   if (input.pausePressed && canPause) {
     const nextPaused = !state.paused;
@@ -653,6 +656,10 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
   }
 
   if (state.hitstopTicks > 0) {
+    const nextDive =
+      state.phase === "dive" && state.dive && state.dive.exitReason === "active"
+        ? stepDiveDuringHitstop(state.dive, input, nextTick, events)
+        : state.dive;
     return {
       state: finalizeSimState({
         schemaVersion: state.schemaVersion,
@@ -668,7 +675,7 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
         nightDiveUsedToday: state.nightDiveUsedToday,
         paused: false,
         hitstopTicks: state.hitstopTicks - 1,
-        dive: state.dive,
+        dive: nextDive,
         sushi: state.sushi,
         meta: state.meta,
       }),

@@ -311,6 +311,261 @@ function alertNearbyPassiveFish(
   }
 }
 
+/**
+ * Handles urgent non-physics dive utility inputs (weapon slot swap, dive gadgets, Salvage Drone)
+ * during brief impact hitstop frames so edge-triggered player inputs are never silently dropped.
+ */
+export function stepDiveDuringHitstop(
+  dive: DiveState,
+  input: InputFrame,
+  nextTick: number,
+  events: SimEvent[],
+): DiveState {
+  if (dive.exitReason !== "active") return dive;
+  const wantsSwap = input.weaponSwapPressed && dive.harpoon.phase === "ready";
+  const isStruggling = dive.harpoon.phase === "struggle" && dive.harpoon.struggle !== null;
+  const wantsGadget =
+    Boolean(input.useGadgetPressed) &&
+    !isStruggling &&
+    dive.diver.hitFreezeTicks === 0 &&
+    dive.reserveFirearm !== null &&
+    dive.reserveFirearm.weaponId !== TUNING.scooter.itemId &&
+    isDiveGadgetId(dive.reserveFirearm.weaponId);
+  const wantsDrone = Boolean(input.droneExtractPressed) && !isStruggling && dive.diver.hitFreezeTicks === 0;
+  if (!wantsSwap && !wantsGadget && !wantsDrone) return dive;
+
+  let activeSlot = dive.activeSlot;
+  let harpoon = dive.harpoon;
+  const diver = { ...dive.diver };
+  let reserveFirearm = dive.reserveFirearm ? { ...dive.reserveFirearm } : null;
+  const bag: DiveLootItem[] = dive.bag.slice();
+  let droneExtractionsRemaining = dive.droneExtractionsRemaining;
+  let nextEntityId = dive.nextEntityId;
+  let catchesCount = dive.catchesCount;
+  let creaturesChanged = false;
+  let projectilesChanged = false;
+  const creatures: MutableCreature[] = dive.creatures.map((c) => ({
+    ...c,
+    poisonTicks: c.poisonTicks ?? 0,
+    burnTicks: c.burnTicks ?? 0,
+  }));
+  const projectiles: MutableBossProjectile[] = dive.projectiles.map((p) => ({ ...p }));
+
+  if (wantsSwap) {
+    const idx = SLOT_ORDER.indexOf(activeSlot);
+    activeSlot = SLOT_ORDER[(idx + 1) % SLOT_ORDER.length]!;
+    harpoon = { ...harpoon, phaseTimerSec: 0 };
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.5 });
+  }
+
+  if (wantsGadget && reserveFirearm && isDiveGadgetId(reserveFirearm.weaponId)) {
+    const gDef = getDiveGadgetById(reserveFirearm.weaponId);
+    if (gDef && reserveFirearm.ammoInMag > 0 && reserveFirearm.cooldownTicks === 0) {
+      reserveFirearm.ammoInMag -= 1;
+      reserveFirearm.cooldownTicks = gDef.cooldownTicks;
+      reserveFirearm.reloadTicks = gDef.activeDurationTicks;
+      if (gDef.id === "uv_flare") {
+        for (let pi = 0; pi < projectiles.length; pi++) {
+          const proj = projectiles[pi]!;
+          if (
+            proj.owner === "creature" &&
+            proj.kind === "net" &&
+            proj.statusKind === "poison" &&
+            Math.hypot(proj.x - diver.x, proj.y - diver.y) <= UV_FLARE_INK_CLEAR_RADIUS
+          ) {
+            proj.remainingTicks = 0;
+            projectilesChanged = true;
+          }
+        }
+        for (let ci = 0; ci < creatures.length; ci++) {
+          const c = creatures[ci]!;
+          if (
+            c.aiState === "dead" ||
+            c.aiState === "carvable" ||
+            c.aiState === "sleeping" ||
+            c.aiState === "netted" ||
+            c.aiState === "hooked"
+          ) {
+            continue;
+          }
+          const dist = Math.hypot(c.x - diver.x, c.y - diver.y);
+          if (dist > UV_FLARE_STUN_RADIUS + c.radius) continue;
+          if (c.behavior === "boss") {
+            if (c.speciesId === "boss_giant_squid") {
+              c.shockTicks = Math.max(c.shockTicks, 120);
+              if (c.aiState === "telegraph") {
+                c.aiState = "bite_cooldown";
+                c.stateTicks = 55;
+              }
+              creaturesChanged = true;
+            }
+          } else if (
+            c.behavior === "ambush" ||
+            c.behavior === "territorial" ||
+            c.behavior === "aggressive_pursuit"
+          ) {
+            c.aiState = "stunned";
+            c.stunTicks = Math.max(c.stunTicks, UV_FLARE_STUN_TICKS);
+            c.stateTicks = Math.max(c.stateTicks, UV_FLARE_STUN_TICKS);
+            c.vx = 0;
+            c.vy = 0;
+            creaturesChanged = true;
+          }
+        }
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_rank_up", gain: 0.85 });
+      } else if (gDef.id === "sonar_ping") {
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.9 });
+      } else if (gDef.id === "o2_booster") {
+        const before = diver.oxygen;
+        diver.oxygen = Math.min(diver.maxOxygen, diver.oxygen + O2_BOOSTER_REFILL_AMOUNT);
+        diver.warningLevel = computeWarningLevel(diver.oxygen, diver.maxOxygen);
+        const gained = quantize(diver.oxygen - before);
+        events.push({
+          type: "oxygen_refilled",
+          tick: nextTick,
+          amount: gained,
+          oxygen: quantize(diver.oxygen),
+        });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_refill", gain: 0.95 });
+      }
+      if (reserveFirearm.ammoInMag <= 0 && reserveFirearm.reloadTicks <= 0) {
+        reserveFirearm = null;
+      }
+    }
+  }
+
+  if (wantsDrone) {
+    if (droneExtractionsRemaining <= 0) {
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+    } else {
+      let apexTarget: MutableCreature | null = null;
+      let apexDist = Infinity;
+      for (let i = 0; i < creatures.length; i++) {
+        const c = creatures[i]!;
+        if (c.aiState !== "sleeping" && c.aiState !== "carvable") continue;
+        const spec = getSpeciesById(c.speciesId);
+        if (!spec?.isApexPredator && (spec?.carvableCount ?? 0) <= 0) continue;
+        const dist = Math.hypot(diver.x - c.x, diver.y - c.y);
+        if (dist <= TUNING.world.droneExtractRadius + c.radius && dist < apexDist) {
+          apexDist = dist;
+          apexTarget = c;
+        }
+      }
+      if (apexTarget) {
+        const spec = getSpeciesById(apexTarget.speciesId);
+        const extractedStar: CatchQualityStar = apexTarget.aiState === "sleeping" ? 3 : apexTarget.potentialStar;
+        const maxCarves = spec?.carvableCount ?? 0;
+        const isPartiallyCarved =
+          apexTarget.aiState === "carvable" && maxCarves > 0 && apexTarget.carvesRemaining < maxCarves;
+        if (isPartiallyCarved) {
+          const fullYield = spec ? spec.filletYield[extractedStar] : extractedStar;
+          const carvedSoFar = maxCarves - apexTarget.carvesRemaining;
+          const remainingFillets = Math.max(
+            1,
+            Math.min(fullYield - carvedSoFar, Math.round((fullYield * apexTarget.carvesRemaining) / maxCarves)),
+          );
+          bag.push({
+            uid: nextEntityId++,
+            kind: "fillet",
+            itemId: `${apexTarget.speciesId}_cut`,
+            speciesId: apexTarget.speciesId,
+            quantity: remainingFillets,
+            unitWeightKg: quantize(apexTarget.weightKg * 0.55),
+            starRank: extractedStar,
+            droneExtracted: true,
+          });
+        } else {
+          bag.push({
+            uid: nextEntityId++,
+            kind: "fish_whole",
+            itemId: apexTarget.speciesId,
+            speciesId: apexTarget.speciesId,
+            quantity: 1,
+            unitWeightKg: apexTarget.weightKg,
+            starRank: extractedStar,
+            droneExtracted: true,
+          });
+        }
+        apexTarget.aiState = "dead";
+        apexTarget.hp = 0;
+        apexTarget.carvesRemaining = 0;
+        catchesCount += 1;
+        creaturesChanged = true;
+        droneExtractionsRemaining -= 1;
+        events.push({
+          type: "drone_extracted",
+          tick: nextTick,
+          speciesId: apexTarget.speciesId,
+          starRank: extractedStar,
+        });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
+      } else {
+        let heaviestIdx = -1;
+        let heaviestKg = -1;
+        for (let i = 0; i < bag.length; i++) {
+          const item = bag[i]!;
+          if (item.droneExtracted || isGoldLootItem(item) || item.unitWeightKg <= 0) continue;
+          const totalKg = item.quantity * item.unitWeightKg;
+          if (
+            totalKg > heaviestKg ||
+            (totalKg === heaviestKg && heaviestIdx >= 0 && item.uid < bag[heaviestIdx]!.uid)
+          ) {
+            heaviestKg = totalKg;
+            heaviestIdx = i;
+          }
+        }
+        if (heaviestIdx >= 0) {
+          const picked = bag[heaviestIdx]!;
+          const prevTier = diver.overweightTier;
+          bag[heaviestIdx] = { ...picked, droneExtracted: true };
+          diver.weightKg = sumBagWeightKg(bag);
+          diver.overweightTier = computeOverweightTier(
+            diver.weightKg,
+            diver.cargoCapacityKg,
+            diver.overweightLimitKg,
+          );
+          if (diver.overweightTier !== prevTier) {
+            events.push({
+              type: "overweight_changed",
+              tick: nextTick,
+              tier: diver.overweightTier,
+              weightKg: diver.weightKg,
+            });
+          }
+          droneExtractionsRemaining -= 1;
+          events.push({
+            type: "drone_extracted",
+            tick: nextTick,
+            speciesId: picked.speciesId ?? picked.itemId,
+            starRank: picked.starRank,
+          });
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
+        } else {
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+        }
+      }
+    }
+  }
+
+  return {
+    ...dive,
+    activeSlot,
+    harpoon,
+    diver: {
+      ...diver,
+      oxygen: quantize(diver.oxygen),
+      weightKg: quantize(diver.weightKg),
+    },
+    reserveFirearm,
+    bag,
+    droneExtractionsRemaining,
+    creatures: creaturesChanged ? creatures : dive.creatures,
+    projectiles: projectilesChanged ? (projectiles as DiveProjectile[]) : dive.projectiles,
+    nextEntityId,
+    catchesCount,
+  };
+}
+
 export function stepDive(
   state: SimState,
   dive: DiveState,
@@ -596,268 +851,7 @@ export function stepDive(
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dash_burst", gain: 0.45 });
   }
 
-  // 3a. Hydrothermal vent plumes in Medium Depth & Depths (seeded environmental hazards)
-  if (diver.y >= 50 && diver.invulnTicks <= 0) {
-    const hazards = getBlueHoleHazards(dive.layoutSeed);
-    for (let i = 0; i < hazards.thermalVents.length; i++) {
-      const vent = hazards.thermalVents[i]!;
-      if (Math.abs(diver.x - vent.x) > vent.radius + diver.radius) continue;
-      if (diver.y < vent.y - vent.plumeHeight || diver.y > vent.y + vent.radius) continue;
-      if (!isThermalVentErupting(vent, dive.elapsedTicks)) continue;
-      diver.oxygen = Math.max(0, diver.oxygen - vent.damage);
-      diver.invulnTicks = TUNING.diver.invulnTicks;
-      diver.hitFreezeTicks = 3;
-      diver.action = "hitstun";
-      diver.actionTicks = 0;
-      diver.vy = -5.2;
-      diver.vx += diver.x >= vent.x ? 2.4 : -2.4;
-      hitstopTicks = Math.max(hitstopTicks, 3);
-      events.push({
-        type: "diver_damaged",
-        tick: nextTick,
-        amount: vent.damage,
-        cause: "hazard",
-        remainingOxygen: quantize(diver.oxygen),
-      });
-      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_diver_hit", gain: 0.85 });
-      break;
-    }
-  }
-
-  // 3a-ii. Reserve tactical dive gadgets (UV Flash-Flare, Sonar Ping, Portable O2 Booster)
-  if (reserveFirearm && reserveFirearm.weaponId !== TUNING.scooter.itemId && isDiveGadgetId(reserveFirearm.weaponId)) {
-    if (reserveFirearm.cooldownTicks > 0) reserveFirearm.cooldownTicks -= 1;
-    if (reserveFirearm.reloadTicks > 0) reserveFirearm.reloadTicks -= 1;
-    const gDef = getDiveGadgetById(reserveFirearm.weaponId);
-    if (
-      gDef &&
-      input.useGadgetPressed &&
-      !isStruggling &&
-      diver.hitFreezeTicks === 0 &&
-      reserveFirearm.ammoInMag > 0 &&
-      reserveFirearm.cooldownTicks === 0
-    ) {
-      reserveFirearm.ammoInMag -= 1;
-      reserveFirearm.cooldownTicks = gDef.cooldownTicks;
-      reserveFirearm.reloadTicks = gDef.activeDurationTicks;
-      if (gDef.id === "uv_flare") {
-        // Disperse Giant Squid ink clouds & stun nearby ambush/ink/territorial predators
-        for (let pi = 0; pi < projectiles.length; pi++) {
-          const proj = projectiles[pi]!;
-          if (
-            proj.owner === "creature" &&
-            proj.kind === "net" &&
-            proj.statusKind === "poison" &&
-            Math.hypot(proj.x - diver.x, proj.y - diver.y) <= UV_FLARE_INK_CLEAR_RADIUS
-          ) {
-            proj.remainingTicks = 0;
-          }
-        }
-        for (let ci = 0; ci < creatures.length; ci++) {
-          const c = creatures[ci]!;
-          if (c.aiState === "dead" || c.aiState === "carvable") continue;
-          const dist = Math.hypot(c.x - diver.x, c.y - diver.y);
-          if (dist > UV_FLARE_STUN_RADIUS + c.radius) continue;
-          if (c.behavior === "boss") {
-            if (c.speciesId === "boss_giant_squid") {
-              c.shockTicks = Math.max(c.shockTicks, 120);
-              if (c.aiState === "telegraph") {
-                c.aiState = "bite_cooldown";
-                c.stateTicks = 55;
-              }
-            }
-          } else if (
-            c.behavior === "ambush" ||
-            c.behavior === "territorial" ||
-            c.behavior === "aggressive_pursuit"
-          ) {
-            c.aiState = "stunned";
-            c.stunTicks = Math.max(c.stunTicks, UV_FLARE_STUN_TICKS);
-            c.stateTicks = Math.max(c.stateTicks, UV_FLARE_STUN_TICKS);
-            c.vx = 0;
-            c.vy = 0;
-          }
-        }
-        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_rank_up", gain: 0.85 });
-      } else if (gDef.id === "sonar_ping") {
-        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.9 });
-      } else if (gDef.id === "o2_booster") {
-        const before = diver.oxygen;
-        diver.oxygen = Math.min(diver.maxOxygen, diver.oxygen + O2_BOOSTER_REFILL_AMOUNT);
-        const gained = quantize(diver.oxygen - before);
-        events.push({
-          type: "oxygen_refilled",
-          tick: nextTick,
-          amount: gained,
-          oxygen: quantize(diver.oxygen),
-        });
-        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_refill", gain: 0.95 });
-      }
-    }
-    if (reserveFirearm.ammoInMag <= 0 && reserveFirearm.reloadTicks <= 0) {
-      reserveFirearm = null;
-    }
-  }
-
-  // 3b. Quick-release hold [X] jettisons heaviest non-relic cargo item underwater
-  if (input.discardHeld && !isStruggling && diver.hitFreezeTicks === 0 && bag.length > 0) {
-    const releaseCandidate = pickQuickReleaseBagItem(bag);
-    if (releaseCandidate !== null) {
-      if (diver.action !== "carving") {
-        diver.action = "carving";
-        diver.actionTicks = 0;
-      } else if (diver.actionTicks >= TUNING.overweight.quickReleaseHoldTicks) {
-        const dropIdx = bag.findIndex((item) => item.uid === releaseCandidate.uid);
-        if (dropIdx >= 0) {
-          const prevTier = diver.overweightTier;
-          bag.splice(dropIdx, 1);
-          diver.weightKg = sumBagWeightKg(bag);
-          diver.overweightTier = computeOverweightTier(
-            diver.weightKg,
-            diver.cargoCapacityKg,
-            diver.overweightLimitKg,
-          );
-          if (diver.overweightTier !== prevTier) {
-            events.push({
-              type: "overweight_changed",
-              tick: nextTick,
-              tier: diver.overweightTier,
-              weightKg: diver.weightKg,
-            });
-          }
-          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
-        }
-        diver.action = "idle";
-        diver.actionTicks = 0;
-      }
-    }
-  }
-
-  // 3c. Salvage Drone extraction [F] — lifts sleeping/carvable apex or heaviest carried cargo item safely to boat
-  if (input.droneExtractPressed && !isStruggling && diver.hitFreezeTicks === 0) {
-    if (droneExtractionsRemaining <= 0) {
-      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
-    } else {
-      // Priority 1: nearest nearby sleeping or carvable apex / large carvable creature
-      let apexTarget: (typeof creatures)[number] | null = null;
-      let apexDist = Infinity;
-      for (let i = 0; i < creatures.length; i++) {
-        const c = creatures[i]!;
-        if (c.aiState !== "sleeping" && c.aiState !== "carvable") continue;
-        const spec = getSpeciesById(c.speciesId);
-        if (!spec?.isApexPredator && (spec?.carvableCount ?? 0) <= 0) continue;
-        const dist = Math.hypot(diver.x - c.x, diver.y - c.y);
-        if (dist <= TUNING.world.droneExtractRadius + c.radius && dist < apexDist) {
-          apexDist = dist;
-          apexTarget = c;
-        }
-      }
-
-      if (apexTarget) {
-        const extractedStar: CatchQualityStar = apexTarget.aiState === "sleeping" ? 3 : apexTarget.potentialStar;
-        apexTarget.aiState = "dead";
-        apexTarget.hp = 0;
-        apexTarget.carvesRemaining = 0;
-        catchesCount += 1;
-        bag.push({
-          uid: nextEntityId++,
-          kind: "fish_whole",
-          itemId: apexTarget.speciesId,
-          speciesId: apexTarget.speciesId,
-          quantity: 1,
-          unitWeightKg: apexTarget.weightKg,
-          starRank: extractedStar,
-          droneExtracted: true,
-        });
-        droneExtractionsRemaining -= 1;
-        events.push({
-          type: "drone_extracted",
-          tick: nextTick,
-          speciesId: apexTarget.speciesId,
-          starRank: extractedStar,
-        });
-        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
-      } else {
-        // Priority 2: heaviest carried weighted non-gold cargo item in bag
-        let heaviestIdx = -1;
-        let heaviestKg = -1;
-        for (let i = 0; i < bag.length; i++) {
-          const item = bag[i]!;
-          if (item.droneExtracted || isGoldLootItem(item) || item.unitWeightKg <= 0) continue;
-          const totalKg = item.quantity * item.unitWeightKg;
-          if (
-            totalKg > heaviestKg ||
-            (totalKg === heaviestKg && heaviestIdx >= 0 && item.uid < bag[heaviestIdx]!.uid)
-          ) {
-            heaviestKg = totalKg;
-            heaviestIdx = i;
-          }
-        }
-
-        if (heaviestIdx >= 0) {
-          const picked = bag[heaviestIdx]!;
-          const prevTier = diver.overweightTier;
-          bag[heaviestIdx] = { ...picked, droneExtracted: true };
-          diver.weightKg = sumBagWeightKg(bag);
-          diver.overweightTier = computeOverweightTier(
-            diver.weightKg,
-            diver.cargoCapacityKg,
-            diver.overweightLimitKg,
-          );
-          if (diver.overweightTier !== prevTier) {
-            events.push({
-              type: "overweight_changed",
-              tick: nextTick,
-              tier: diver.overweightTier,
-              weightKg: diver.weightKg,
-            });
-          }
-          droneExtractionsRemaining -= 1;
-          events.push({
-            type: "drone_extracted",
-            tick: nextTick,
-            speciesId: picked.speciesId ?? picked.itemId,
-            starRank: picked.starRank,
-          });
-          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
-        } else {
-          // Empty bag (no weighted cargo or subdued apex) — no charge lost
-          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
-        }
-      }
-    }
-  }
-
-  // Helper to break/release Harpoon QTE and apply i-frames when diver takes damage mid-struggle
-  const releaseHarpoonOnDamage = (grantInvuln: boolean): void => {
-    if (harpoon.phase === "struggle" || harpoon.phase === "hooked") {
-      const hookedId = harpoon.struggle?.targetCreatureId ?? harpoon.hookedCreatureId;
-      if (hookedId !== null) {
-        const target = creatures.find((cr) => cr.id === hookedId);
-        if (target && target.aiState === "hooked") {
-          const tSpec = getSpeciesById(target.speciesId);
-          const fleeSpd = tSpec?.fleeSpeed ?? 5.5;
-          const ddx = target.x - diver.x;
-          const ddy = target.y - diver.y;
-          const dLen = Math.max(0.01, Math.hypot(ddx, ddy));
-          target.aiState = "flee";
-          target.stateTicks = TUNING.combat.creatureFleeDurationTicks;
-          target.vx = (ddx / dLen) * fleeSpd;
-          target.vy = (ddy / dLen) * fleeSpd;
-          target.facing = target.vx >= 0 ? 1 : -1;
-        }
-      }
-      harpoon.phase = "retracting";
-      harpoon.hookedCreatureId = null;
-      harpoon.struggle = null;
-      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_deflect", gain: 0.65 });
-      if (grantInvuln && diver.invulnTicks <= 0) {
-        diver.invulnTicks = TUNING.diver.invulnTicks;
-      }
-    }
-  };
-
-  // Helper to deposit caught fish/fillet into diver's bag and update weight tier
+  // Shared helpers hoisted before hazards/combat so vents, projectiles, and QTE aborts stay consistent
   const addLootToBag = (item: Omit<DiveLootItem, "uid">): void => {
     const prevTier = diver.overweightTier;
     bag.push({ uid: nextEntityId++, ...item });
@@ -877,7 +871,6 @@ export function stepDive(
     }
   };
 
-  // Helper to complete capture of a creature (daytime harpoon capped at 2★; Night Dive grants +50% 3★ preservation)
   const captureCreature = (c: (typeof creatures)[number], starRank: CatchQualityStar): void => {
     let finalStar: CatchQualityStar = starRank;
     if (dive.isNightDive && finalStar === 2 && rng.nextFloat() < 0.5) {
@@ -905,7 +898,6 @@ export function stepDive(
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_catch_confirm" });
   };
 
-  // Helper to defeat a creature via lethal blade/bullet/boss damage
   const defeatCreatureByDamage = (c: (typeof creatures)[number], starCap: CatchQualityStar): void => {
     const spec = getSpeciesById(c.speciesId);
     const bossDef = c.behavior === "boss" ? getBossDefinition(c.speciesId) : undefined;
@@ -914,6 +906,11 @@ export function stepDive(
       dive.isNightDive && starCap === 2 && rng.nextFloat() < 0.5 ? 3 : starCap;
     c.hp = 0;
     killsCount += 1;
+    if (harpoon.hookedCreatureId === c.id) {
+      harpoon.phase = "retracting";
+      harpoon.hookedCreatureId = null;
+      harpoon.struggle = null;
+    }
     if (bossDef) {
       addLootToBag({
         kind: "relic",
@@ -1014,6 +1011,307 @@ export function stepDive(
     }
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_catch_confirm", gain: 0.85 });
   };
+
+  const releaseHookedCreature = (target: MutableCreature): void => {
+    if (target.hp <= 0) {
+      defeatCreatureByDamage(target, 2);
+      return;
+    }
+    const tSpec = getSpeciesById(target.speciesId);
+    const fleeSpd = tSpec?.fleeSpeed ?? 5.5;
+    const ddx = target.x - diver.x;
+    const ddy = target.y - diver.y;
+    const dLen = Math.max(0.01, Math.hypot(ddx, ddy));
+    target.aiState = "flee";
+    target.stateTicks = TUNING.combat.creatureFleeDurationTicks;
+    target.vx = (ddx / dLen) * fleeSpd;
+    target.vy = (ddy / dLen) * fleeSpd;
+    target.facing = target.vx >= 0 ? 1 : -1;
+    target.potentialStar = degradeStar(target.potentialStar, 2);
+  };
+
+  const releaseHarpoonOnDamage = (grantInvuln: boolean): void => {
+    if (harpoon.phase === "struggle" || harpoon.phase === "hooked") {
+      const hookedId = harpoon.struggle?.targetCreatureId ?? harpoon.hookedCreatureId;
+      if (hookedId !== null) {
+        const target = creatures.find((cr) => cr.id === hookedId);
+        if (target && target.aiState === "hooked") {
+          releaseHookedCreature(target);
+        }
+      }
+      harpoon.phase = "retracting";
+      harpoon.hookedCreatureId = null;
+      harpoon.struggle = null;
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_deflect", gain: 0.65 });
+      if (grantInvuln && diver.invulnTicks <= 0) {
+        diver.invulnTicks = TUNING.diver.invulnTicks;
+      }
+    }
+  };
+
+  // 3a. Hydrothermal vent plumes in Medium Depth & Depths (seeded environmental hazards)
+  if (diver.y >= 50 && diver.invulnTicks <= 0) {
+    const hazards = getBlueHoleHazards(dive.layoutSeed);
+    for (let i = 0; i < hazards.thermalVents.length; i++) {
+      const vent = hazards.thermalVents[i]!;
+      if (Math.abs(diver.x - vent.x) > vent.radius + diver.radius) continue;
+      if (diver.y < vent.y - vent.plumeHeight || diver.y > vent.y + vent.radius) continue;
+      if (!isThermalVentErupting(vent, dive.elapsedTicks)) continue;
+      diver.oxygen = Math.max(0, diver.oxygen - vent.damage);
+      diver.invulnTicks = TUNING.diver.invulnTicks;
+      diver.hitFreezeTicks = 3;
+      diver.action = "hitstun";
+      diver.actionTicks = 0;
+      releaseHarpoonOnDamage(true);
+      diver.vy = -5.2;
+      diver.vx += diver.x >= vent.x ? 2.4 : -2.4;
+      hitstopTicks = Math.max(hitstopTicks, 3);
+      events.push({
+        type: "diver_damaged",
+        tick: nextTick,
+        amount: vent.damage,
+        cause: "hazard",
+        remainingOxygen: quantize(diver.oxygen),
+      });
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_diver_hit", gain: 0.85 });
+      break;
+    }
+  }
+
+  // 3a-ii. Reserve tactical dive gadgets (UV Flash-Flare, Sonar Ping, Portable O2 Booster)
+  if (reserveFirearm && reserveFirearm.weaponId !== TUNING.scooter.itemId && isDiveGadgetId(reserveFirearm.weaponId)) {
+    if (reserveFirearm.cooldownTicks > 0) reserveFirearm.cooldownTicks -= 1;
+    if (reserveFirearm.reloadTicks > 0) reserveFirearm.reloadTicks -= 1;
+    const gDef = getDiveGadgetById(reserveFirearm.weaponId);
+    if (
+      gDef &&
+      input.useGadgetPressed &&
+      !isStruggling &&
+      diver.hitFreezeTicks === 0 &&
+      reserveFirearm.ammoInMag > 0 &&
+      reserveFirearm.cooldownTicks === 0
+    ) {
+      reserveFirearm.ammoInMag -= 1;
+      reserveFirearm.cooldownTicks = gDef.cooldownTicks;
+      reserveFirearm.reloadTicks = gDef.activeDurationTicks;
+      if (gDef.id === "uv_flare") {
+        // Disperse Giant Squid ink clouds & stun nearby ambush/ink/territorial predators
+        for (let pi = 0; pi < projectiles.length; pi++) {
+          const proj = projectiles[pi]!;
+          if (
+            proj.owner === "creature" &&
+            proj.kind === "net" &&
+            proj.statusKind === "poison" &&
+            Math.hypot(proj.x - diver.x, proj.y - diver.y) <= UV_FLARE_INK_CLEAR_RADIUS
+          ) {
+            proj.remainingTicks = 0;
+          }
+        }
+        for (let ci = 0; ci < creatures.length; ci++) {
+          const c = creatures[ci]!;
+          if (
+            c.aiState === "dead" ||
+            c.aiState === "carvable" ||
+            c.aiState === "sleeping" ||
+            c.aiState === "netted" ||
+            c.aiState === "hooked"
+          ) {
+            continue;
+          }
+          const dist = Math.hypot(c.x - diver.x, c.y - diver.y);
+          if (dist > UV_FLARE_STUN_RADIUS + c.radius) continue;
+          if (c.behavior === "boss") {
+            if (c.speciesId === "boss_giant_squid") {
+              c.shockTicks = Math.max(c.shockTicks, 120);
+              if (c.aiState === "telegraph") {
+                c.aiState = "bite_cooldown";
+                c.stateTicks = 55;
+              }
+            }
+          } else if (
+            c.behavior === "ambush" ||
+            c.behavior === "territorial" ||
+            c.behavior === "aggressive_pursuit"
+          ) {
+            c.aiState = "stunned";
+            c.stunTicks = Math.max(c.stunTicks, UV_FLARE_STUN_TICKS);
+            c.stateTicks = Math.max(c.stateTicks, UV_FLARE_STUN_TICKS);
+            c.vx = 0;
+            c.vy = 0;
+          }
+        }
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_rank_up", gain: 0.85 });
+      } else if (gDef.id === "sonar_ping") {
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.9 });
+      } else if (gDef.id === "o2_booster") {
+        const before = diver.oxygen;
+        diver.oxygen = Math.min(diver.maxOxygen, diver.oxygen + O2_BOOSTER_REFILL_AMOUNT);
+        const gained = quantize(diver.oxygen - before);
+        events.push({
+          type: "oxygen_refilled",
+          tick: nextTick,
+          amount: gained,
+          oxygen: quantize(diver.oxygen),
+        });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_refill", gain: 0.95 });
+      }
+    }
+    if (reserveFirearm.ammoInMag <= 0 && reserveFirearm.reloadTicks <= 0) {
+      reserveFirearm = null;
+    }
+  }
+
+  // 3b. Quick-release hold [X] jettisons heaviest non-relic cargo item underwater
+  if (input.discardHeld && !isStruggling && diver.hitFreezeTicks === 0 && bag.length > 0) {
+    const releaseCandidate = pickQuickReleaseBagItem(bag);
+    if (releaseCandidate !== null) {
+      if (diver.action !== "carving") {
+        diver.action = "carving";
+        diver.actionTicks = 0;
+      } else if (diver.actionTicks >= TUNING.overweight.quickReleaseHoldTicks) {
+        const dropIdx = bag.findIndex((item) => item.uid === releaseCandidate.uid);
+        if (dropIdx >= 0) {
+          const prevTier = diver.overweightTier;
+          bag.splice(dropIdx, 1);
+          diver.weightKg = sumBagWeightKg(bag);
+          diver.overweightTier = computeOverweightTier(
+            diver.weightKg,
+            diver.cargoCapacityKg,
+            diver.overweightLimitKg,
+          );
+          if (diver.overweightTier !== prevTier) {
+            events.push({
+              type: "overweight_changed",
+              tick: nextTick,
+              tier: diver.overweightTier,
+              weightKg: diver.weightKg,
+            });
+          }
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+        }
+        diver.action = "idle";
+        diver.actionTicks = 0;
+      }
+    }
+  }
+
+  // 3c. Salvage Drone extraction [F] — lifts sleeping/carvable apex or heaviest carried cargo item safely to boat
+  if (input.droneExtractPressed && !isStruggling && diver.hitFreezeTicks === 0) {
+    if (droneExtractionsRemaining <= 0) {
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+    } else {
+      // Priority 1: nearest nearby sleeping or carvable apex / large carvable creature
+      let apexTarget: (typeof creatures)[number] | null = null;
+      let apexDist = Infinity;
+      for (let i = 0; i < creatures.length; i++) {
+        const c = creatures[i]!;
+        if (c.aiState !== "sleeping" && c.aiState !== "carvable") continue;
+        const spec = getSpeciesById(c.speciesId);
+        if (!spec?.isApexPredator && (spec?.carvableCount ?? 0) <= 0) continue;
+        const dist = Math.hypot(diver.x - c.x, diver.y - c.y);
+        if (dist <= TUNING.world.droneExtractRadius + c.radius && dist < apexDist) {
+          apexDist = dist;
+          apexTarget = c;
+        }
+      }
+
+      if (apexTarget) {
+        const spec = getSpeciesById(apexTarget.speciesId);
+        const extractedStar: CatchQualityStar = apexTarget.aiState === "sleeping" ? 3 : apexTarget.potentialStar;
+        const maxCarves = spec?.carvableCount ?? 0;
+        const isPartiallyCarved =
+          apexTarget.aiState === "carvable" && maxCarves > 0 && apexTarget.carvesRemaining < maxCarves;
+        if (isPartiallyCarved) {
+          const fullYield = spec ? spec.filletYield[extractedStar] : extractedStar;
+          const carvedSoFar = maxCarves - apexTarget.carvesRemaining;
+          const remainingFillets = Math.max(
+            1,
+            Math.min(fullYield - carvedSoFar, Math.round((fullYield * apexTarget.carvesRemaining) / maxCarves)),
+          );
+          bag.push({
+            uid: nextEntityId++,
+            kind: "fillet",
+            itemId: `${apexTarget.speciesId}_cut`,
+            speciesId: apexTarget.speciesId,
+            quantity: remainingFillets,
+            unitWeightKg: quantize(apexTarget.weightKg * 0.55),
+            starRank: extractedStar,
+            droneExtracted: true,
+          });
+        } else {
+          bag.push({
+            uid: nextEntityId++,
+            kind: "fish_whole",
+            itemId: apexTarget.speciesId,
+            speciesId: apexTarget.speciesId,
+            quantity: 1,
+            unitWeightKg: apexTarget.weightKg,
+            starRank: extractedStar,
+            droneExtracted: true,
+          });
+        }
+        apexTarget.aiState = "dead";
+        apexTarget.hp = 0;
+        apexTarget.carvesRemaining = 0;
+        catchesCount += 1;
+        droneExtractionsRemaining -= 1;
+        events.push({
+          type: "drone_extracted",
+          tick: nextTick,
+          speciesId: apexTarget.speciesId,
+          starRank: extractedStar,
+        });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
+      } else {
+        // Priority 2: heaviest carried weighted non-gold cargo item in bag
+        let heaviestIdx = -1;
+        let heaviestKg = -1;
+        for (let i = 0; i < bag.length; i++) {
+          const item = bag[i]!;
+          if (item.droneExtracted || isGoldLootItem(item) || item.unitWeightKg <= 0) continue;
+          const totalKg = item.quantity * item.unitWeightKg;
+          if (
+            totalKg > heaviestKg ||
+            (totalKg === heaviestKg && heaviestIdx >= 0 && item.uid < bag[heaviestIdx]!.uid)
+          ) {
+            heaviestKg = totalKg;
+            heaviestIdx = i;
+          }
+        }
+
+        if (heaviestIdx >= 0) {
+          const picked = bag[heaviestIdx]!;
+          const prevTier = diver.overweightTier;
+          bag[heaviestIdx] = { ...picked, droneExtracted: true };
+          diver.weightKg = sumBagWeightKg(bag);
+          diver.overweightTier = computeOverweightTier(
+            diver.weightKg,
+            diver.cargoCapacityKg,
+            diver.overweightLimitKg,
+          );
+          if (diver.overweightTier !== prevTier) {
+            events.push({
+              type: "overweight_changed",
+              tick: nextTick,
+              tier: diver.overweightTier,
+              weightKg: diver.weightKg,
+            });
+          }
+          droneExtractionsRemaining -= 1;
+          events.push({
+            type: "drone_extracted",
+            tick: nextTick,
+            speciesId: picked.speciesId ?? picked.itemId,
+            starRank: picked.starRank,
+          });
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
+        } else {
+          // Empty bag (no weighted cargo or subdued apex) — no charge lost
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+        }
+      }
+    }
+  }
 
   // 4. Harpoon charge / fire / tether-reel struggle state machine
   const launchHarpoon = (chargeRatio: number): void => {
@@ -1276,9 +1574,15 @@ export function stepDive(
     }
   } else if (harpoon.phase === "hooked") {
     const target = creatures.find((c) => c.id === harpoon.hookedCreatureId);
-    if (!target || target.aiState === "dead") {
+    if (!target || target.aiState === "dead" || target.aiState === "carvable") {
       harpoon.phase = "retracting";
       harpoon.hookedCreatureId = null;
+    } else if (input.cancelPressed || input.pausePressed) {
+      releaseHookedCreature(target);
+      harpoon.phase = "retracting";
+      harpoon.hookedCreatureId = null;
+      harpoon.struggle = null;
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_deflect", gain: 0.65 });
     } else {
       harpoon.tipX = target.x;
       harpoon.tipY = target.y;
@@ -1312,7 +1616,7 @@ export function stepDive(
   } else if (harpoon.phase === "struggle" && harpoon.struggle) {
     const qte = harpoon.struggle;
     const target = creatures.find((c) => c.id === qte.targetCreatureId);
-    if (!target || target.aiState === "dead") {
+    if (!target || target.aiState === "dead" || target.aiState === "carvable") {
       harpoon.phase = "retracting";
       harpoon.hookedCreatureId = null;
       harpoon.struggle = null;
@@ -1381,15 +1685,8 @@ export function stepDive(
         input.cancelPressed ||
         input.pausePressed
       ) {
-        // Fish breaks loose and flees
-        const spec = getSpeciesById(target.speciesId);
-        const fleeSpeed = spec?.fleeSpeed ?? 5.5;
-        target.aiState = "flee";
-        target.stateTicks = TUNING.combat.creatureFleeDurationTicks;
-        target.vx = (dx / dist) * fleeSpeed;
-        target.vy = (dy / dist) * fleeSpeed;
-        target.facing = target.vx >= 0 ? 1 : -1;
-        target.potentialStar = degradeStar(target.potentialStar, 2);
+        // Fish breaks loose (or resolves as defeated if DoT drained HP to 0 while hooked)
+        releaseHookedCreature(target);
         harpoon.phase = "retracting";
         harpoon.hookedCreatureId = null;
         harpoon.struggle = null;
@@ -1398,7 +1695,7 @@ export function stepDive(
     }
   } else if (harpoon.phase === "reeling") {
     const target = creatures.find((c) => c.id === harpoon.hookedCreatureId);
-    if (!target || target.aiState === "dead") {
+    if (!target || target.aiState === "dead" || target.aiState === "carvable") {
       harpoon.phase = "retracting";
       harpoon.hookedCreatureId = null;
     } else {
@@ -1524,7 +1821,7 @@ export function stepDive(
       }
       if (c.behavior === "aggressive_pursuit" || c.behavior === "territorial" || c.behavior === "ambush") {
         c.aggroTargetActive = true;
-      } else {
+      } else if (c.aiState !== "hooked") {
         c.aiState = "flee";
         c.stateTicks = TUNING.combat.creatureFleeDurationTicks;
       }
@@ -2062,6 +2359,14 @@ export function stepDive(
       c.vx = approachZero(c.vx, 7.5, dt);
       c.vy = approachZero(c.vy, 7.5, dt);
       if (c.stateTicks <= 0) {
+        c.aiState = "patrol";
+        c.stateTicks = 0;
+      }
+    } else if (c.aiState === "stunned") {
+      c.stateTicks = Math.max(0, c.stateTicks - 1);
+      c.vx = approachZero(c.vx, 8.5, dt);
+      c.vy = approachZero(c.vy, 8.5, dt);
+      if (c.stunTicks <= 0 && c.stateTicks <= 0) {
         c.aiState = "patrol";
         c.stateTicks = 0;
       }

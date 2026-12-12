@@ -741,7 +741,8 @@ export function applyRecruitStaff(
   const existing = meta.recruitCandidates.filter((id) => !owned.has(id) && Boolean(getStaffById(id)));
   const existingSet = new Set(existing);
   const pool = SUSHI_STAFF_CATALOG.filter((s) => !owned.has(s.id) && s.tier <= ad.maxStaffTier);
-  if (pool.length === 0 || meta.gold < ad.costGold) {
+  const unseenPool = pool.filter((s) => !existingSet.has(s.id));
+  if (unseenPool.length === 0 || meta.gold < ad.costGold) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
     return { meta, rngState };
   }
@@ -759,22 +760,10 @@ export function applyRecruitStaff(
   };
 
   // Prioritize newly unlocked higher-tier elites, then any other unseen eligible staff
-  const unseenAtTier = shuffle(pool.filter((s) => !existingSet.has(s.id) && s.tier === ad.maxStaffTier));
-  const unseenOther = shuffle(pool.filter((s) => !existingSet.has(s.id) && s.tier < ad.maxStaffTier));
+  const unseenAtTier = shuffle(unseenPool.filter((s) => s.tier === ad.maxStaffTier));
+  const unseenOther = shuffle(unseenPool.filter((s) => s.tier < ad.maxStaffTier));
   const newlyAdded = [...unseenAtTier, ...unseenOther].slice(0, 2).map((s) => s.id);
-
-  let nextCandidates: string[];
-  if (newlyAdded.length > 0) {
-    nextCandidates = [...existing, ...newlyAdded].slice(0, 6);
-  } else {
-    // All eligible applicants up to this tier are already visible -> refresh ordering deterministically
-    const refreshed = shuffle(pool).slice(0, 3).map((s) => s.id);
-    const merged = [...existing];
-    for (const id of refreshed) {
-      if (!merged.includes(id)) merged.push(id);
-    }
-    nextCandidates = merged.slice(0, 6);
-  }
+  const nextCandidates = [...existing, ...newlyAdded].slice(0, 6);
 
   events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.85 });
   return {

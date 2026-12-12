@@ -1140,7 +1140,8 @@ export function createSeededDebugSushiService(
   nightDiveUsedToday: boolean,
 ): { meta: MetaState; sushi: SushiServiceState } {
   let nextMeta = ensureSeededSushiPantry(meta);
-  let sushi = createSushiPrepState(day, nightDiveUsedToday);
+  let sushi = createSushiPrepState(day, nightDiveUsedToday, nextMeta.reputation.rank, nextMeta.staff);
+  const specialEvent = getSpecialEventNight(day, nextMeta.reputation.rank);
   const dummyEvents: SimEvent[] = [];
   for (const item of buildRecommendedMenuPlan(nextMeta, 4)) {
     const res = applySetMenuSlot(
@@ -1152,6 +1153,7 @@ export function createSeededDebugSushiService(
       true,
       0,
       dummyEvents,
+      specialEvent,
     );
     nextMeta = res.meta;
     sushi = res.sushi;
@@ -1253,6 +1255,7 @@ export function createSeededDebugSushiService(
     seats[1].hasTrash = true;
   }
 
+  const { hallStaff, kitchenStaff } = buildActiveStaffArrays(nextMeta.staff);
   const opened: SushiServiceState = {
     ...sushi,
     isOpen: true,
@@ -1269,6 +1272,9 @@ export function createSeededDebugSushiService(
     passPlates,
     seats,
     customers,
+    hallStaff,
+    kitchenStaff,
+    staffWagesGold: computeTotalActiveStaffWages(nextMeta.staff),
     spawnCooldownSec: 3.4,
     nextEntityId: 5,
     revenueGold: 92,
@@ -1397,17 +1403,43 @@ export type ResolvedSushiTarget =
   | { readonly kind: "pickup"; readonly dist: number }
   | { readonly kind: "trash"; readonly dist: number };
 
-function pickMostImpatientDrinkCustomerIdx(customers: readonly ServiceCustomer[]): number {
-  let bestIdx = -1;
-  let maxWait = -1;
+function pickMostImpatientDrinkCustomerIdx(
+  customers: readonly ServiceCustomer[],
+  tray: readonly TrayItem[],
+): number {
+  let teaCarried = 0;
+  let beerCarried = 0;
+  for (let i = 0; i < tray.length; i++) {
+    const item = tray[i]!;
+    if (item.kind !== "drink") continue;
+    if (item.recipeOrDrinkId === "draft_beer") beerCarried += 1;
+    else if (item.recipeOrDrinkId === "green_tea") teaCarried += 1;
+  }
+
+  const waiting: Array<{ idx: number; id: number; wait: number; drink: DrinkKind }> = [];
   for (let i = 0; i < customers.length; i++) {
     const c = customers[i]!;
-    if (c.state === "waiting_drink" && c.wantsDrink !== null && c.stateTimerSec > maxWait) {
-      maxWait = c.stateTimerSec;
-      bestIdx = i;
+    if (c.state === "waiting_drink" && c.wantsDrink !== null) {
+      waiting.push({ idx: i, id: c.id, wait: c.stateTimerSec, drink: c.wantsDrink });
     }
   }
-  return bestIdx;
+  waiting.sort((a, b) => b.wait - a.wait || a.id - b.id);
+  for (let i = 0; i < waiting.length; i++) {
+    const w = waiting[i]!;
+    if (w.drink === "draft_beer") {
+      if (beerCarried > 0) {
+        beerCarried -= 1;
+        continue;
+      }
+      return w.idx;
+    }
+    if (teaCarried > 0) {
+      teaCarried -= 1;
+      continue;
+    }
+    return w.idx;
+  }
+  return -1;
 }
 
 /**
@@ -1511,7 +1543,7 @@ function resolveSushiInteractTargetFromParts(
   // Station actions (strictly within stationInteractRadius)
   const drinkDist = Math.abs(sx - drinkStationX);
   if (drinkDist <= S.stationInteractRadius + EPS && tray.length < maxTraySlots) {
-    const waitIdx = pickMostImpatientDrinkCustomerIdx(customers);
+    const waitIdx = pickMostImpatientDrinkCustomerIdx(customers, tray);
     if (waitIdx >= 0) {
       const target = customers[waitIdx]!;
       consider(
@@ -1727,7 +1759,7 @@ export function stepSushiService(
             fillRatio = clamp(fillRatio + S.pourFillPerSec * dt, 0, 1.05);
             foamRatio = clamp(foamRatio + 0.06 * dt, 0, 0.08);
           }
-        } else if (pouring && fillRatio >= 0.12) {
+        } else if (pouring && fillRatio >= 0.25) {
           pouring = false;
           released = true;
         } else {
@@ -2169,11 +2201,30 @@ export function stepSushiService(
       const cid = cookingSlots[i]!.targetCustomerId;
       if (cid !== null) assignedCustomerIds.add(cid);
     }
-    for (let i = 0; i < passPlates.length; i++) {
-      assignedCustomerIds.add(passPlates[i]!.targetCustomerId);
-    }
     const coveredByTray = SCRATCH_COVERED_BY_TRAY;
     coveredByTray.clear();
+    for (let i = 0; i < passPlates.length; i++) {
+      const plate = passPlates[i]!;
+      let matchedTargetWaiting = false;
+      if (plate.targetCustomerId > 0) {
+        for (let ci = 0; ci < customers.length; ci++) {
+          const cust = customers[ci]!;
+          if (
+            cust.id === plate.targetCustomerId &&
+            cust.state === "waiting_food" &&
+            cust.orderedRecipeId === plate.recipeId
+          ) {
+            matchedTargetWaiting = true;
+            break;
+          }
+        }
+      }
+      if (matchedTargetWaiting) {
+        assignedCustomerIds.add(plate.targetCustomerId);
+      } else {
+        coveredByTray.set(plate.recipeId, (coveredByTray.get(plate.recipeId) ?? 0) + 1);
+      }
+    }
     for (let i = 0; i < tray.length; i++) {
       const item = tray[i]!;
       if (item.kind === "dish") {
