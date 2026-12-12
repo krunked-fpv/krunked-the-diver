@@ -266,8 +266,11 @@ export class GameApp {
     if (devMode) {
       window.addEventListener("keydown", this.onDevKeyDown);
     }
-    window.addEventListener("pointerdown", this.onUnlockAudio, { once: true });
-    window.addEventListener("keydown", this.onUnlockAudio, { once: true });
+    // Persistent (cheap no-op once running) so iOS "interrupted"/suspended contexts re-resume on the next gesture
+    window.addEventListener("pointerdown", this.onUnlockAudio, { passive: true });
+    window.addEventListener("touchend", this.onUnlockAudio, { passive: true });
+    window.addEventListener("keydown", this.onUnlockAudio);
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("resize", this.onResize);
     window.addEventListener("orientationchange", this.onResize);
     window.visualViewport?.addEventListener("resize", this.onResize);
@@ -288,7 +291,13 @@ export class GameApp {
   }
 
   private readonly onUnlockAudio = (): void => {
-    this.unlockAudio();
+    if (this.audio.needsUnlock() || this.packLoader.hasPendingAudioDecode()) {
+      this.unlockAudio();
+    }
+  };
+
+  private readonly onVisibilityChange = (): void => {
+    this.audio.setPageHidden(document.visibilityState === "hidden");
   };
 
   private readonly onResize = (): void => {
@@ -364,7 +373,7 @@ export class GameApp {
     if (res.events.length > 0) {
       this.renderer.ingestEvents(this.state, res.events, this.renderSettings.reducedMotion);
       this.hud.ingestEvents(res.events);
-      this.audio.playEvents(res.events, this.renderSettings);
+      this.audio.playEvents(res.events, this.renderSettings, this.state, this.prevState);
       if (shouldAutoSave(this.prevState, this.state, res.events)) {
         if (input.command?.type === "start_new_game") {
           this.saveManager.resetDiveAttempts();
@@ -1008,6 +1017,10 @@ export class GameApp {
     window.removeEventListener("orientationchange", this.onResize);
     window.visualViewport?.removeEventListener("resize", this.onResize);
     window.visualViewport?.removeEventListener("scroll", this.onResize);
+    window.removeEventListener("pointerdown", this.onUnlockAudio);
+    window.removeEventListener("touchend", this.onUnlockAudio);
+    window.removeEventListener("keydown", this.onUnlockAudio);
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.hud.dispose();
     this.input.dispose();
     this.audio.dispose();
