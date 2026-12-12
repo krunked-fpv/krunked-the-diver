@@ -277,6 +277,7 @@ export interface DiverEntityState {
   readonly overweightTier: OverweightTier;
   readonly dodgeBurstTicks?: number;
   readonly dodgeCooldownTicks?: number;
+  readonly shieldCooldownTicks?: number;
 }
 
 export interface DiveState {
@@ -645,6 +646,7 @@ export interface InputFrame {
   readonly reloadPressed: boolean;
   readonly weaponSwapPressed: boolean;
   readonly droneExtractPressed: boolean;
+  readonly useGadgetPressed?: boolean;
   readonly qteTapPressed: boolean;
   readonly qteLeftPressed: boolean;
   readonly qteRightPressed: boolean;
@@ -842,6 +844,7 @@ export interface QaBridge extends QaTelemetrySnapshot {
   warpDepth(depthMeters: number): SimState;
   warpBoss(bossId: "boss_giant_squid" | "boss_wolf_eel" | "boss_mantis_shrimp"): SimState;
   applyLoadoutPreset(preset: QaLoadoutPreset): SimState;
+  projectWorldToScreen?(worldX: number, worldY: number): { readonly x: number; readonly y: number } | null;
 }
 
 /** Deterministic 32-bit FNV-1a digest encoded as lowercase 8-character hex. */
@@ -877,6 +880,7 @@ export function createNeutralInputFrame(tick = 0): InputFrame {
     reloadPressed: false,
     weaponSwapPressed: false,
     droneExtractPressed: false,
+    useGadgetPressed: false,
     qteTapPressed: false,
     qteLeftPressed: false,
     qteRightPressed: false,

@@ -359,6 +359,135 @@ export const FIREARMS: readonly FirearmDefinition[] = Object.freeze([
   },
 ]);
 
+export type DiverCharmId = "ink_weave_cloak" | "fang_grip" | "prism_carapace";
+
+export interface DiverCharmDefinition {
+  readonly id: DiverCharmId;
+  readonly name: string;
+  readonly shortName: string;
+  readonly trophyItemId: string;
+  readonly trophyLabel: string;
+  readonly costGold: number;
+  readonly requiredMaterials: readonly MaterialRequirement[];
+  readonly summary: string;
+  readonly accentHex: string;
+}
+
+export const MAX_EQUIPPED_CHARMS = 2 as const;
+export const PRISM_CARAPACE_COOLDOWN_TICKS = 750 as const; // 15s at 50 Hz
+export const INK_WEAVE_AGGRO_MULTIPLIER = 0.7 as const;
+export const INK_WEAVE_INK_SLOW_RETAIN = 0.78 as const;
+export const FANG_GRIP_CHARGE_SPEED_MULT = 1.25 as const;
+export const FANG_GRIP_INTERACT_RANGE_MULT = 1.45 as const;
+
+export const DIVER_CHARMS: readonly DiverCharmDefinition[] = Object.freeze([
+  {
+    id: "ink_weave_cloak",
+    name: "Ink-Weave Cloak",
+    shortName: "Ink Cloak",
+    trophyItemId: "kraken_eye_tentacle",
+    trophyLabel: "Kraken Eye Tentacle",
+    costGold: 1800,
+    requiredMaterials: [
+      { itemId: "kraken_eye_tentacle", quantity: 1 },
+      { itemId: "silver_ore", quantity: 2 },
+      { itemId: "abyssal_kombu", quantity: 2 },
+    ],
+    summary: "−30% predator aggro radius & reduced ink-cloud slowdown",
+    accentHex: "#c084fc",
+  },
+  {
+    id: "fang_grip",
+    name: "Fang Grip",
+    shortName: "Fang Grip",
+    trophyItemId: "wolf_eel_fang_crown",
+    trophyLabel: "Wolf Eel Fang Crown",
+    costGold: 2400,
+    requiredMaterials: [
+      { itemId: "wolf_eel_fang_crown", quantity: 1 },
+      { itemId: "iron_ore", quantity: 2 },
+      { itemId: "amethyst_crystal", quantity: 2 },
+    ],
+    summary: "+25% harpoon charge speed & +45% anchor/pulley range",
+    accentHex: "#34d399",
+  },
+  {
+    id: "prism_carapace",
+    name: "Prism Carapace",
+    shortName: "Prism Shield",
+    trophyItemId: "mantis_prism_gauntlet",
+    trophyLabel: "Prismatic Crusher Claw",
+    costGold: 3200,
+    requiredMaterials: [
+      { itemId: "mantis_prism_gauntlet", quantity: 1 },
+      { itemId: "titanium_ore", quantity: 2 },
+      { itemId: "amethyst_crystal", quantity: 2 },
+    ],
+    summary: "15s recharging barrier absorbing 1 predator or boss hit",
+    accentHex: "#38bdf8",
+  },
+]);
+
+const CHARM_BY_ID: ReadonlyMap<string, DiverCharmDefinition> = new Map(
+  DIVER_CHARMS.map((c) => [c.id, c]),
+);
+
+export function charmOwnedKey(id: DiverCharmId): string {
+  return `charm_own:${id}`;
+}
+
+export function charmEquippedKey(id: DiverCharmId): string {
+  return `charm_eq:${id}`;
+}
+
+export function getCharmById(id: string): DiverCharmDefinition | undefined {
+  return CHARM_BY_ID.get(id);
+}
+
+export function isCharmForged(gear: Pick<GearLevels, "weaponBlueprints">, id: DiverCharmId): boolean {
+  return (gear.weaponBlueprints[charmOwnedKey(id)] ?? 0) > 0;
+}
+
+export function isCharmEquipped(gear: Pick<GearLevels, "weaponBlueprints">, id: DiverCharmId): boolean {
+  return isCharmForged(gear, id) && (gear.weaponBlueprints[charmEquippedKey(id)] ?? 0) > 0;
+}
+
+export function getEquippedCharmIds(gear: Pick<GearLevels, "weaponBlueprints">): readonly DiverCharmId[] {
+  const result: DiverCharmId[] = [];
+  for (let i = 0; i < DIVER_CHARMS.length; i++) {
+    const charm = DIVER_CHARMS[i]!;
+    if (isCharmEquipped(gear, charm.id)) {
+      result.push(charm.id);
+      if (result.length >= MAX_EQUIPPED_CHARMS) break;
+    }
+  }
+  return result;
+}
+
+export function hasEquippedCharm(gear: Pick<GearLevels, "weaponBlueprints">, id: DiverCharmId): boolean {
+  if (!isCharmEquipped(gear, id)) return false;
+  let equippedIndex = 0;
+  for (let i = 0; i < DIVER_CHARMS.length; i++) {
+    const charm = DIVER_CHARMS[i]!;
+    if (isCharmEquipped(gear, charm.id)) {
+      if (charm.id === id) return equippedIndex < MAX_EQUIPPED_CHARMS;
+      equippedIndex += 1;
+    }
+  }
+  return false;
+}
+
+export function canForgeCharm(
+  gold: number,
+  pantry: Readonly<Record<string, number>>,
+  gear: Pick<GearLevels, "weaponBlueprints">,
+  id: DiverCharmId,
+): boolean {
+  const def = getCharmById(id);
+  if (!def || isCharmForged(gear, id)) return false;
+  return gold >= def.costGold && hasRequiredMaterials(pantry, def.requiredMaterials);
+}
+
 export function getFirearmById(id: string): FirearmDefinition {
   return FIREARMS.find((f) => f.id === id) ?? FIREARMS[0]!;
 }

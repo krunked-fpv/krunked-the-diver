@@ -26,12 +26,16 @@ import {
 import type { AtlasFrameRect, SpriteAtlasData } from "../assets/packLoader.js";
 import type {
   DiveCreature,
+  DiveState,
   RenderSettings,
   ServiceCustomer,
   SimEvent,
   SimState,
   SushiServiceState,
 } from "../contracts/index.js";
+import { getActiveBossHud, getBossDefinition } from "../sim/boss.js";
+import { getSonarPingRemainingTicks, getUvFlareFlashTicks } from "../sim/dive.js";
+import { getBlueHoleHazards, isThermalVentErupting } from "../sim/worldGen.js";
 import {
   MAX_PARTICLES,
   PARTICLE_BUBBLE,
@@ -117,12 +121,95 @@ export interface AdaptiveCameraFraming {
   readonly halfH: number;
 }
 
+export interface BossArenaCameraTarget {
+  readonly active: boolean;
+  readonly targetCamX: number;
+  readonly targetCamY: number;
+  readonly targetCamZ: number;
+  readonly halfW: number;
+  readonly halfH: number;
+}
+
 const CAMERA_FOV_DEG = 40;
 const CAMERA_REF_ASPECT = 16 / 9;
 const CAMERA_ULTRAWIDE_ASPECT = 21 / 9;
 const DIVE_CAMERA_Z = 28.5;
 const SURFACE_CAMERA_Z = 22.8;
 const SUSHI_CAMERA_Z = 18.6;
+
+/**
+ * Pure boss-arena camera framing target: smoothly widens camZ to 34–38 (scaled by
+ * adaptive portrait/ultrawide ratio) and gently biases targetCamX/Y toward the midpoint
+ * between the diver and the active boss/arena anchor so Mantis Shrimp's overhead pulley
+ * (y = 239.7) and Wolf Eel's iron anchors (x = 3.5 & 23.5) remain continuously visible.
+ */
+export function computeBossArenaCameraTarget(
+  dive: DiveState,
+  diverX: number,
+  diverY: number,
+  diverAim: number,
+  framing: AdaptiveCameraFraming,
+  aspect: number,
+): BossArenaCameraTarget {
+  const worldHalf = dive.worldWidthUnits * 0.5;
+  const bossHud = getActiveBossHud(dive);
+  if (!bossHud) {
+    const panBound = Math.max(4, worldHalf - Math.min(framing.halfW * 0.72, worldHalf - 4));
+    return {
+      active: false,
+      targetCamX: clamp(diverX + Math.cos(diverAim) * 0.9, -panBound, panBound),
+      targetCamY: clamp(diverY + 0.45, -1.8, dive.worldMaxDepthMeters - framing.halfH * 0.72),
+      targetCamZ: framing.camZ,
+      halfW: framing.halfW,
+      halfH: framing.halfH,
+    };
+  }
+
+  const bossBaseZ =
+    bossHud.speciesId === "boss_mantis_shrimp"
+      ? 36.8
+      : bossHud.speciesId === "boss_wolf_eel"
+        ? 36.0
+        : 35.0;
+  const adaptiveScale = framing.camZ / DIVE_CAMERA_Z;
+  const targetCamZ = Math.min(62, bossBaseZ * adaptiveScale);
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(framing.fovDeg * 0.5));
+  const halfH = targetCamZ * tanHalf;
+  const halfW = halfH * aspect;
+
+  const bossDef = getBossDefinition(bossHud.speciesId);
+  const bossEntity = dive.creatures.find((c) => c.id === bossHud.id);
+  const arenaX =
+    bossHud.speciesId === "boss_wolf_eel"
+      ? 13.5
+      : (bossDef?.lairAnchorX ?? diverX);
+  const arenaY =
+    bossHud.speciesId === "boss_mantis_shrimp"
+      ? 245.2
+      : (bossDef?.lairAnchorY ?? diverY);
+
+  const bossFocusX = bossEntity ? lerp(bossEntity.x, arenaX, 0.45) : arenaX;
+  const bossFocusY = bossEntity ? lerp(bossEntity.y, arenaY, 0.45) : arenaY;
+
+  const panBound = Math.max(4, worldHalf - Math.min(halfW * 0.72, worldHalf - 4));
+  let targetCamX = clamp(lerp(diverX, bossFocusX, 0.44), -panBound, panBound);
+  let targetCamY = clamp(lerp(diverY + 0.35, bossFocusY, 0.48), -1.8, dive.worldMaxDepthMeters - halfH * 0.72);
+
+  if (bossHud.speciesId === "boss_mantis_shrimp") {
+    const maxPulleyCamY = 239.7 + halfH * 0.78;
+    targetCamY = Math.min(targetCamY, maxPulleyCamY);
+    targetCamX = clamp(lerp(diverX, 0, 0.48), -panBound, panBound);
+  }
+
+  return {
+    active: true,
+    targetCamX,
+    targetCamY,
+    targetCamZ,
+    halfW,
+    halfH,
+  };
+}
 
 /**
  * Deterministic aspect-adaptive perspective framing for Dive, Surface, and Sushi Bar scenes.
@@ -1198,6 +1285,7 @@ export class WebGL2DiverRenderer {
   private lastRenderedDiverY = 1.5;
   private lastCameraMode: AdaptiveCameraMode = "surface";
   private lastRenderAspect = CAMERA_REF_ASPECT;
+  private lastBossCameraActive = false;
   private widthPx = 1280;
   private heightPx = 720;
 
@@ -1727,6 +1815,27 @@ export class WebGL2DiverRenderer {
     return this.diverScreenY;
   }
 
+  /** Projects a sim-space world point (Y-down, z = 0) into normalized viewport coords (0..1 top-left) via unshaken aimCamera. */
+  projectWorldToScreen(worldX: number, worldY: number): { readonly x: number; readonly y: number } {
+    this.projScratch.set(worldX, -worldY, 0).project(this.aimCamera);
+    return {
+      x: (this.projScratch.x + 1) * 0.5,
+      y: (1 - this.projScratch.y) * 0.5,
+    };
+  }
+
+  /** Returns the current unshaken camera framing coordinates for diagnostics and tests. */
+  getCameraSnapshot(): { readonly camX: number; readonly camY: number; readonly camZ: number; readonly halfW: number; readonly halfH: number; readonly bossActive: boolean } {
+    return {
+      camX: this.camX,
+      camY: this.camY,
+      camZ: this.camZ,
+      halfW: this.halfW,
+      halfH: this.halfH,
+      bossActive: this.lastBossCameraActive,
+    };
+  }
+
   /** Unprojects normalized viewport coords (0..1 top-left origin) onto the z = 0 sim aim plane (Y-down) using the unshaken aimCamera. */
   screenToWorldOnAimPlane(normX: number, normY: number): { readonly x: number; readonly y: number } | null {
     const ndcX = normX * 2 - 1;
@@ -1768,15 +1877,19 @@ export class WebGL2DiverRenderer {
     const deltaX = diverX - this.lastRenderedDiverX;
     const deltaY = diverY - this.lastRenderedDiverY;
     const worldHalf = worldWidthUnits * 0.5;
-    const panBound = Math.max(4, worldHalf - Math.min(this.halfW * 0.72, worldHalf - 4));
-    const jumped = Math.hypot(deltaX, deltaY) > 14;
-    const unshakenCamX = clamp(jumped ? diverX : this.camX + deltaX, -panBound, panBound);
-    const unshakenCamY = clamp(
-      jumped ? diverY + 0.45 : this.camY + deltaY,
-      -1.8,
-      worldMaxDepthMeters - this.halfH * 0.72,
-    );
     const camZ = this.lastCameraMode === "dive" ? this.camZ : computeAdaptiveCamera("dive", this.lastRenderAspect).camZ;
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.aimCamera.fov * 0.5));
+    const effHalfH = camZ * tanHalf;
+    const effHalfW = effHalfH * this.lastRenderAspect;
+    const panBound = Math.max(4, worldHalf - Math.min(effHalfW * 0.72, worldHalf - 4));
+    const jumped = Math.hypot(deltaX, deltaY) > 14;
+    const bossWeight = this.lastBossCameraActive ? 0.54 : 1;
+    const unshakenCamX = clamp(jumped ? diverX : this.camX + deltaX * bossWeight, -panBound, panBound);
+    const unshakenCamY = clamp(
+      jumped ? diverY + 0.45 : this.camY + deltaY * bossWeight,
+      -1.8,
+      worldMaxDepthMeters - effHalfH * 0.72,
+    );
     this.aimCamera.position.set(unshakenCamX, -unshakenCamY + 0.15, camZ);
     this.aimCamera.lookAt(unshakenCamX, -unshakenCamY - 0.22, 0);
     this.aimCamera.updateMatrixWorld();
@@ -4243,6 +4356,74 @@ export class WebGL2DiverRenderer {
     const cullY = this.halfH + 6.5;
     const spriteDepthFog = clamp(0.08 + (drawCamY / Math.max(1, maxDepth)) * 0.18, 0.08, 0.26);
 
+    // Seeded hydrothermal vents & abyssal darkness pockets
+    const hazards = getBlueHoleHazards(dive.layoutSeed);
+    const sonarTicks = getSonarPingRemainingTicks(dive);
+    const uvFlareTicks = getUvFlareFlashTicks(dive);
+    for (let i = 0; i < hazards.darknessPockets.length; i++) {
+      const dp = hazards.darknessPockets[i]!;
+      if (Math.abs(dp.y - drawCamY) > cullY + dp.radius) continue;
+      const shroudAlpha = sonarTicks > 0 ? 0.12 : 0.36;
+      this.primBack.pushQuad(dp.x, -dp.y, -0.30, dp.radius * 2.1, dp.radius * 1.85, 0, 0.02, 0.03, 0.09, shroudAlpha, PARTICLE_ORB);
+    }
+    for (let i = 0; i < hazards.thermalVents.length; i++) {
+      const vent = hazards.thermalVents[i]!;
+      if (Math.abs(vent.y - drawCamY) > cullY + vent.plumeHeight) continue;
+      const erupting = isThermalVentErupting(vent, dive.elapsedTicks);
+      const phase = (dive.elapsedTicks + vent.phaseOffset) % vent.cycleTicks;
+      const warning = !erupting && phase >= vent.cycleTicks - vent.activeTicks - 30;
+      // Basalt vent chimney collar
+      this.primBack.pushQuad(vent.x, -vent.y, -0.14, 2.6, 1.15, 0, 0.18, 0.14, 0.16, 0.96, PARTICLE_CAPSULE);
+      this.primBack.pushQuad(vent.x, -(vent.y - 0.2), -0.10, 1.8, 0.65, 0, erupting ? 1.0 : warning ? 0.96 : 0.55, erupting ? 0.42 : warning ? 0.36 : 0.18, 0.12, erupting ? 0.92 : warning ? 0.72 : 0.42, PARTICLE_ORB);
+      if (erupting) {
+        const flicker = 0.88 + 0.18 * Math.sin(t * 28.0 + vent.id);
+        this.primFore.pushQuad(
+          vent.x,
+          -(vent.y - vent.plumeHeight * 0.5),
+          0.36,
+          vent.radius * 1.9 * flicker,
+          vent.plumeHeight,
+          0,
+          1.0,
+          0.38,
+          0.12,
+          0.46,
+          PARTICLE_CAPSULE,
+        );
+        this.primFore.pushQuad(
+          vent.x,
+          -(vent.y - vent.plumeHeight * 0.45),
+          0.38,
+          vent.radius * 1.05 * flicker,
+          vent.plumeHeight * 0.85,
+          0,
+          1.0,
+          0.82,
+          0.26,
+          0.62,
+          PARTICLE_CAPSULE,
+        );
+      } else if (warning) {
+        const wp = 0.5 + 0.5 * Math.sin(t * 18.0 + vent.id);
+        this.primFore.pushQuad(vent.x, -(vent.y - 1.2), 0.36, 1.4 + wp * 0.5, 2.2, 0, 1.0, 0.56, 0.18, 0.32 + wp * 0.25, PARTICLE_ORB);
+      }
+    }
+
+    // Active Sonar Ping radar waves & UV Flash-Flare burst around diver
+    if (sonarTicks > 0) {
+      const wavePhase = (t * 0.85) % 1;
+      const ringR = 2.0 + wavePhase * 28.0;
+      const ringAlpha = (1 - wavePhase) * 0.45;
+      this.primFore.pushQuad(diverX, -diverY, 0.54, ringR, ringR, 0, 0.24, 0.92, 1.0, ringAlpha, PARTICLE_RING);
+    }
+    if (uvFlareTicks > 0) {
+      const flareFrac = clamp(1 - uvFlareTicks / 35, 0, 1);
+      const flareR = 2.5 + flareFrac * 24.0;
+      const flareAlpha = (1 - flareFrac) * 0.72;
+      this.primFore.pushQuad(diverX, -diverY, 0.56, flareR, flareR, 0, 0.82, 0.48, 1.0, flareAlpha, PARTICLE_RING);
+      this.primFore.pushQuad(diverX, -diverY, 0.55, flareR * 0.55, flareR * 0.55, 0, 0.94, 0.74, 1.0, flareAlpha * 0.45, PARTICLE_ORB);
+    }
+
     // Soft wispy animated underwater current streamlines (no sharp rectangular alpha box)
     for (let i = 0; i < dive.currentZones.length; i++) {
       const cz = dive.currentZones[i]!;
@@ -4322,6 +4503,27 @@ export class WebGL2DiverRenderer {
           gr = 0.24;
           gg = 0.94;
           gb = 0.90;
+        } else if (p.itemId === "uv_flare") {
+          sr = 0.86;
+          sg = 0.68;
+          sb = 1.0;
+          gr = 0.76;
+          gg = 0.38;
+          gb = 1.0;
+        } else if (p.itemId === "sonar_ping") {
+          sr = 0.62;
+          sg = 0.92;
+          sb = 1.0;
+          gr = 0.22;
+          gg = 0.84;
+          gb = 1.0;
+        } else if (p.itemId === "o2_booster") {
+          sr = 0.62;
+          sg = 1.0;
+          sb = 0.76;
+          gr = 0.26;
+          gg = 0.96;
+          gb = 0.54;
         } else {
           gr = 1.0;
           gg = 0.76;
@@ -4381,6 +4583,11 @@ export class WebGL2DiverRenderer {
       const py = -(p.y + bob);
       this.primBack.pushQuad(p.x, py, -0.12, pw * 1.55, pw * 1.55, 0, gr, gg, gb, 0.22, PARTICLE_ORB);
       this.spriteMain.push(p.x, py, 0.04, pw, ph, this.getFrame(spriteKey, pFrame), false, 0, sr, sg, sb, 1, 0, spriteDepthFog * 0.7);
+      if (sonarTicks > 0 && p.kind === "material") {
+        const sp = 0.88 + 0.22 * Math.sin(t * 9.0 + p.id);
+        this.primFore.pushQuad(p.x, py, 0.54, 2.6 * sp, 2.6 * sp, 0, 0.34, 0.96, 1.0, 0.72, PARTICLE_RING);
+        this.primFore.pushQuad(p.x, py, 0.53, 1.45 * sp, 1.45 * sp, 0, 0.98, 0.90, 0.34, 0.44, PARTICLE_ORB);
+      }
     }
 
     // Fish & Flagship Boss pixel sprites + subtle abyss rim glows & boss arena gimmicks
@@ -4593,10 +4800,16 @@ export class WebGL2DiverRenderer {
           this.primFore.pushQuad(cx + c.facing * c.radius * 0.56, wy + c.radius * 0.22, 0.48, 0.9, 0.9, 0, 1.0, 0.72, 0.20, 0.85, PARTICLE_ORB);
         } else {
           this.primFore.pushQuad(wpx, wpy, 0.48, glowD * 1.2, glowD * 1.2, 0, 1.0, 0.92, 0.28, 0.66, PARTICLE_ORB);
-          if (c.aiState !== "stunned" && c.aiState !== "bite_cooldown") {
+          if (c.aiState !== "stunned") {
             this.primFore.pushQuad(cx + c.facing * c.radius * 0.72, wy, 0.48, 0.36, c.radius * 1.42, 0, 0.66, 0.99, 1.0, 0.58, PARTICLE_CAPSULE);
           }
         }
+      }
+
+      if (sonarTicks > 0 && !isBoss && c.potentialStar === 3 && c.aiState !== "carvable") {
+        const sp = 0.86 + 0.22 * Math.sin(t * 8.5 + c.id);
+        const sDim = Math.max(desc.w, desc.h) * 1.35 * sp;
+        this.primFore.pushQuad(cx, wy, 0.55, sDim, sDim, 0, 1.0, 0.90, 0.30, 0.74, PARTICLE_RING);
       }
 
       if (c.aiState === "carvable") {
@@ -4635,6 +4848,14 @@ export class WebGL2DiverRenderer {
     const blinkAlpha = dive.diver.invulnTicks > 0 && Math.floor(dive.diver.invulnTicks / 3) % 2 === 0 ? 0.58 : 1.0;
     const hitFlash = dive.diver.action === "hitstun" ? -0.82 : 0;
     const diverWY = -diverY;
+    const prismShieldReady =
+      (curr.meta.gear.weaponBlueprints["charm_eq:prism_carapace"] ?? 0) > 0 &&
+      (dive.diver.shieldCooldownTicks ?? 0) <= 0;
+    if (prismShieldReady) {
+      const shPulse = 0.94 + 0.08 * Math.sin(t * 5.0);
+      this.primFore.pushQuad(diverX, diverWY, 0.44, 2.75 * shPulse, 2.25 * shPulse, 0, 0.46, 0.94, 1.0, 0.48, PARTICLE_RING);
+      this.primBack.pushQuad(diverX, diverWY, 0.20, 2.55 * shPulse, 2.05 * shPulse, 0, 0.32, 0.86, 1.0, 0.16, PARTICLE_ORB);
+    }
     this.spriteMain.push(diverX, diverWY, 0.34, diverW, diverH, this.getFrame(diverKey, Math.floor(t * diverRate)), flip, bodyTilt, 1, 1, 1, blinkAlpha, hitFlash, 0.05);
 
     if (dive.diver.action !== "knife_slash") {
@@ -4997,7 +5218,8 @@ export class WebGL2DiverRenderer {
     const aspectChanged = Math.abs(aspect - this.lastRenderAspect) > 0.005;
     this.lastRenderAspect = aspect;
     const framing = this.applyCameraProjection(cameraMode, aspect);
-    const targetCamZ = framing.camZ;
+    let targetCamZ = framing.camZ;
+    let bossCameraActive = false;
 
     let targetCamX = 0;
     let targetCamY = isSushiPhase ? -0.35 : curr.phase === "boat" ? -0.45 : -0.75;
@@ -5031,10 +5253,11 @@ export class WebGL2DiverRenderer {
       diverY = sameDive ? lerp(prevDive.diver.y, dive.diver.y, alpha) : dive.diver.y;
       diverAim = sameDive ? lerpAngle(prevDive.diver.aimAngleRad, dive.diver.aimAngleRad, alpha) : dive.diver.aimAngleRad;
 
-      const worldHalf = dive.worldWidthUnits * 0.5;
-      const panBound = Math.max(4, worldHalf - Math.min(this.halfW * 0.72, worldHalf - 4));
-      targetCamX = clamp(diverX + Math.cos(diverAim) * 0.9, -panBound, panBound);
-      targetCamY = clamp(diverY + 0.45, -1.8, dive.worldMaxDepthMeters - this.halfH * 0.72);
+      const bossCam = computeBossArenaCameraTarget(dive, diverX, diverY, diverAim, framing, aspect);
+      bossCameraActive = bossCam.active;
+      targetCamX = bossCam.targetCamX;
+      targetCamY = bossCam.targetCamY;
+      targetCamZ = bossCam.targetCamZ;
       lookOffsetY = -0.22;
 
       if (dive.diver.warningLevel === "urgent" || dive.diver.pressureTier === "limit") danger = 0.90;
@@ -5067,6 +5290,10 @@ export class WebGL2DiverRenderer {
     this.camX = lerp(this.camX, targetCamX, follow);
     this.camY = lerp(this.camY, targetCamY, follow);
     this.camZ = lerp(this.camZ, targetCamZ, follow);
+    this.lastBossCameraActive = bossCameraActive;
+    const effTanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    this.halfH = this.camZ * effTanHalf;
+    this.halfW = this.halfH * aspect;
 
     this.vfx.update(frameDt, curr, this.camX, this.camY, settings);
     let hitPulse = 0;

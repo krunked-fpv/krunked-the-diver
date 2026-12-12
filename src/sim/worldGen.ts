@@ -29,7 +29,7 @@ import {
   getFirearmById,
   getSpeciesById,
 } from "../data/index.js";
-import { BOSS_BY_ID, encodeBossMeta } from "./boss.js";
+import { BOSS_BY_ID, encodeBossMeta, isBossAvailableOnDay, type BossId } from "./boss.js";
 import { DeterministicRng, clamp, quantize } from "./prng.js";
 
 export type ObstacleKind = "wall" | "overhang" | "shelf" | "pillar" | "floor";
@@ -61,6 +61,53 @@ export interface CavePocketSpec {
   readonly zoneId: DepthZoneId;
 }
 
+export type BiomeChunkKind =
+  | "west_alcove_vault"
+  | "east_grotto_arch"
+  | "vertical_shortcut_shaft"
+  | "thermal_vent_canyon"
+  | "abyss_rift_shortcut"
+  | "thermal_chimney_corridor"
+  | "biolum_twin_arch"
+  | "shadow_trench_pocket";
+
+export interface ProceduralBiomeChunk {
+  readonly bandIndex: number;
+  readonly zoneId: DepthZoneId;
+  readonly kind: BiomeChunkKind;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly side: -1 | 1;
+  readonly shortcutX: number;
+}
+
+export interface ThermalVentHazard {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+  readonly plumeHeight: number;
+  readonly cycleTicks: number;
+  readonly activeTicks: number;
+  readonly phaseOffset: number;
+  readonly damage: number;
+  readonly zoneId: DepthZoneId;
+}
+
+export interface DarknessPocketHazard {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+  readonly zoneId: DepthZoneId;
+}
+
+export interface BlueHoleHazards {
+  readonly chunks: readonly ProceduralBiomeChunk[];
+  readonly thermalVents: readonly ThermalVentHazard[];
+  readonly darknessPockets: readonly DarknessPocketHazard[];
+}
+
 export const CAVE_POCKETS: readonly CavePocketSpec[] = Object.freeze([
   { id: "shallows_west_alcove", side: -1, minY: 21, maxY: 29, zoneId: "reef_shallows" },
   { id: "shallows_east_pod_cave", side: 1, minY: 37, maxY: 45, zoneId: "reef_shallows" },
@@ -69,6 +116,208 @@ export const CAVE_POCKETS: readonly CavePocketSpec[] = Object.freeze([
   { id: "depths_east_angler_cave", side: 1, minY: 135, maxY: 145, zoneId: "abyssal_depths" },
   { id: "depths_west_ore_vault", side: -1, minY: 218, maxY: 229, zoneId: "abyssal_depths" },
 ]);
+
+const MEDIUM_CHUNK_POOL: readonly BiomeChunkKind[] = Object.freeze([
+  "west_alcove_vault",
+  "east_grotto_arch",
+  "vertical_shortcut_shaft",
+  "thermal_vent_canyon",
+]);
+
+const DEPTHS_CHUNK_POOL: readonly BiomeChunkKind[] = Object.freeze([
+  "abyss_rift_shortcut",
+  "thermal_chimney_corridor",
+  "biolum_twin_arch",
+  "shadow_trench_pocket",
+]);
+
+const chunksCache = new Map<number, readonly ProceduralBiomeChunk[]>();
+const hazardsCache = new Map<number, BlueHoleHazards>();
+
+/** Deterministically selects modular Medium Depth & Depths cave chunks from layoutSeed. */
+export function getProceduralBiomeChunks(layoutSeed: number): readonly ProceduralBiomeChunk[] {
+  const normalizedSeed = layoutSeed >>> 0 || 0x4b524e4b;
+  const cached = chunksCache.get(normalizedSeed);
+  if (cached) return cached;
+
+  const rng = new DeterministicRng((normalizedSeed ^ 0x2c91a4d7) >>> 0);
+  const medPool = MEDIUM_CHUNK_POOL.slice();
+  const pickUnique = (pool: BiomeChunkKind[]): BiomeChunkKind => {
+    const idx = rng.nextInt(0, pool.length - 1);
+    return pool.splice(idx, 1)[0]!;
+  };
+  const depPool = DEPTHS_CHUNK_POOL.slice();
+
+  const med0 = pickUnique(medPool);
+  const med1 = pickUnique(medPool);
+  const dep0 = pickUnique(depPool);
+  const dep1 = pickUnique(depPool);
+  const dep2 = pickUnique(depPool);
+
+  const mkSide = (kind: BiomeChunkKind): -1 | 1 => {
+    if (kind === "west_alcove_vault") return -1;
+    if (kind === "east_grotto_arch") return 1;
+    return rng.nextSign();
+  };
+
+  const chunks: ProceduralBiomeChunk[] = [
+    {
+      bandIndex: 0,
+      zoneId: "twilight_kelp",
+      kind: med0,
+      minY: 54,
+      maxY: 90,
+      side: mkSide(med0),
+      shortcutX: quantize(rng.nextRange(-7.5, 7.5)),
+    },
+    {
+      bandIndex: 1,
+      zoneId: "twilight_kelp",
+      kind: med1,
+      minY: 90,
+      maxY: 124,
+      side: mkSide(med1),
+      shortcutX: quantize(rng.nextRange(-7.5, 7.5)),
+    },
+    {
+      bandIndex: 2,
+      zoneId: "abyssal_depths",
+      kind: dep0,
+      minY: 133,
+      maxY: 147,
+      side: mkSide(dep0),
+      shortcutX: quantize(rng.nextRange(-5.5, 8.5)),
+    },
+    {
+      bandIndex: 3,
+      zoneId: "abyssal_depths",
+      kind: dep1,
+      minY: 173,
+      maxY: 187,
+      side: mkSide(dep1),
+      shortcutX: quantize(rng.nextRange(-8.5, 6.5)),
+    },
+    {
+      bandIndex: 4,
+      zoneId: "abyssal_depths",
+      kind: dep2,
+      minY: 214,
+      maxY: 230,
+      side: mkSide(dep2),
+      shortcutX: quantize(rng.nextRange(-8.0, 8.0)),
+    },
+  ];
+
+  const frozen = Object.freeze(chunks.map((c) => Object.freeze(c)));
+  if (chunksCache.size >= OBSTACLE_CACHE_MAX) {
+    const oldest = chunksCache.keys().next().value;
+    if (oldest !== undefined) chunksCache.delete(oldest);
+  }
+  chunksCache.set(normalizedSeed, frozen);
+  return frozen;
+}
+
+/** Deterministic hydrothermal vents and abyssal darkness pockets derived from layoutSeed. */
+export function getBlueHoleHazards(layoutSeed: number): BlueHoleHazards {
+  const normalizedSeed = layoutSeed >>> 0 || 0x4b524e4b;
+  const cached = hazardsCache.get(normalizedSeed);
+  if (cached) return cached;
+
+  const chunks = getProceduralBiomeChunks(normalizedSeed);
+  const obstacles = getBlueHoleObstacles(normalizedSeed);
+  const rng = new DeterministicRng((normalizedSeed ^ 0x6f19c3b5) >>> 0);
+  const thermalVents: ThermalVentHazard[] = [];
+  const darknessPockets: DarknessPocketHazard[] = [];
+  let nextHazardId = 1;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    const midY = (chunk.minY + chunk.maxY) * 0.5;
+    const shaftX = getShaftCenterX(midY, normalizedSeed);
+
+    if (chunk.kind === "thermal_vent_canyon" || chunk.kind === "thermal_chimney_corridor") {
+      const ventY = quantize(chunk.maxY - 3.0);
+      const preferredX = clamp(shaftX + chunk.side * 6.5, -20, 20);
+      const pos = findClearPoint(
+        rng,
+        preferredX - 4.5,
+        preferredX + 4.5,
+        ventY - 2.0,
+        ventY + 1.0,
+        1.4,
+        obstacles,
+        shaftX,
+        ventY,
+      );
+      thermalVents.push(
+        Object.freeze({
+          id: nextHazardId++,
+          x: pos.x,
+          y: pos.y,
+          radius: 1.7,
+          plumeHeight: chunk.zoneId === "abyssal_depths" ? 6.2 : 5.2,
+          cycleTicks: 180,
+          activeTicks: 55,
+          phaseOffset: rng.nextInt(0, 179),
+          damage: chunk.zoneId === "abyssal_depths" ? 15 : 11,
+          zoneId: chunk.zoneId,
+        }),
+      );
+    }
+
+    if (chunk.kind === "shadow_trench_pocket" || (chunk.zoneId === "abyssal_depths" && chunk.bandIndex === 4)) {
+      const pocketX = clamp(shaftX + chunk.side * 9.5, -22, 22);
+      darknessPockets.push(
+        Object.freeze({
+          id: nextHazardId++,
+          x: quantize(pocketX),
+          y: quantize(midY),
+          radius: 9.5,
+          zoneId: chunk.zoneId,
+        }),
+      );
+    }
+  }
+
+  // Guarantee at least one abyssal thermal vent on every seed for consistent environmental hazard identity
+  if (thermalVents.length === 0) {
+    const fallbackY = 223;
+    const shaftX = getShaftCenterX(fallbackY, normalizedSeed);
+    const pos = findClearPoint(rng, -12, 12, 219, 226, 1.4, obstacles, shaftX, fallbackY);
+    thermalVents.push(
+      Object.freeze({
+        id: nextHazardId++,
+        x: pos.x,
+        y: pos.y,
+        radius: 1.7,
+        plumeHeight: 5.8,
+        cycleTicks: 180,
+        activeTicks: 55,
+        phaseOffset: rng.nextInt(0, 179),
+        damage: 14,
+        zoneId: "abyssal_depths",
+      }),
+    );
+  }
+
+  const frozen: BlueHoleHazards = Object.freeze({
+    chunks,
+    thermalVents: Object.freeze(thermalVents),
+    darknessPockets: Object.freeze(darknessPockets),
+  });
+  if (hazardsCache.size >= OBSTACLE_CACHE_MAX) {
+    const oldest = hazardsCache.keys().next().value;
+    if (oldest !== undefined) hazardsCache.delete(oldest);
+  }
+  hazardsCache.set(normalizedSeed, frozen);
+  return frozen;
+}
+
+/** Pure deterministic check for whether a hydrothermal vent plume is currently erupting at elapsedTicks. */
+export function isThermalVentErupting(vent: ThermalVentHazard, elapsedTicks: number): boolean {
+  const phase = (elapsedTicks + vent.phaseOffset) % vent.cycleTicks;
+  return phase >= vent.cycleTicks - vent.activeTicks;
+}
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = clamp((x - edge0) / Math.max(0.0001, edge1 - edge0), 0, 1);
@@ -100,6 +349,7 @@ function computeCorridorSpan(
   halfW: number,
   jitterL: number,
   jitterR: number,
+  chunks: readonly ProceduralBiomeChunk[],
 ): { leftOpenX: number; rightOpenX: number; kindL: ObstacleKind; kindR: ObstacleKind } {
   const { pC } = getShaftPhases(layoutSeed);
   const center = getShaftCenterX(cy, layoutSeed);
@@ -132,12 +382,6 @@ function computeCorridorSpan(
     rightOpenX = Math.min(rightOpenX, 9.6);
     kindL = "overhang";
     kindR = "overhang";
-  } else if ((cy >= 61 && cy < 66) || (cy >= 78 && cy < 82)) {
-    leftOpenX = Math.max(leftOpenX, center - 7.8);
-    kindL = cy < 66 ? "overhang" : "shelf";
-  } else if ((cy >= 91 && cy < 96) || (cy >= 108 && cy < 112)) {
-    rightOpenX = Math.min(rightOpenX, center + 7.8);
-    kindR = cy < 96 ? "overhang" : "shelf";
   } else if (cy >= 113 && cy < 125) {
     // Medium Depth escape sanctuary bay
     leftOpenX = Math.min(leftOpenX, -24.5);
@@ -182,9 +426,73 @@ function computeCorridorSpan(
     rightOpenX = 28.8;
   }
 
-  // Carve recessed side cave pockets back toward the outer sinkhole rims
+  // Apply seeded modular biome cave-chunk sculpting across Medium Depth & non-boss Depths bands
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    if (cy < chunk.minY || cy >= chunk.maxY) continue;
+    const tBand = (cy - chunk.minY) / Math.max(1, chunk.maxY - chunk.minY);
+    if (chunk.kind === "west_alcove_vault") {
+      if (tBand >= 0.22 && tBand <= 0.78) {
+        leftOpenX = Math.min(leftOpenX, -28.6);
+      } else {
+        leftOpenX = Math.max(leftOpenX, center - 7.8);
+        kindL = tBand < 0.22 ? "overhang" : "shelf";
+      }
+    } else if (chunk.kind === "east_grotto_arch") {
+      if (tBand >= 0.22 && tBand <= 0.78) {
+        rightOpenX = Math.max(rightOpenX, 28.6);
+      } else {
+        rightOpenX = Math.min(rightOpenX, center + 7.8);
+        kindR = tBand < 0.22 ? "overhang" : "shelf";
+      }
+    } else if (chunk.kind === "vertical_shortcut_shaft" || chunk.kind === "abyss_rift_shortcut") {
+      // Straight express shortcut chute flanked by twin recessed side pockets
+      leftOpenX = Math.min(leftOpenX, chunk.shortcutX - 8.6);
+      rightOpenX = Math.max(rightOpenX, chunk.shortcutX + 8.6);
+      if (tBand >= 0.32 && tBand <= 0.68) {
+        if (chunk.side < 0) leftOpenX = Math.min(leftOpenX, -27.8);
+        else rightOpenX = Math.max(rightOpenX, 27.8);
+      }
+    } else if (chunk.kind === "thermal_vent_canyon" || chunk.kind === "thermal_chimney_corridor") {
+      // Opposing staggered ledges framing an active hydrothermal vent basin
+      if (tBand < 0.42) {
+        if (chunk.side < 0) {
+          leftOpenX = Math.max(leftOpenX, center - 7.2);
+          kindL = "overhang";
+          rightOpenX = Math.max(rightOpenX, 23.5);
+        } else {
+          rightOpenX = Math.min(rightOpenX, center + 7.2);
+          kindR = "overhang";
+          leftOpenX = Math.min(leftOpenX, -23.5);
+        }
+      } else {
+        leftOpenX = Math.min(leftOpenX, -23.5);
+        rightOpenX = Math.max(rightOpenX, 23.5);
+        if (tBand > 0.78) {
+          if (chunk.side < 0) kindR = "shelf";
+          else kindL = "shelf";
+        }
+      }
+    } else if (chunk.kind === "biolum_twin_arch") {
+      leftOpenX = Math.min(leftOpenX, -25.2);
+      rightOpenX = Math.max(rightOpenX, 25.2);
+    } else if (chunk.kind === "shadow_trench_pocket") {
+      if (chunk.side < 0) {
+        leftOpenX = Math.min(leftOpenX, -28.6);
+        rightOpenX = Math.min(rightOpenX, center + 9.2);
+        if (tBand < 0.25) kindL = "overhang";
+      } else {
+        rightOpenX = Math.max(rightOpenX, 28.6);
+        leftOpenX = Math.max(leftOpenX, center - 9.2);
+        if (tBand < 0.25) kindR = "overhang";
+      }
+    }
+  }
+
+  // Carve recessed Shallows side cave pockets (Medium & Depths pockets are now procedurally chunked)
   for (let i = 0; i < CAVE_POCKETS.length; i++) {
     const pocket = CAVE_POCKETS[i]!;
+    if (pocket.zoneId !== "reef_shallows") continue;
     if (cy >= pocket.minY && cy < pocket.maxY) {
       if (pocket.side < 0) leftOpenX = Math.min(leftOpenX, -28.6);
       else rightOpenX = Math.max(rightOpenX, 28.6);
@@ -240,6 +548,7 @@ export function getBlueHoleObstacles(layoutSeed: number): readonly ReefObstacle[
   const cached = obstacleCache.get(normalizedSeed);
   if (cached) return cached;
   const rng = new DeterministicRng((normalizedSeed ^ 0x5a17beef) >>> 0);
+  const chunks = getProceduralBiomeChunks(normalizedSeed);
   const halfW = TUNING.world.halfWidthUnits;
   const maxD = TUNING.world.maxDepthMeters;
   const obstacles: ReefObstacle[] = [];
@@ -258,7 +567,7 @@ export function getBlueHoleObstacles(layoutSeed: number): readonly ReefObstacle[
     const zoneId = getDepthZoneIdForMeters(cy);
     const jitterL = rng.nextRange(-1.7, 1.7);
     const jitterR = rng.nextRange(-1.7, 1.7);
-    const span = computeCorridorSpan(cy, normalizedSeed, halfW, jitterL, jitterR);
+    const span = computeCorridorSpan(cy, normalizedSeed, halfW, jitterL, jitterR, chunks);
 
     // Guarantee consecutive horizontal strata overlap generously so vertical swim lanes never pinch
     if (span.leftOpenX > prevRightOpen - minVerticalOverlap) {
@@ -297,11 +606,26 @@ export function getBlueHoleObstacles(layoutSeed: number): readonly ReefObstacle[
       });
     }
 
-    // Twin-lane karst pillars only inside broad deep chambers to create forked swim routes
-    const isPillarDepth = (cy >= 84 && cy < 89) || (cy >= 117 && cy < 122);
+    // Seeded twin-lane karst/basalt pillars inside broad modular chambers (never inside express shortcut chutes)
+    let activeChunk: ProceduralBiomeChunk | null = null;
+    for (let ci = 0; ci < chunks.length; ci++) {
+      const ch = chunks[ci]!;
+      if (cy >= ch.minY && cy < ch.maxY) {
+        activeChunk = ch;
+        break;
+      }
+    }
+    const chunkMidY = activeChunk ? (activeChunk.minY + activeChunk.maxY) * 0.5 : -1;
+    const chunkAllowsPillar =
+      activeChunk !== null &&
+      (activeChunk.kind === "west_alcove_vault" ||
+        activeChunk.kind === "east_grotto_arch" ||
+        activeChunk.kind === "biolum_twin_arch") &&
+      Math.abs(cy - chunkMidY) <= 2.4;
+    const isPillarDepth = chunkAllowsPillar || (cy >= 117 && cy < 122);
     if (isPillarDepth && span.rightOpenX - span.leftOpenX >= 22.0) {
-      const pillarW = quantize(rng.nextRange(3.2, 4.0));
-      const midX = quantize((span.leftOpenX + span.rightOpenX) * 0.5 + rng.nextRange(-1.6, 1.6));
+      const pillarW = quantize(rng.nextRange(3.0, 3.8));
+      const midX = quantize((span.leftOpenX + span.rightOpenX) * 0.5 + rng.nextRange(-2.4, 2.4));
       obstacles.push({
         id: nextId++,
         x: quantize(midX - pillarW * 0.5),
@@ -510,7 +834,7 @@ export function findClearPoint(
 export function createDiveState(
   meta: MetaState,
   layoutSeed: number,
-  _day: number,
+  day: number,
   isNightDive = false,
   weather: WeatherKind = "sunny",
 ): DiveState {
@@ -597,6 +921,9 @@ export function createDiveState(
     if (spec.isNocturnal && !isNightDive) continue;
 
     if (spec.isBoss) {
+      if (!isBossAvailableOnDay(meta.gear, spec.id as BossId, day)) {
+        continue;
+      }
       const bossDef = BOSS_BY_ID.get(spec.id);
       const anchorX = bossDef?.lairAnchorX ?? 0;
       const anchorY = bossDef?.lairAnchorY ?? (spec.minDepthMeters + spec.maxDepthMeters) * 0.5;
@@ -738,7 +1065,27 @@ export function createDiveState(
     };
   });
 
-  // Supplies, cave-pocket treasures, culinary seaweeds/seasonings, and sea-floor ore/salvage nodes
+  // Medium Depth & Depths seeded tactical gadget chests rolling UV Flash-Flare, Sonar Ping,
+  // Portable O2 Booster, and Sea Scooter into the dive-only reserve utility slot
+  const tacticalGadgetRollPool: ReadonlyArray<readonly [string, number]> = [
+    ["uv_flare", 2],
+    ["sonar_ping", 2],
+    ["o2_booster", 2],
+    [TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks],
+  ];
+  const rollGadget = (excludeId?: string): readonly [string, number] => {
+    const candidates = excludeId
+      ? tacticalGadgetRollPool.filter(([id]) => id !== excludeId)
+      : tacticalGadgetRollPool;
+    return candidates[rng.nextInt(0, candidates.length - 1)]!;
+  };
+  const medGadget1 = rollGadget(TUNING.scooter.itemId);
+  const medGadget2 = rollGadget(medGadget1[0]);
+  const depGadget1 = rollGadget();
+  const depGadget2 = rollGadget(depGadget1[0]);
+  const depGadget3 = rollGadget(depGadget2[0]);
+
+  // Supplies, cave-pocket treasures, tactical gadget chests, culinary seaweeds & sea-floor ore/salvage nodes
   const pickupSpecs: Array<
     readonly [DivePickup["kind"], string, number, number, number, number, number]
   > = [
@@ -754,25 +1101,28 @@ export function createDiveState(
     ["material", "brine_sea_salt", 18, -9, 9, 36, 42],
     ["material", "copper_ore", 28, 12, 24, 41, 44.5],
     ["gold_cache", "reef_relic_coins", 45, -7, 7, 45.5, 48.5],
-    // Medium Depth side-cave ore veins, seasoning, salvage, elemental tips, scooter & restock crates
+    // Medium Depth side-cave ore veins, seasoning, salvage, elemental tips, tactical gadget chests & restocks
     ["material", "iron_ore", 42, -26, -16, 68, 76],
     ["material", "brine_sea_salt", 24, -10, 10, 62, 72],
     ["ammo_box", "ammo_pack", 14, -12, 12, 74, 82],
     ["harpoon_tip", "poison", 1, -24, -14, 70, 78],
-    ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -11, 11, 80, 88],
+    ["weapon_crate", medGadget1[0], medGadget1[1], -12, 12, 79, 87],
     ["harpoon_tip", "tranq", 1, 14, 24, 96, 104],
     ["material", "silver_ore", 56, 16, 26, 98, 106],
+    ["weapon_crate", medGadget2[0], medGadget2[1], -14, 14, 106, 114],
     ["o2_tank", "o2_reserve", 65, -16, 16, 114, 122],
     ["material", "sunken_hull_salvage", 72, 12, 24, 115, 123],
-    // Blue Hole Depths ore vaults, abyssal kombu, flame tip, scooter, pre-boss restocks & sea-floor salvage
+    // Blue Hole Depths ore vaults, abyssal kombu, flame tip, tactical gadget chests, pre-boss restocks & sea-floor salvage
     ["material", "silver_ore", 64, 16, 26, 137, 143],
     ["material", "abyssal_kombu", 36, -9, 9, 136, 143],
+    ["weapon_crate", depGadget1[0], depGadget1[1], -12, 12, 140, 146],
     ["harpoon_tip", "flame", 1, -12, 12, 144, 150],
     ["ammo_box", "ammo_pack", 18, 2, 12, 153, 163],
-    ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -12, 12, 166, 174],
+    ["weapon_crate", depGadget2[0], depGadget2[1], -14, 14, 173, 181],
     ["o2_tank", "o2_reserve", 80, -10, 16, 177, 185],
     ["ammo_box", "ammo_pack", 18, -12, -2, 196, 206],
     ["material", "abyssal_kombu", 44, -10, 10, 212, 218],
+    ["weapon_crate", depGadget3[0], depGadget3[1], -14, 14, 218, 226],
     ["material", "amethyst_crystal", 95, -26, -16, 220, 227],
     ["material", "titanium_ore", 110, -21, -8, 252.5, 257.2],
     ["material", "abyssal_relic_salvage", 145, -6, 6, 253.0, 257.4],
@@ -815,27 +1165,42 @@ export function createDiveState(
     };
   });
 
-  // Underwater currents (always capped below overweight swim speed so ascent is never softlocked)
-  const currentSpecs: ReadonlyArray<readonly [number, number, number, number]> = [
-    [14, 18, 3.4, 2.8],
-    [33, 20, 3.6, 3.1],
-    [64, 20, 4.0, 3.5],
-    [94, 22, 4.2, 3.7],
-    [118, 24, 4.0, 3.2],
-    [144, 20, 4.0, 3.8],
-    [179, 24, 4.4, 3.6],
-    [220, 20, 4.0, 3.9],
+  // Underwater currents shaped by procedural modular chunks (always capped below overweight swim speed)
+  const procChunks = getProceduralBiomeChunks(normalizedSeed);
+  const currentSpecs: Array<readonly [number, number, number, number, number]> = [
+    [14, 18, 3.4, 2.8, 0.2],
+    [33, 20, 3.6, 3.1, -0.35],
+    [64, 20, 4.0, 3.5, 0.2],
+    [94, 22, 4.2, 3.7, -0.35],
+    [118, 24, 4.0, 3.2, -0.95],
+    [140, 20, 4.0, 3.8, 0.2],
+    [179, 24, 4.4, 3.6, -0.95],
+    [220, 20, 4.0, 3.9, -0.35],
   ];
-  const currentZones: DiveCurrentZone[] = currentSpecs.map(([y, width, height, mag], idx) => {
-    const cx = getShaftCenterX(y + height * 0.5, normalizedSeed);
-    const dir = (idx % 2 === 0 ? 1 : -1) * rng.nextSign();
+  const currentZones: DiveCurrentZone[] = currentSpecs.map(([baseY, width, height, mag, defaultFy], idx) => {
+    const chunk = procChunks.find((ch) => baseY >= ch.minY - 2 && baseY <= ch.maxY + 2) ?? null;
+    const y = quantize(
+      chunk && idx >= 2
+        ? clamp(baseY + rng.nextRange(-3.5, 3.5), chunk.minY + 1, chunk.maxY - height - 1)
+        : baseY,
+    );
+    const cx =
+      chunk && (chunk.kind === "vertical_shortcut_shaft" || chunk.kind === "abyss_rift_shortcut")
+        ? chunk.shortcutX
+        : getShaftCenterX(y + height * 0.5, normalizedSeed);
+    const dir = (chunk ? chunk.side : idx % 2 === 0 ? 1 : -1) * rng.nextSign();
+    const isShortcut =
+      chunk !== null && (chunk.kind === "vertical_shortcut_shaft" || chunk.kind === "abyss_rift_shortcut");
+    const isThermal =
+      chunk !== null && (chunk.kind === "thermal_vent_canyon" || chunk.kind === "thermal_chimney_corridor");
     const weatherCurrentScale =
       weather === "heavy_rain"
         ? 1.4
         : weather === "rain" && y < 50
           ? 1.18
           : 1.0;
-    const baseForceY = idx === 4 || idx === 6 ? -0.95 : idx % 3 === 1 ? -0.35 : 0.2;
+    const chunkMagScale = isShortcut ? 0.55 : isThermal ? 1.18 : 1.0;
+    const baseForceY = isShortcut ? -1.05 : isThermal ? -0.45 : defaultFy;
     const scaledForceY = clamp(quantize(baseForceY * (weather === "heavy_rain" ? 1.25 : 1)), -1.25, 0.45);
     return {
       id: nextEntityId++,
@@ -843,7 +1208,7 @@ export function createDiveState(
       y,
       width,
       height,
-      forceX: quantize(dir * mag * weatherCurrentScale),
+      forceX: quantize(dir * mag * chunkMagScale * weatherCurrentScale),
       forceY: scaledForceY,
     };
   });
@@ -886,6 +1251,7 @@ export function createDiveState(
       overweightTier: 0,
       dodgeBurstTicks: 0,
       dodgeCooldownTicks: 0,
+      shieldCooldownTicks: 0,
     },
     activeSlot: "harpoon",
     harpoon: {
@@ -959,36 +1325,37 @@ export function verifyBlueHoleReachability(dive: DiveState): ReachabilityReport 
     return pointHitsObstacle(wx, wy, pad, obstacles);
   };
 
-  const visited = new Uint8Array(cols * rows);
-  const queueCol: number[] = [];
-  const queueRow: number[] = [];
+  const totalCells = cols * rows;
+  const visited = new Uint8Array(totalCells);
+  const queueCol = new Int16Array(totalCells);
+  const queueRow = new Int16Array(totalCells);
   const sc = toCol(dive.diver.x);
   const sr = toRow(dive.diver.y);
   visited[sr * cols + sc] = 1;
-  queueCol.push(sc);
-  queueRow.push(sr);
+  queueCol[0] = sc;
+  queueRow[0] = sr;
 
   let head = 0;
+  let tail = 1;
   let maxReachableDepthMeters = (sr + 0.5) * cellSize;
-  while (head < queueCol.length) {
+  const dCols = [1, -1, 0, 0];
+  const dRows = [0, 0, 1, -1];
+  while (head < tail) {
     const c = queueCol[head]!;
     const r = queueRow[head]!;
     head++;
     const depthY = (r + 0.5) * cellSize;
     if (depthY > maxReachableDepthMeters) maxReachableDepthMeters = depthY;
-    const neighbors: ReadonlyArray<readonly [number, number]> = [
-      [c + 1, r],
-      [c - 1, r],
-      [c, r + 1],
-      [c, r - 1],
-    ];
-    for (const [nc, nr] of neighbors) {
+    for (let k = 0; k < 4; k++) {
+      const nc = c + dCols[k]!;
+      const nr = r + dRows[k]!;
       if (nc < 0 || nc >= cols || nr < 0 || nr >= rows) continue;
       const idx = nr * cols + nc;
       if (visited[idx] === 1 || isBlocked(nc, nr)) continue;
       visited[idx] = 1;
-      queueCol.push(nc);
-      queueRow.push(nr);
+      queueCol[tail] = nc;
+      queueRow[tail] = nr;
+      tail++;
     }
   }
 

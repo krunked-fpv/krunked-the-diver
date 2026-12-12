@@ -19,6 +19,7 @@ import {
   BURN_DOT_INTERVAL_TICKS,
   FLAME_BURN_DAMAGE_PER_PULSE,
   POISON_DOT_INTERVAL_TICKS,
+  SNIPER_BOSS_DAMAGE_MULTIPLIER,
   getEquippedHarpoonTip,
   getFirearmById,
   getHarpoonTipLevel,
@@ -31,7 +32,7 @@ import { quantize } from "./prng.js";
 
 export const SLEEP_DURATION_TICKS = SIM_TICK_HZ * 8;
 export const NETTED_DURATION_TICKS = SIM_TICK_HZ * 9;
-const SNIPER_BOSS_MULTIPLIER = 1.45;
+const SNIPER_BOSS_MULTIPLIER = SNIPER_BOSS_DAMAGE_MULTIPLIER;
 
 export interface MutableCreature {
   id: number;

@@ -46,6 +46,20 @@ export default defineConfig({
     target: "es2022",
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("/node_modules/three/")) {
+            if (normalized.includes("three.core")) return "vendor-three-core";
+            return "vendor-three";
+          }
+          if (normalized.includes("/src/render/")) return "engine-render";
+          if (normalized.includes("/src/sim/") || normalized.includes("/src/data/")) return "game-sim";
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

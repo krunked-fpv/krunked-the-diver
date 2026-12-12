@@ -464,8 +464,9 @@ describe("Wave 3A: three multi-phase flagship underwater bosses", () => {
         ).length;
         if (count > 0) {
           shockwaves = count;
-          // Punch also opens a stunned recoil punish window
-          expect(ps.dive!.creatures[0]!.aiState).toBe("stunned");
+          // Punch transitions to armored bite_cooldown (no free-crit self-stun; pulley or rear-flanking required)
+          expect(ps.dive!.creatures[0]!.aiState).toBe("bite_cooldown");
+          expect(getBossWeakPoint(ps.dive!.creatures[0]!).exposedEverywhere).toBe(false);
           break;
         }
       }

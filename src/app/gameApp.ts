@@ -33,7 +33,14 @@ import {
   type SimState,
   type StepResult,
 } from "../contracts/index.js";
-import { EQUIPPED_TIP_KEY, encodeHarpoonTip, getDepthZoneIdForMeters, harpoonTipKey, weaponTierKey } from "../data/index.js";
+import {
+  EQUIPPED_TIP_KEY,
+  encodeHarpoonTip,
+  getDepthZoneIdForMeters,
+  getSpeciesById,
+  harpoonTipKey,
+  weaponTierKey,
+} from "../data/index.js";
 import { InputDriver } from "../input/inputDriver.js";
 import { WebGL2DiverRenderer, type RenderObstacleBox } from "../render/WebGL2DiverRenderer.js";
 import {
@@ -42,6 +49,7 @@ import {
   createDiveState,
   createSeededDebugSushiService,
   createSushiPrepState,
+  encodeBossMeta,
   ensureSeededSushiPantry,
   finalizeSimState,
   getActiveBossHud,
@@ -170,6 +178,10 @@ export class GameApp {
         onTriggerDroneExtract: () => {
           this.unlockAudio();
           this.input.requestDroneExtract();
+        },
+        onTriggerUseGadget: () => {
+          this.unlockAudio();
+          this.input.requestUseGadget();
         },
         onBeginPromptInteract: (pointerId) => {
           this.unlockAudio();
@@ -686,10 +698,52 @@ export class GameApp {
           ? 4.5
           : 0;
     const stageY = quantize(def.lairAnchorY - (bossId === "boss_mantis_shrimp" ? 4.5 : 0));
+    const hasLivingBoss = dive.creatures.some(
+      (c) => c.speciesId === bossId && c.aiState !== "dead" && c.aiState !== "carvable",
+    );
+    let nextCreatures = dive.creatures;
+    let nextEntityId = dive.nextEntityId;
+    if (!hasLivingBoss) {
+      const spec = getSpeciesById(bossId);
+      if (spec) {
+        nextCreatures = [
+          ...dive.creatures,
+          {
+            id: nextEntityId++,
+            speciesId: spec.id,
+            x: def.lairAnchorX,
+            y: def.lairAnchorY,
+            vx: 0,
+            vy: 0,
+            facing: def.lairAnchorX < 0 ? 1 : -1,
+            radius: spec.radius,
+            hp: spec.maxHp,
+            maxHp: spec.maxHp,
+            behavior: "boss",
+            aiState: "patrol",
+            stateTicks: 0,
+            aggroTargetActive: false,
+            sleepGauge: encodeBossMeta(1, 0),
+            sleepMaxGauge: spec.sleepMaxGauge,
+            stunTicks: 0,
+            shockTicks: 0,
+            poisonTicks: 0,
+            burnTicks: 0,
+            carvesRemaining: spec.carvableCount,
+            potentialStar: 3,
+            patrolOriginX: def.lairAnchorX,
+            patrolOriginY: def.lairAnchorY,
+            weightKg: spec.weightKg,
+          },
+        ];
+      }
+    }
     this.state = finalizeSimState({
       ...this.state,
       dive: {
         ...dive,
+        creatures: nextCreatures,
+        nextEntityId,
         depthMeters: stageY,
         maxDepthReachedMeters: Math.max(dive.maxDepthReachedMeters, stageY),
         currentZone: "abyssal_depths",
@@ -934,6 +988,11 @@ export class GameApp {
       warpDepth: { enumerable: true, value: (depthMeters: number) => this.warpToDepth(depthMeters) },
       warpBoss: { enumerable: true, value: (bossId: BossId) => this.warpToBoss(bossId) },
       applyLoadoutPreset: { enumerable: true, value: (preset: QaLoadoutPreset) => this.applyLoadoutPreset(preset) },
+      projectWorldToScreen: {
+        enumerable: true,
+        value: (worldX: number, worldY: number) =>
+          this.state.phase === "dive" ? this.renderer.projectWorldToScreen(worldX, worldY) : null,
+      },
     });
     host[QA_BRIDGE_GLOBAL_KEY] = Object.freeze(qaBridge);
   }

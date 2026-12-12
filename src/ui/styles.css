@@ -57,6 +57,34 @@ body,
   pointer-events: none;
 }
 
+.kd-layer [hidden] {
+  display: none !important;
+}
+
+.kd-dc-charms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.kd-dc-charm-pill {
+  background: rgba(6, 23, 40, 0.88);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #e0f2fe;
+  letter-spacing: 0.02em;
+}
+
+.kd-dc-charm-pill.recharging {
+  opacity: 0.68;
+  border-color: rgba(148, 163, 184, 0.45);
+  color: #cbd5e1;
+}
+
 .kd-center {
   display: flex;
   align-items: center;

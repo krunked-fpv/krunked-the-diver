@@ -229,7 +229,7 @@ function validateAndNormalizePayload(
   if (isRecord(gearRaw["weaponBlueprints"])) {
     for (const [k, v] of Object.entries(gearRaw["weaponBlueprints"])) {
       if (VALID_BLUEPRINT_KEY.test(k) && typeof v === "number" && Number.isFinite(v) && v >= 0) {
-        const normalized = Math.floor(Math.min(999, v));
+        const normalized = Math.floor(Math.min(99_999, v));
         if (normalized > 0) weaponBlueprints[k] = normalized;
       }
     }

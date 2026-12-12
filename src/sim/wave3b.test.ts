@@ -259,7 +259,7 @@ describe("Wave 3B: Boat Workshop weapon crafting & elemental dive behavior", () 
       sn = stepWith(sn, { primaryPressed: i === 0, aimActive: true, aimX: 1, aimY: 0 }).state;
     }
     const damagedShark = sn.dive!.creatures.find((c) => c.id === 901)!;
-    expect(damagedShark.hp).toBe(110 - Math.round(58 * 1.45));
+    expect(damagedShark.hp).toBe(110 - Math.round(48 * 1.2));
 
     // 3. Lightning harpoon tip chains shock arc to neighboring fish
     let lt = startBoatWithGold(1004, 1000);

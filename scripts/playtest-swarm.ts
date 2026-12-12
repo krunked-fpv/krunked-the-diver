@@ -66,6 +66,7 @@ import {
   DeterministicRng,
   MANTIS_PULLEY,
   WOLF_EEL_ANCHORS,
+  WOLF_EEL_SUCTION_DURATION_TICKS,
   advanceToNextDay,
   applyBuyGearUpgrade,
   applyClaimRankUp,
@@ -81,7 +82,10 @@ import {
   countPantryFillets,
   createDiveState,
   createSushiPrepState,
+  encodeBossMeta,
   getBossDefinition,
+  getBossWeakPoint,
+  getProceduralBiomeChunks,
   getRecipeLevel,
   getShaftCenterX,
   hashSimState,
@@ -90,6 +94,7 @@ import {
   stepDive,
   stepSim,
   stepSushiService,
+  verifyBlueHoleReachability,
   type BossId,
 } from "../src/sim/index.js";
 
@@ -2013,6 +2018,434 @@ function verifyTwinReplayDeterminism(): boolean {
   return runTwin() === runTwin();
 }
 
+interface BossDepthsStressReport {
+  readonly elapsedMs: number;
+  readonly sniper4ShotSurvival: ReadonlyArray<{
+    readonly bossId: BossId;
+    readonly maxHp: number;
+    readonly hpAfter4Shots: number;
+    readonly survived: boolean;
+  }>;
+  readonly wolfEelUnanchoredPullDelta: number;
+  readonly wolfEelAnchoredDrift: number;
+  readonly wolfEelGimmickPass: boolean;
+  readonly mantisNoAutoSelfStun: boolean;
+  readonly mantisPulleyStunPass: boolean;
+  readonly mantisSeabedPodY: number;
+  readonly mantisPodExtractPass: boolean;
+  readonly proceduralSeedsTested: number;
+  readonly proceduralReachableCount: number;
+  readonly proceduralUniqueChunkLayouts: number;
+  readonly proceduralGadgetTypesSeen: number;
+  readonly proceduralSoftlocks: number;
+  readonly proceduralNanErrors: number;
+  readonly proceduralOobErrors: number;
+  readonly allPassed: boolean;
+}
+
+function runBossAndDeepBiomeStressTrack(): BossDepthsStressReport {
+  const t0 = performance.now();
+  const baseEvents: SimEvent[] = [];
+
+  const mkBossReadyState = (seed: number): SimState => {
+    let s = createInitialSimState(seed);
+    s = {
+      ...s,
+      phase: "dive",
+      meta: {
+        ...s.meta,
+        gear: {
+          ...s.meta.gear,
+          o2TankLevel: 5,
+          divingSuitLevel: 5,
+          cargoBoxLevel: 5,
+          harpoonLevel: 5,
+          knifeLevel: 3,
+          salvageDroneLevel: 3,
+          ownedFirearmIds: ["sniper_rifle"],
+          equippedFirearmId: "sniper_rifle",
+          weaponBlueprints: {
+            [weaponTierKey("sniper_rifle")]: 3,
+          },
+        },
+      },
+    };
+    const dive = applyWorkshopLoadoutToDive(createDiveState(s.meta, seed, 1, false, "sunny"), s.meta.gear);
+    return { ...s, dive };
+  };
+
+  const stepDiveFast = (s: SimState, partial: Partial<InputFrame>): SimState => {
+    baseEvents.length = 0;
+    const inp = resetScratchDiveInput(s.tick + 1);
+    if (partial.moveX !== undefined) inp.moveX = partial.moveX;
+    if (partial.moveY !== undefined) inp.moveY = partial.moveY;
+    if (partial.aimX !== undefined) inp.aimX = partial.aimX;
+    if (partial.aimY !== undefined) inp.aimY = partial.aimY;
+    if (partial.aimActive !== undefined) inp.aimActive = partial.aimActive;
+    if (partial.dashHeld !== undefined) inp.dashHeld = partial.dashHeld;
+    if (partial.primaryPressed !== undefined) inp.primaryPressed = partial.primaryPressed;
+    if (partial.interactHeld !== undefined) inp.interactHeld = partial.interactHeld;
+    if (partial.interactPressed !== undefined) inp.interactPressed = partial.interactPressed;
+    const next = stepDive(s, s.dive!, inp, s.tick + 1, baseEvents);
+    return { ...next, stateHash: "00000000" };
+  };
+
+  // 1. Verify Sniper T3 cannot kill Giant Squid, Wolf Eel, or Mantis Shrimp in <= 4 shots
+  const bossIds: readonly BossId[] = ["boss_giant_squid", "boss_wolf_eel", "boss_mantis_shrimp"];
+  const sniper4ShotSurvival: Array<{ bossId: BossId; maxHp: number; hpAfter4Shots: number; survived: boolean }> = [];
+  for (let bIdx = 0; bIdx < bossIds.length; bIdx++) {
+    const bossId = bossIds[bIdx]!;
+    const def = getBossDefinition(bossId)!;
+    const base = mkBossReadyState(0x700100 + bIdx * 97);
+    const boss = base.dive!.creatures.find((c) => c.speciesId === bossId)!;
+    const facing: 1 | -1 = 1;
+    const placedBoss: DiveCreature = {
+      ...boss,
+      x: def.lairAnchorX,
+      y: def.lairAnchorY,
+      vx: 0,
+      vy: 0,
+      facing,
+      aiState: "patrol",
+      stateTicks: 0,
+      aggroTargetActive: true,
+      sleepGauge: encodeBossMeta(1, 0),
+    };
+    const wp = getBossWeakPoint(placedBoss);
+    const shootFromRight = bossId !== "boss_mantis_shrimp";
+    const diverX = shootFromRight ? wp.x + 5.2 : wp.x - 5.2;
+    const diverY = wp.y;
+    const aimX = shootFromRight ? -1 : 1;
+    let st: SimState = {
+      ...base,
+      dive: {
+        ...base.dive!,
+        activeSlot: "firearm",
+        primaryFirearm: {
+          ...base.dive!.primaryFirearm!,
+          weaponId: "sniper_rifle",
+          tier: 3,
+          ammoInMag: 6,
+          magCapacity: 6,
+          reserveAmmo: 12,
+          cooldownTicks: 0,
+          reloadTicks: 0,
+        },
+        diver: {
+          ...base.dive!.diver,
+          x: diverX,
+          y: diverY,
+          vx: 0,
+          vy: 0,
+          oxygen: 400,
+          maxOxygen: 400,
+          invulnTicks: 999,
+        },
+        creatures: [placedBoss],
+        projectiles: [],
+      },
+    };
+    for (let shot = 0; shot < 4; shot++) {
+      // Pin boss cleanly on weakpoint line before each Sniper T3 shot
+      const curBoss = st.dive!.creatures[0]!;
+      if (curBoss.aiState === "carvable" || curBoss.aiState === "dead") break;
+      const curWp = getBossWeakPoint(curBoss);
+      const dx = curWp.x - st.dive!.diver.x;
+      const dy = curWp.y - st.dive!.diver.y;
+      const len = Math.max(0.01, Math.hypot(dx, dy));
+      st = {
+        ...st,
+        dive: {
+          ...st.dive!,
+          primaryFirearm: { ...st.dive!.primaryFirearm!, ammoInMag: 6, cooldownTicks: 0, reloadTicks: 0 },
+        },
+      };
+      st = stepDiveFast(st, { aimX: dx / len, aimY: dy / len, aimActive: true, primaryPressed: true });
+      for (let t = 0; t < 18; t++) {
+        st = stepDiveFast(st, { aimX, aimY: 0 });
+      }
+    }
+    const afterBoss = st.dive!.creatures[0]!;
+    const survived = afterBoss.hp > 0 && afterBoss.aiState !== "carvable" && afterBoss.aiState !== "dead";
+    sniper4ShotSurvival.push({
+      bossId,
+      maxHp: afterBoss.maxHp,
+      hpAfter4Shots: afterBoss.hp,
+      survived,
+    });
+  }
+
+  // 2. Wolf Eel suction (28 u/s²) pulls unanchored dashing diver while anchored diver resists
+  const wolfAnchor = WOLF_EEL_ANCHORS[0]!;
+  const wolfDef = getBossDefinition("boss_wolf_eel")!;
+  const setupWolfSuction = (): SimState => {
+    const base = mkBossReadyState(0x700201);
+    const boss = base.dive!.creatures.find((c) => c.speciesId === "boss_wolf_eel")!;
+    return {
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: {
+          ...base.dive!.diver,
+          x: wolfAnchor.x,
+          y: wolfAnchor.y,
+          vx: 0,
+          vy: 0,
+          oxygen: 350,
+          maxOxygen: 350,
+          invulnTicks: 200,
+        },
+        creatures: [
+          {
+            ...boss,
+            x: wolfDef.lairAnchorX,
+            y: wolfDef.lairAnchorY,
+            vx: 0,
+            vy: 0,
+            facing: -1,
+            aiState: "charge",
+            stateTicks: WOLF_EEL_SUCTION_DURATION_TICKS,
+            aggroTargetActive: true,
+            sleepGauge: encodeBossMeta(1, 2),
+          },
+        ],
+        projectiles: [],
+      },
+    };
+  };
+  let unanchored = setupWolfSuction();
+  let anchored = setupWolfSuction();
+  const startDistToWolf = Math.hypot(wolfDef.lairAnchorX - wolfAnchor.x, wolfDef.lairAnchorY - wolfAnchor.y);
+  for (let i = 0; i < 65; i++) {
+    // Unanchored diver tries dashing full speed AWAY from Wolf Eel (-X) without grabbing anchor
+    unanchored = stepDiveFast(unanchored, { moveX: -1, dashHeld: true, interactHeld: false });
+    anchored = stepDiveFast(anchored, { moveX: 0, interactHeld: true });
+  }
+  const endDistUnanchored = Math.hypot(
+    unanchored.dive!.creatures[0]!.x - unanchored.dive!.diver.x,
+    unanchored.dive!.creatures[0]!.y - unanchored.dive!.diver.y,
+  );
+  const wolfEelUnanchoredPullDelta = Number((startDistToWolf - endDistUnanchored).toFixed(2));
+  const wolfEelAnchoredDrift = Number(
+    Math.hypot(anchored.dive!.diver.x - wolfAnchor.x, anchored.dive!.diver.y - wolfAnchor.y).toFixed(2),
+  );
+  const wolfEelGimmickPass = wolfEelUnanchoredPullDelta >= 0.8 && wolfEelAnchoredDrift <= 0.35;
+
+  // 3. Mantis Shrimp: no auto self-stun on shockwave_punch, pulley triggers stun, defeat unlocks 248m escape pod
+  const mantisBase = mkBossReadyState(0x700303);
+  const mantisEntity = mantisBase.dive!.creatures.find((c) => c.speciesId === "boss_mantis_shrimp")!;
+  const mantisDef = getBossDefinition("boss_mantis_shrimp")!;
+  let mantisNoAuto = false;
+  let ms: SimState = {
+    ...mantisBase,
+    dive: {
+      ...mantisBase.dive!,
+      diver: {
+        ...mantisBase.dive!.diver,
+        x: mantisDef.lairAnchorX + 10.0,
+        y: mantisDef.lairAnchorY,
+        vx: 0,
+        vy: 0,
+        oxygen: 350,
+        maxOxygen: 350,
+        invulnTicks: 400,
+      },
+      creatures: [
+        {
+          ...mantisEntity,
+          x: mantisDef.lairAnchorX,
+          y: mantisDef.lairAnchorY,
+          vx: 0,
+          vy: 0,
+          facing: 1,
+          aiState: "patrol",
+          stateTicks: 0,
+          aggroTargetActive: true,
+          sleepGauge: encodeBossMeta(1, 0),
+        },
+      ],
+      projectiles: [],
+    },
+  };
+  for (let i = 0; i < 70; i++) {
+    ms = stepDiveFast(ms, {});
+    if (ms.dive!.projectiles.some((p) => p.owner === "creature" && p.kind === "shockwave")) {
+      const b = ms.dive!.creatures[0]!;
+      mantisNoAuto = b.aiState !== "stunned" && !getBossWeakPoint(b).exposedEverywhere;
+      break;
+    }
+  }
+
+  // Pulley drop stuns Mantis Shrimp -> exposedEverywhere === true
+  let mp: SimState = {
+    ...mantisBase,
+    dive: {
+      ...mantisBase.dive!,
+      diver: {
+        ...mantisBase.dive!.diver,
+        x: MANTIS_PULLEY.x - 0.8,
+        y: MANTIS_PULLEY.y,
+        vx: 0,
+        vy: 0,
+        oxygen: 350,
+        maxOxygen: 350,
+        invulnTicks: 400,
+      },
+      creatures: [
+        {
+          ...mantisEntity,
+          x: MANTIS_PULLEY.x,
+          y: mantisDef.lairAnchorY,
+          vx: 0,
+          vy: 0,
+          facing: 1,
+          aiState: "patrol",
+          stateTicks: 0,
+          aggroTargetActive: true,
+          sleepGauge: encodeBossMeta(1, 0),
+        },
+      ],
+      projectiles: [],
+    },
+  };
+  mp = stepDiveFast(mp, { interactPressed: true });
+  const mantisPulleyStunPass =
+    mp.dive!.creatures[0]!.aiState === "stunned" &&
+    getBossWeakPoint(mp.dive!.creatures[0]!).exposedEverywhere === true;
+
+  // Defeat Mantis Shrimp -> seabed escape pod spawns at ~248m & extracts cleanly
+  let mk: SimState = {
+    ...mp,
+    dive: {
+      ...mp.dive!,
+      activeSlot: "firearm",
+      diver: { ...mp.dive!.diver, x: MANTIS_PULLEY.x - 4.0, y: mantisDef.lairAnchorY },
+      creatures: [{ ...mp.dive!.creatures[0]!, hp: 5 }],
+    },
+  };
+  mk = stepDiveFast(mk, { aimX: 1, aimY: 0, aimActive: true, primaryPressed: true });
+  for (let i = 0; i < 12; i++) {
+    mk = stepDiveFast(mk, {});
+  }
+  const seabedPod = mk.dive!.escapePods.find((p) => p.y >= 245);
+  const mantisSeabedPodY = seabedPod ? seabedPod.y : 0;
+  let mantisPodExtractPass = false;
+  if (seabedPod) {
+    let pe: SimState = {
+      ...mk,
+      dive: {
+        ...mk.dive!,
+        diver: { ...mk.dive!.diver, x: seabedPod.x, y: seabedPod.y, vx: 0, vy: 0 },
+      },
+    };
+    const holdTicks = Math.ceil(TUNING.world.escapePodHoldSec * 50) + 5;
+    for (let i = 0; i < holdTicks && pe.phase === "dive"; i++) {
+      pe = stepDiveFast(pe, { interactHeld: true });
+    }
+    mantisPodExtractPass = pe.phase === "dive_summary" && pe.meta.lastDiveSummary?.exitReason === "escape_pod";
+  }
+
+  // 4. 20 Seeded Procedural Medium/Depths Layouts: BFS reachability + 0 softlocks / NaN / OOB
+  const proceduralSeedsTested = 20;
+  let proceduralReachableCount = 0;
+  let proceduralSoftlocks = 0;
+  let proceduralNanErrors = 0;
+  let proceduralOobErrors = 0;
+  const chunkSignatures = new Set<string>();
+  const gadgetIdsSeen = new Set<string>();
+
+  for (let i = 0; i < proceduralSeedsTested; i++) {
+    const seed = ((0x31000001 + i * 7919) >>> 0) || 1;
+    const stBase = mkBossReadyState(seed);
+    const dive = stBase.dive!;
+    const chunks = getProceduralBiomeChunks(dive.layoutSeed);
+    chunkSignatures.add(chunks.map((c) => `${c.kind}:${c.side}`).join("|"));
+    for (const p of dive.pickups) {
+      if (p.kind === "weapon_crate" && (p.itemId === "uv_flare" || p.itemId === "sonar_ping" || p.itemId === "o2_booster")) {
+        gadgetIdsSeen.add(p.itemId);
+      }
+    }
+    const reach = verifyBlueHoleReachability(dive);
+    if (reach.ok) proceduralReachableCount += 1;
+    else proceduralSoftlocks += 1;
+
+    // Active swim stress inside Medium Depth (75m) and Depths (145m)
+    for (const startDepth of [75, 145] as const) {
+      let cur: SimState = {
+        ...stBase,
+        dive: {
+          ...dive,
+          depthMeters: startDepth,
+          diver: {
+            ...dive.diver,
+            x: getShaftCenterX(startDepth, dive.layoutSeed),
+            y: startDepth,
+            vx: 0,
+            vy: 0,
+            oxygen: 320,
+            maxOxygen: 320,
+          },
+        },
+      };
+      const halfW = cur.dive!.worldWidthUnits * 0.5 + 0.25;
+      const maxD = cur.dive!.worldMaxDepthMeters + 0.25;
+      let movedDist = 0;
+      for (let t = 0; t < 45 && cur.phase === "dive"; t++) {
+        const px = cur.dive!.diver.x;
+        const py = cur.dive!.diver.y;
+        const dirX = t < 22 ? (i % 2 === 0 ? 0.65 : -0.65) : i % 2 === 0 ? -0.65 : 0.65;
+        cur = stepDiveFast(cur, { moveX: dirX, moveY: 0.55, dashHeld: t % 12 < 4 });
+        if (cur.phase !== "dive" || !cur.dive) break;
+        const dv = cur.dive.diver;
+        if (!Number.isFinite(dv.x) || !Number.isFinite(dv.y) || !Number.isFinite(dv.oxygen)) {
+          proceduralNanErrors += 1;
+          break;
+        }
+        if (Math.abs(dv.x) > halfW || dv.y < -0.25 || dv.y > maxD) {
+          proceduralOobErrors += 1;
+          break;
+        }
+        movedDist += Math.hypot(dv.x - px, dv.y - py);
+      }
+      if (movedDist < 2.0) proceduralSoftlocks += 1;
+    }
+  }
+
+  const allPassed =
+    sniper4ShotSurvival.every((r) => r.survived) &&
+    wolfEelGimmickPass &&
+    mantisNoAuto &&
+    mantisPulleyStunPass &&
+    mantisSeabedPodY >= 245 &&
+    mantisPodExtractPass &&
+    proceduralReachableCount === proceduralSeedsTested &&
+    chunkSignatures.size >= 8 &&
+    gadgetIdsSeen.size === 3 &&
+    proceduralSoftlocks === 0 &&
+    proceduralNanErrors === 0 &&
+    proceduralOobErrors === 0;
+
+  return {
+    elapsedMs: Math.round(performance.now() - t0),
+    sniper4ShotSurvival,
+    wolfEelUnanchoredPullDelta,
+    wolfEelAnchoredDrift,
+    wolfEelGimmickPass,
+    mantisNoAutoSelfStun: mantisNoAuto,
+    mantisPulleyStunPass,
+    mantisSeabedPodY,
+    mantisPodExtractPass,
+    proceduralSeedsTested,
+    proceduralReachableCount,
+    proceduralUniqueChunkLayouts: chunkSignatures.size,
+    proceduralGadgetTypesSeen: gadgetIdsSeen.size,
+    proceduralSoftlocks,
+    proceduralNanErrors,
+    proceduralOobErrors,
+    allPassed,
+  };
+}
+
 function main(): void {
   const t0 = performance.now();
 
@@ -2058,6 +2491,9 @@ function main(): void {
     varietySummary.avgLikes > cheeserSummary.avgLikes;
   const nightDivePositiveEv =
     nightDiverSummary.day10AvgCumGold > varietySummary.day10AvgCumGold;
+
+  // 3. Boss Gimmicks & Deep Biome Stress Track (Sniper cap, Wolf Eel suction, Mantis pulley + 248m pod, 20 seeded layouts)
+  const bossDepths = runBossAndDeepBiomeStressTrack();
 
   const determinismOk = verifyTwinReplayDeterminism();
   const elapsedMs = Math.round(performance.now() - t0);
@@ -2159,6 +2595,7 @@ function main(): void {
       milestones: economyMilestones,
       archetypeComparison: archetypeComparisons,
     },
+    bossDepths,
   };
 
   console.log("### Playtest Swarm Scorecard (180 Headless Seeded Dive Runs)");
@@ -2207,12 +2644,36 @@ function main(): void {
     `**Economy Overall:** ${allEconCampaigns.length} campaigns (${totalSushiTicks} sushi ticks) in **${econElapsedMs}ms** · Variety > 1-Dish Cheese **${varietyBeatsCheeser ? "PASS" : "FAIL"}** · Night Dive Positive EV **${nightDivePositiveEv ? "PASS" : "FAIL"}** · Day-2 Gear Prog ${day2Summary.avgGearProgPct.toFixed(1)}% (max ${day2Summary.maxGearProgPct.toFixed(1)}%) · Day-2 Max-Out Collapses **${day2MaxOutCollapses}** · Night-1 Over-Rank **${night1OverRankCount}** · Cash Softlocks **${cashSoftlocks}** · Total Runtime **${elapsedMs}ms** · Determinism ${determinismOk ? "PASS" : "FAIL"}`,
   );
   console.log("");
+  console.log("### Boss Gimmicks & Deep Biome Stress Track");
+  console.log("");
+  console.log("| Check | Measured Result | Status |");
+  console.log("| --- | --- | --- |");
+  for (const row of bossDepths.sniper4ShotSurvival) {
+    console.log(
+      `| Sniper T3 4-Shot Cap (${row.bossId}) | ${row.hpAfter4Shots}/${row.maxHp} HP left after 4 weakpoint shots | ${row.survived ? "PASS" : "FAIL"} |`,
+    );
+  }
+  console.log(
+    `| Wolf Eel Suction (28 u/s²) vs Anchor | Unanchored pull +${bossDepths.wolfEelUnanchoredPullDelta}m (vs Dash) · Anchored drift ${bossDepths.wolfEelAnchoredDrift}m | ${bossDepths.wolfEelGimmickPass ? "PASS" : "FAIL"} |`,
+  );
+  console.log(
+    `| Mantis Shrimp Pulley & No Auto-Stun | No auto-stun=${bossDepths.mantisNoAutoSelfStun} · Pulley stun=${bossDepths.mantisPulleyStunPass} · Pod @ ${bossDepths.mantisSeabedPodY}m (extract=${bossDepths.mantisPodExtractPass}) | ${bossDepths.mantisNoAutoSelfStun && bossDepths.mantisPulleyStunPass && bossDepths.mantisPodExtractPass ? "PASS" : "FAIL"} |`,
+  );
+  console.log(
+    `| 20 Seeded Procedural Medium/Depths | Reachable ${bossDepths.proceduralReachableCount}/${bossDepths.proceduralSeedsTested} · ${bossDepths.proceduralUniqueChunkLayouts} chunk layouts · ${bossDepths.proceduralGadgetTypesSeen}/3 deep gadgets · Softlocks ${bossDepths.proceduralSoftlocks} · NaN/OOB ${bossDepths.proceduralNanErrors}/${bossDepths.proceduralOobErrors} | ${bossDepths.proceduralReachableCount === bossDepths.proceduralSeedsTested && bossDepths.proceduralSoftlocks === 0 && bossDepths.proceduralNanErrors === 0 && bossDepths.proceduralOobErrors === 0 ? "PASS" : "FAIL"} |`,
+  );
+  console.log("");
+  console.log(
+    `**Boss/Depths Overall:** completed in **${bossDepths.elapsedMs}ms** · All Checks **${bossDepths.allPassed ? "PASS" : "FAIL"}** · Total Swarm Runtime **${elapsedMs}ms**`,
+  );
+  console.log("");
   console.log("```json");
   console.log(JSON.stringify(scorecard));
   console.log("```");
 
   if (
     !determinismOk ||
+    !bossDepths.allPassed ||
     totalSoftlocks > 0 ||
     totalNan > 0 ||
     totalOob > 0 ||

@@ -121,6 +121,7 @@ export class InputDriver {
   private touchSwapPressed = false;
   private touchReloadPressed = false;
   private touchDronePressed = false;
+  private touchGadgetPressed = false;
   private touchQteLeftPressed = false;
   private touchQteRightPressed = false;
   private touchGrateDelta: -1 | 0 | 1 = 0;
@@ -232,6 +233,11 @@ export class InputDriver {
   requestDroneExtract(): void {
     if (this.currentPhase !== "dive") return;
     this.touchDronePressed = true;
+  }
+
+  requestUseGadget(): void {
+    if (this.currentPhase !== "dive") return;
+    this.touchGadgetPressed = true;
   }
 
   /** Begins a resilient press-and-hold interaction tracked by pointerId on window across HUD innerHTML updates. */
@@ -496,6 +502,7 @@ export class InputDriver {
     this.touchSwapPressed = false;
     this.touchReloadPressed = false;
     this.touchDronePressed = false;
+    this.touchGadgetPressed = false;
     this.touchQteLeftPressed = false;
     this.touchQteRightPressed = false;
     this.touchGrateDelta = 0;
@@ -762,6 +769,7 @@ export class InputDriver {
           : this.touchGrateDelta;
     let reloadPressed = wasPressed(kb["reload"]) || this.touchReloadPressed;
     const droneExtractPressed = wasPressed(kb["droneExtract"]) || this.touchDronePressed;
+    const useGadgetPressed = wasPressed("KeyG") || wasPressed("Digit4") || this.touchGadgetPressed;
     let weaponSwapPressed =
       wasPressed(kb["weaponSwap"]) ||
       this.wheelSwapPending ||
@@ -917,6 +925,7 @@ export class InputDriver {
     this.touchSwapPressed = false;
     this.touchReloadPressed = false;
     this.touchDronePressed = false;
+    this.touchGadgetPressed = false;
     this.touchQteLeftPressed = false;
     this.touchQteRightPressed = false;
     this.touchGrateDelta = 0;
@@ -939,6 +948,7 @@ export class InputDriver {
       reloadPressed,
       weaponSwapPressed,
       droneExtractPressed,
+      useGadgetPressed,
       qteTapPressed: primaryPressed || interactPressed,
       qteLeftPressed,
       qteRightPressed,

@@ -21,15 +21,20 @@ import {
 } from "../contracts/index.js";
 import {
   EQUIPPED_TIP_KEY,
+  MAX_EQUIPPED_CHARMS,
   MAX_HALL_STAFF,
   MAX_KITCHEN_STAFF,
   RECRUIT_AD_TIERS,
   SUSHI_STAFF_CATALOG,
   TUNING,
+  charmEquippedKey,
+  charmOwnedKey,
   computeLootGoldValue,
   encodeHarpoonTip,
   getBlueprintCount,
+  getCharmById,
   getDockFishFilletSellPrice,
+  getEquippedCharmIds,
   getHarpoonTipLevel,
   getNextGearTier,
   getNextHarpoonTipTierSpec,
@@ -42,10 +47,17 @@ import {
   getWeaponById,
   harpoonTipKey,
   hasRequiredMaterials,
+  isCharmEquipped,
+  isCharmForged,
   weaponTierKey,
   type MaterialRequirement,
 } from "../data/index.js";
-import { getBossTrophyDefinition } from "./boss.js";
+import {
+  bossDefeatDayKey,
+  getBossTrophyDefinition,
+  isBossSpecies,
+  type BossId,
+} from "./boss.js";
 import { DeterministicRng, quantize } from "./prng.js";
 
 function rollWeather(rng: DeterministicRng): WeatherKind {
@@ -170,6 +182,20 @@ export function settleDiveExtraction(
   const nextDiscovered: Record<string, SpeciesDiscoveryRecord> = {
     ...state.meta.discoveredSpecies,
   };
+  let nextWeaponBlueprints: Record<string, number> | null = null;
+  for (let i = 0; i < dive.creatures.length; i++) {
+    const c = dive.creatures[i]!;
+    if (
+      c.behavior === "boss" &&
+      (c.aiState === "carvable" || c.aiState === "dead") &&
+      isBossSpecies(c.speciesId)
+    ) {
+      if (!nextWeaponBlueprints) {
+        nextWeaponBlueprints = { ...state.meta.gear.weaponBlueprints };
+      }
+      nextWeaponBlueprints[bossDefeatDayKey(c.speciesId as BossId)] = Math.max(1, Math.floor(state.day));
+    }
+  }
 
   let securedFishCount = 0;
   for (const item of securedItems) {
@@ -189,6 +215,10 @@ export function settleDiveExtraction(
             bestStar: 3,
             heaviestKg: quantize(Math.max(prev?.heaviestKg ?? 0, bossSpec?.weightKg ?? item.unitWeightKg)),
           };
+          if (!nextWeaponBlueprints) {
+            nextWeaponBlueprints = { ...state.meta.gear.weaponBlueprints };
+          }
+          nextWeaponBlueprints[bossDefeatDayKey(trophyBoss.id)] = Math.max(1, Math.floor(state.day));
         }
       }
       continue;
@@ -268,6 +298,9 @@ export function settleDiveExtraction(
     meta: {
       ...state.meta,
       gold: state.meta.gold + totalGoldEarnedThisDive,
+      gear: nextWeaponBlueprints
+        ? { ...state.meta.gear, weaponBlueprints: nextWeaponBlueprints }
+        : state.meta.gear,
       pantry: nextPantry,
       discoveredSpecies: nextDiscovered,
       lifetime: {
@@ -566,9 +599,77 @@ export function applySellPantryFish(
   };
 }
 
+/** Forge a passive Boss Trophy Diver Charm spending its boss trophy, ores, and gold. */
+export function applyForgeCharm(
+  meta: MetaState,
+  charmId: string,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  const def = getCharmById(charmId);
+  if (!def) return null;
+  if (isCharmForged(meta.gear, def.id)) return meta;
+  if (meta.gold < def.costGold || !hasRequiredMaterials(meta.pantry, def.requiredMaterials)) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const nextBlueprints: Record<string, number> = {
+    ...meta.gear.weaponBlueprints,
+    [charmOwnedKey(def.id)]: 1,
+  };
+  if (getEquippedCharmIds(meta.gear).length < MAX_EQUIPPED_CHARMS) {
+    nextBlueprints[charmEquippedKey(def.id)] = 1;
+  }
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_rank_up", gain: 0.95 });
+  return {
+    ...meta,
+    gold: meta.gold - def.costGold,
+    pantry: consumeRequiredMaterials(meta.pantry, def.requiredMaterials),
+    gear: {
+      ...meta.gear,
+      weaponBlueprints: nextBlueprints,
+    },
+  };
+}
+
+/** Equip or unequip an owned Diver Charm while enforcing the 2-charm active cap. */
+export function applyToggleCharm(
+  meta: MetaState,
+  charmId: string,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  const def = getCharmById(charmId);
+  if (!def) return null;
+  if (!isCharmForged(meta.gear, def.id)) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const nextBlueprints: Record<string, number> = { ...meta.gear.weaponBlueprints };
+  if (isCharmEquipped(meta.gear, def.id)) {
+    delete nextBlueprints[charmEquippedKey(def.id)];
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.65 });
+  } else {
+    if (getEquippedCharmIds(meta.gear).length >= MAX_EQUIPPED_CHARMS) {
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.65 });
+      return meta;
+    }
+    nextBlueprints[charmEquippedKey(def.id)] = 1;
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.75 });
+  }
+  return {
+    ...meta,
+    gear: {
+      ...meta.gear,
+      weaponBlueprints: nextBlueprints,
+    },
+  };
+}
+
 /**
  * Resolve either a standard `equip_firearm` request or a namespaced Boat Workshop /
- * Dock Ledger directive (`buy_bp:`, `craft:`, `upgrade:`, `craft_tip:`, `equip_tip:`, `sell_pantry_fish:`).
+ * Dock Ledger directive (`buy_bp:`, `craft:`, `upgrade:`, `craft_tip:`, `equip_tip:`,
+ * `forge_charm:`, `toggle_charm:`, `sell_pantry_fish:`).
  */
 export function applyWorkshopFirearmCommand(
   meta: MetaState,
@@ -579,6 +680,12 @@ export function applyWorkshopFirearmCommand(
   if (weaponId === null) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.55 });
     return { ...meta, gear: { ...meta.gear, equippedFirearmId: null } };
+  }
+  if (weaponId.startsWith("forge_charm:")) {
+    return applyForgeCharm(meta, weaponId.slice(12), nextTick, events);
+  }
+  if (weaponId.startsWith("toggle_charm:")) {
+    return applyToggleCharm(meta, weaponId.slice(13), nextTick, events);
   }
   if (weaponId.startsWith("sell_pantry_fish:")) {
     const parts = weaponId.slice(17).split(":");

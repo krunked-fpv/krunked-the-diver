@@ -782,10 +782,15 @@ export function getRecipeBySpeciesId(speciesId: string): SushiRecipeDefinition |
 }
 
 export const RECIPE_PRICE_SCALE_PER_LEVEL = 0.35 as const;
+export const RECIPE_PRICE_TAPER_LEVEL = 5 as const;
+export const RECIPE_PRICE_SCALE_HIGH_LEVEL = 0.2 as const;
 
 export function getRecipePrice(recipe: SushiRecipeDefinition, level = 1): number {
   const clamped = Math.max(1, Math.min(10, Math.floor(level)));
-  return Math.round(recipe.basePriceGold * (1 + (clamped - 1) * RECIPE_PRICE_SCALE_PER_LEVEL));
+  const lowLevels = Math.min(clamped, RECIPE_PRICE_TAPER_LEVEL) - 1;
+  const highLevels = Math.max(0, clamped - RECIPE_PRICE_TAPER_LEVEL);
+  const mult = 1 + lowLevels * RECIPE_PRICE_SCALE_PER_LEVEL + highLevels * RECIPE_PRICE_SCALE_HIGH_LEVEL;
+  return Math.round(recipe.basePriceGold * mult);
 }
 
 /** Optional Boat Ledger direct-sell payout per surplus fillet (50% of Lv.1 sushi per-fillet value). */

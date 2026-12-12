@@ -15,6 +15,7 @@ import {
   type DiveCreature,
   type DiveProjectile,
   type DiveState,
+  type GearLevels,
   type SimEvent,
 } from "../contracts/index.js";
 import { getSpeciesById } from "../data/index.js";
@@ -44,9 +45,51 @@ export const WOLF_EEL_ANCHORS: readonly BossAnchorPoint[] = Object.freeze([
   { id: 2, x: 23.5, y: 203.2 },
 ]);
 export const WOLF_EEL_ANCHOR_RADIUS = 2.75 as const;
-export const WOLF_EEL_SUCTION_ACCEL = 14.5 as const;
+export const WOLF_EEL_SUCTION_ACCEL = 28 as const;
 export const WOLF_EEL_SUCTION_DURATION_TICKS = 90 as const;
 export const WOLF_EEL_EXPOSED_TAIL_TICKS = 110 as const;
+
+/** Post-Mantis Shrimp seabed escape pod coordinates spawned upon boss defeat. */
+export const MANTIS_SEABED_POD_POS = Object.freeze({ x: 0, y: 248 });
+
+/** Repeatable boss Bounty respawn cooldown in in-game days after a clear. */
+export const BOSS_RESPAWN_COOLDOWN_DAYS = 3 as const;
+
+export function bossDefeatDayKey(bossId: BossId): string {
+  return `boss_clear:${bossId}`;
+}
+
+/** Returns the day number on which this boss was last defeated (0 if never defeated). */
+export function getBossLastDefeatDay(
+  gear: Pick<GearLevels, "weaponBlueprints">,
+  bossId: BossId,
+): number {
+  const raw = gear.weaponBlueprints[bossDefeatDayKey(bossId)];
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+  return Math.floor(raw);
+}
+
+/** True when the boss has never been defeated OR its repeatable Bounty cooldown has elapsed. */
+export function isBossAvailableOnDay(
+  gear: Pick<GearLevels, "weaponBlueprints">,
+  bossId: BossId,
+  day: number,
+): boolean {
+  const lastDay = getBossLastDefeatDay(gear, bossId);
+  if (lastDay <= 0) return true;
+  return day >= lastDay + BOSS_RESPAWN_COOLDOWN_DAYS;
+}
+
+/** Remaining in-game days until a defeated boss returns as a repeatable Bounty (0 if active now). */
+export function getBossCooldownDaysRemaining(
+  gear: Pick<GearLevels, "weaponBlueprints">,
+  bossId: BossId,
+  day: number,
+): number {
+  const lastDay = getBossLastDefeatDay(gear, bossId);
+  if (lastDay <= 0) return 0;
+  return Math.max(0, lastDay + BOSS_RESPAWN_COOLDOWN_DAYS - day);
+}
 
 /** Overhead hanging wrecking-ball pulley mounted inside the Mantis Shrimp Basalt Amphitheater. */
 export const MANTIS_PULLEY = Object.freeze({
@@ -76,10 +119,15 @@ export function getWolfEelAnchors(): readonly BossAnchorPoint[] {
   return WOLF_EEL_ANCHORS;
 }
 
-export function findNearbyWolfEelAnchor(x: number, y: number): BossAnchorPoint | null {
+export function findNearbyWolfEelAnchor(
+  x: number,
+  y: number,
+  rangeMultiplier = 1,
+): BossAnchorPoint | null {
+  const radius = WOLF_EEL_ANCHOR_RADIUS * Math.max(1, rangeMultiplier);
   for (let i = 0; i < WOLF_EEL_ANCHORS.length; i++) {
     const anchor = WOLF_EEL_ANCHORS[i]!;
-    if (Math.hypot(x - anchor.x, y - anchor.y) <= WOLF_EEL_ANCHOR_RADIUS) {
+    if (Math.hypot(x - anchor.x, y - anchor.y) <= radius) {
       return anchor;
     }
   }
@@ -89,8 +137,9 @@ export function findNearbyWolfEelAnchor(x: number, y: number): BossAnchorPoint |
 export function isDiverAnchoredAgainstWolfEel(
   diver: { readonly x: number; readonly y: number },
   interactHeld: boolean,
+  rangeMultiplier = 1,
 ): boolean {
-  return interactHeld && findNearbyWolfEelAnchor(diver.x, diver.y) !== null;
+  return interactHeld && findNearbyWolfEelAnchor(diver.x, diver.y, rangeMultiplier) !== null;
 }
 
 export function getMantisPulleyState(
@@ -369,12 +418,13 @@ export function getBossWeakPoint(
       exposedEverywhere: false,
     };
   }
-  const recoilExposed = boss.aiState === "stunned" || boss.aiState === "bite_cooldown";
+  // Mantis Shrimp is exposed everywhere ONLY when stunned by the overhead wrecking-ball pulley;
+  // normal move recovery keeps the frontal armored shell raised so pulley drop or rear-flanking is mandatory.
   return {
     x: quantize(boss.x - boss.facing * boss.radius * 0.58),
     y: quantize(boss.y - boss.radius * 0.2),
     radius: quantize(boss.radius * 0.64),
-    exposedEverywhere: recoilExposed,
+    exposedEverywhere: boss.aiState === "stunned",
   };
 }
 
@@ -395,18 +445,25 @@ export function computeBossDamage(
   hitX: number,
   hitY: number,
   rawDamage: number,
-  options: { readonly isHarpoon: boolean; readonly isShockTip: boolean; readonly isChargedHarpoon?: boolean },
+  options: {
+    readonly isHarpoon: boolean;
+    readonly isShockTip: boolean;
+    readonly isChargedHarpoon?: boolean;
+    readonly isSniper?: boolean;
+  },
 ): BossDamageResult {
   const wp = getBossWeakPoint(boss);
   const dxWp = hitX - wp.x;
   const dyWp = hitY - wp.y;
   const nearWeakPoint = Math.hypot(dxWp, dyWp) <= wp.radius;
   const hitFromFront = (hitX - boss.x) * boss.facing > boss.radius * 0.12;
+  // Cap Sniper weakpoint crit stacking so Sniper T3's 1.20x boss bonus never stacks into a 2–4 shot melt
+  const critScale = (mult: number): number => (options.isSniper ? Math.min(1.45, mult) : mult);
 
   if (boss.speciesId === "boss_mantis_shrimp") {
     if (wp.exposedEverywhere || nearWeakPoint) {
       return {
-        damage: Math.max(1, Math.round(rawDamage * 1.8)),
+        damage: Math.max(1, Math.round(rawDamage * critScale(1.8))),
         hitWeakPoint: true,
         armored: false,
         deflected: false,
@@ -429,7 +486,7 @@ export function computeBossDamage(
   if (boss.speciesId === "boss_wolf_eel") {
     if ((boss.aiState === "bite_cooldown" || boss.aiState === "stunned") && nearWeakPoint) {
       return {
-        damage: Math.max(1, Math.round(rawDamage * 2.0)),
+        damage: Math.max(1, Math.round(rawDamage * critScale(2.0))),
         hitWeakPoint: true,
         armored: false,
         deflected: false,
@@ -437,7 +494,7 @@ export function computeBossDamage(
     }
     if (wp.exposedEverywhere || (nearWeakPoint && boss.aiState === "telegraph")) {
       return {
-        damage: Math.max(1, Math.round(rawDamage * 1.75)),
+        damage: Math.max(1, Math.round(rawDamage * critScale(1.75))),
         hitWeakPoint: true,
         armored: false,
         deflected: false,
@@ -445,7 +502,7 @@ export function computeBossDamage(
     }
     if (nearWeakPoint) {
       return {
-        damage: Math.max(1, Math.round(rawDamage * 1.45)),
+        damage: Math.max(1, Math.round(rawDamage * critScale(1.45))),
         hitWeakPoint: true,
         armored: false,
         deflected: false,
@@ -459,10 +516,10 @@ export function computeBossDamage(
     };
   }
 
-  // Giant Squid: glowing eye weak point widens to 2.0x crit right after tentacle/ink barrages
+  // Giant Squid: glowing eye weak point widens to 2.0x crit for harpoons/standard guns during post-barrage cooldown
   if (nearWeakPoint && (boss.aiState === "bite_cooldown" || boss.aiState === "stunned")) {
     return {
-      damage: Math.max(1, Math.round(rawDamage * 2.0)),
+      damage: Math.max(1, Math.round(rawDamage * critScale(2.0))),
       hitWeakPoint: true,
       armored: false,
       deflected: false,
@@ -470,7 +527,7 @@ export function computeBossDamage(
   }
   if (wp.exposedEverywhere || nearWeakPoint) {
     return {
-      damage: Math.max(1, Math.round(rawDamage * 1.65)),
+      damage: Math.max(1, Math.round(rawDamage * critScale(1.65))),
       hitWeakPoint: true,
       armored: false,
       deflected: false,
@@ -557,6 +614,7 @@ export function stepBossCreature(
   events: SimEvent[],
   allocEntityId: () => number,
   interactHeld = false,
+  anchorRangeMultiplier = 1,
 ): void {
   const def = BOSS_BY_ID.get(c.speciesId);
   if (!def) return;
@@ -577,15 +635,30 @@ export function stepBossCreature(
     c.sleepGauge = encodeBossMeta(1, cycleIndex);
   }
 
-  // Trigger unmistakable enraged phase-transition recovery roar beat on threshold cross
+  // Trigger enraged phase escalation on threshold cross
   if (phase > recordedPhase) {
-    c.sleepGauge = encodeBossMeta(phase, (cycleIndex + 1) % 4);
+    const nextCycle = (cycleIndex + 1) % 4;
+    c.sleepGauge = encodeBossMeta(phase, nextCycle);
     c.aggroTargetActive = true;
-    c.aiState = "stunned";
-    c.stunTicks = 28;
-    c.stateTicks = 28;
-    c.vx = 0;
-    c.vy = 0;
+    if (def.id === "boss_mantis_shrimp") {
+      // Mantis Shrimp never hands out a free-crit roar stun; it escalates straight into a crisp enraged attack telegraph
+      const adx = diver.x - c.x;
+      const ady = diver.y - c.y;
+      const adist = Math.max(0.1, Math.hypot(adx, ady));
+      const escalatedAttack = getBossAttackKind(def.id, nextCycle);
+      c.aiState = "telegraph";
+      c.stunTicks = 0;
+      c.stateTicks = Math.max(18, Math.round(getTelegraphTicks(def.id, escalatedAttack, phase) * 0.72));
+      c.vx = (adx / adist) * 0.01;
+      c.vy = (ady / adist) * 0.01;
+      c.facing = adx >= 0 ? 1 : -1;
+    } else {
+      c.aiState = "stunned";
+      c.stunTicks = 28;
+      c.stateTicks = 28;
+      c.vx = 0;
+      c.vy = 0;
+    }
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_warning", gain: 0.95 });
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dash_burst", gain: 0.9 });
     return;
@@ -787,14 +860,14 @@ export function stepBossCreature(
               statusValue: 1,
             });
           }
-          // Brief claw-recoil exposure window so players can punish the punch
+          // Armored claw recovery: frontal carapace remains raised; rear flanking or pulley drop required
           c.vx = -lx * 3.8;
           c.vy = -ly * 2.0;
           cycleIndex = (cycleIndex + 1) % 4;
           c.sleepGauge = encodeBossMeta(phase, cycleIndex);
-          c.aiState = "stunned";
-          c.stunTicks = 42;
-          c.stateTicks = 42;
+          c.aiState = "bite_cooldown";
+          c.stunTicks = 0;
+          c.stateTicks = Math.max(28, Math.round(44 * (phase === 3 ? 0.72 : phase === 2 ? 0.86 : 1.0)));
         } else {
           const slamSpeed = (13.8 + (phase - 1) * 2.0) * speedScale;
           c.vx = lx * slamSpeed;
@@ -810,7 +883,9 @@ export function stepBossCreature(
       c.vx = 0;
       c.vy = 0;
       if (dist > 1.2 && dist <= def.deaggroRadius) {
-        const anchor = interactHeld ? findNearbyWolfEelAnchor(diver.x, diver.y) : null;
+        const anchor = interactHeld
+          ? findNearbyWolfEelAnchor(diver.x, diver.y, anchorRangeMultiplier)
+          : null;
         if (anchor) {
           if (diver.vx !== undefined) diver.vx = 0;
           if (diver.vy !== undefined) diver.vy = 0;
@@ -818,8 +893,19 @@ export function stepBossCreature(
           diver.y = quantize(diver.y + (anchor.y - diver.y) * 0.25);
         } else {
           const pullAccel = WOLF_EEL_SUCTION_ACCEL + (phase - 1) * 1.8;
-          if (diver.vx !== undefined) diver.vx += (-dx / dist) * pullAccel * dt;
-          if (diver.vy !== undefined) diver.vy += (-dy / dist) * pullAccel * dt;
+          const outNx = dx / dist;
+          const outNy = dy / dist;
+          if (diver.vx !== undefined && diver.vy !== undefined) {
+            // Vortex turbulence shears away outward dash/burst glide while pulling inward at 28+ u/s²
+            const outwardSpeed = diver.vx * outNx + diver.vy * outNy;
+            if (outwardSpeed > 0) {
+              const shed = outwardSpeed * 0.85;
+              diver.vx -= outNx * shed;
+              diver.vy -= outNy * shed;
+            }
+            diver.vx += -outNx * pullAccel * dt;
+            diver.vy += -outNy * pullAccel * dt;
+          }
         }
       }
     }
@@ -829,9 +915,9 @@ export function stepBossCreature(
       cycleIndex = (cycleIndex + 1) % 4;
       c.sleepGauge = encodeBossMeta(phase, cycleIndex);
       if (def.id === "boss_mantis_shrimp") {
-        c.aiState = "stunned";
-        c.stunTicks = 56;
-        c.stateTicks = 56;
+        c.aiState = "bite_cooldown";
+        c.stunTicks = 0;
+        c.stateTicks = getCooldownTicks(def.id, phase);
       } else if (wasSuction) {
         c.aiState = "bite_cooldown";
         c.stateTicks = WOLF_EEL_EXPOSED_TAIL_TICKS;
@@ -864,9 +950,15 @@ export function stepBossCreature(
     if (bumped && c.aiState === "charge") {
       cycleIndex = (cycleIndex + 1) % 4;
       c.sleepGauge = encodeBossMeta(phase, cycleIndex);
-      c.aiState = "stunned";
-      c.stunTicks = def.id === "boss_mantis_shrimp" ? 68 : 34;
-      c.stateTicks = c.stunTicks;
+      if (def.id === "boss_mantis_shrimp") {
+        c.aiState = "bite_cooldown";
+        c.stunTicks = 0;
+        c.stateTicks = 44;
+      } else {
+        c.aiState = "stunned";
+        c.stunTicks = 34;
+        c.stateTicks = 34;
+      }
       c.vx = 0;
       c.vy = 0;
     }
@@ -927,7 +1019,10 @@ export function getActiveBossHud(dive: DiveState): BossHudSnapshot | null {
     attackLabel: getBossAttackLabel(attackKind),
     weakPointHint: def.weakPointHint,
     isArmoredFront: def.armoredFront && !weakPoint.exposedEverywhere,
-    isVulnerable: weakPoint.exposedEverywhere || best.aiState === "telegraph" || best.aiState === "bite_cooldown",
+    isVulnerable:
+      def.id === "boss_mantis_shrimp"
+        ? weakPoint.exposedEverywhere
+        : weakPoint.exposedEverywhere || best.aiState === "telegraph" || best.aiState === "bite_cooldown",
     isSuctionActive: def.id === "boss_wolf_eel" && attackKind === "suction_pull" && best.aiState === "charge",
     pulley: def.id === "boss_mantis_shrimp" ? getMantisPulleyState(best) : null,
     weakPoint,

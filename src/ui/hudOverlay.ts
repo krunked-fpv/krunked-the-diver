@@ -25,9 +25,12 @@ import {
   ALL_SPECIES,
   ALL_WEAPONS,
   COOKSTA_RANK_PERKS,
+  DIVER_CHARMS,
   DRINK_CATALOG,
+  FANG_GRIP_INTERACT_RANGE_MULT,
   GEAR_UPGRADE_TRACKS,
   HARPOON_TIP_DEFS,
+  MAX_EQUIPPED_CHARMS,
   MAX_HALL_STAFF,
   MAX_KITCHEN_STAFF,
   RECRUIT_AD_TIERS,
@@ -36,16 +39,20 @@ import {
   SUSHI_RECIPES,
   TUNING,
   WORKSHOP_CMD,
+  canForgeCharm,
   canResearchRecipe,
   computeKitchenCookSpeedMultiplier,
   computeReputationRank,
   computeTotalActiveStaffWages,
   getAvailableArtisanFlames,
   getBlueprintCount,
+  getCharmById,
   getCookstaRankPerk,
   getDepthZoneById,
+  getDiveGadgetById,
   getDockFishFilletSellPrice,
   getEffectiveMenuRecipePrice,
+  getEquippedCharmIds,
   getEquippedHarpoonTip,
   getFirearmById,
   getGearTier,
@@ -72,7 +79,11 @@ import {
   getStaffDailyWage,
   getStaffTrainCostGold,
   getWeaponTierSpec,
+  hasEquippedCharm,
   hasRequiredMaterials,
+  isCharmEquipped,
+  isCharmForged,
+  isDiveGadgetId,
   isHeadlampActiveAtDepth,
   isRecipeUnlocked,
   type MaterialRequirement,
@@ -86,9 +97,10 @@ import {
   evaluateMenuVariety,
   findNearbyWolfEelAnchor,
   getActiveBossHud,
+  getBossCooldownDaysRemaining,
   getBossDefinition,
   getBossTrophyDefinition,
-  getDiveCarriedGold,
+  getDiveReserveGadget,
   getDiveScooterFuel,
   getRecipeLevel,
   getStoredBossTrophies,
@@ -103,6 +115,7 @@ export interface HudCallbacks {
   onCommand(cmd: MenuCommand): void;
   onSelectWeaponSlot(slot: WeaponSlot, reloadIfActive: boolean): void;
   onTriggerDroneExtract(): void;
+  onTriggerUseGadget?(): void;
   onBeginPromptInteract(pointerId: number): void;
   onTriggerQteDirection(side: -1 | 1): void;
   onTriggerGrateStroke?(dir: -1 | 1): void;
@@ -161,13 +174,17 @@ function formatWeatherEffectBadge(weather: SimState["weather"]): string {
 function renderMaterialCostHtml(
   requirements: readonly MaterialRequirement[] | undefined,
   pantry: Readonly<Record<string, number>>,
+  prefixLabel = "Ores",
 ): string {
   if (!requirements || requirements.length === 0) return "";
   const badges = requirements
     .map((req) => {
       const have = Math.floor(pantry[req.itemId] ?? 0);
       const ok = have >= req.quantity;
-      const rawLabel = getOreSalvageLabel(req.itemId) ?? capitalize(req.itemId);
+      const rawLabel =
+        getBossTrophyDefinition(req.itemId)?.trophyName ??
+        getOreSalvageLabel(req.itemId) ??
+        capitalize(req.itemId);
       const shortLabel = rawLabel
         .replace(/^Limestone\s+/i, "")
         .replace(/^Twilight\s+/i, "")
@@ -178,7 +195,7 @@ function renderMaterialCostHtml(
       return `<span style="color:${ok ? "#86efac" : "#fda4af"};font-weight:700;">${escapeHtml(shortLabel)} ${have}/${req.quantity}</span>`;
     })
     .join(" · ");
-  return `<div class="kd-upgrade-ores" style="font-size:10px;margin-top:3px;">Ores: ${badges}</div>`;
+  return `<div class="kd-upgrade-ores" style="font-size:10px;margin-top:3px;">${escapeHtml(prefixLabel)}: ${badges}</div>`;
 }
 
 function formatClock(ticks: number): string {
@@ -219,6 +236,129 @@ function formatTouchSushiPrompt(
   }
 }
 
+interface DiveHudRefs {
+  readonly touchActive: boolean;
+  readonly dialCirc: number;
+  readonly damageVignetteEl: HTMLElement | null;
+  readonly bossWrapEl: HTMLElement | null;
+  readonly bossNameEl: HTMLElement | null;
+  readonly bossTitleEl: HTMLElement | null;
+  readonly bossTagEl: HTMLElement | null;
+  readonly bossPhaseEl: HTMLElement | null;
+  readonly bossFillEl: HTMLElement | null;
+  readonly bossHintEl: HTMLElement | null;
+  readonly bossHpTextEl: HTMLElement | null;
+  readonly quickReleaseDesktopBtn: HTMLButtonElement | null;
+  readonly quickReleaseMobileBtn: HTMLButtonElement | null;
+  readonly clusterEl: HTMLElement | null;
+  readonly dialEl: HTMLElement | null;
+  readonly o2RingEl: SVGElement | null;
+  readonly o2ValEl: HTMLElement | null;
+  readonly o2MaxEl: HTMLElement | null;
+  readonly depthNumEl: HTMLElement | null;
+  readonly pressureFlagEl: HTMLElement | null;
+  readonly lampEl: HTMLElement | null;
+  readonly zoneEl: HTMLElement | null;
+  readonly zoneTextEl: HTMLElement | null;
+  readonly wtWrapEl: HTMLElement | null;
+  readonly wtTextEl: HTMLElement | null;
+  readonly wtFillEl: HTMLElement | null;
+  readonly charmsWrapEl: HTMLElement | null;
+  readonly charmPills: readonly HTMLElement[];
+  readonly slotHarpoonBtn: HTMLButtonElement | null;
+  readonly slotHarpoonMetaEl: HTMLElement | null;
+  readonly slotFirearmBtn: HTMLButtonElement | null;
+  readonly slotFirearmKeyEl: HTMLElement | null;
+  readonly slotFirearmNameEl: HTMLElement | null;
+  readonly slotFirearmMetaEl: HTMLElement | null;
+  readonly slotKnifeBtn: HTMLButtonElement | null;
+  readonly slotKnifeMetaEl: HTMLElement | null;
+  readonly slotUtilityBtn: HTMLButtonElement | null;
+  readonly slotUtilityKeyEl: HTMLElement | null;
+  readonly slotUtilityNameEl: HTMLElement | null;
+  readonly slotUtilityMetaEl: HTMLElement | null;
+  readonly slotDroneBtn: HTMLButtonElement | null;
+  readonly slotDroneMetaEl: HTMLElement | null;
+  readonly qteCardEl: HTMLElement | null;
+  readonly qteTitleEl: HTMLElement | null;
+  readonly qteTimingTrackEl: HTMLElement | null;
+  readonly qteTimingNeedleEl: HTMLElement | null;
+  readonly qteGaugeFillEl: HTMLElement | null;
+  readonly qteTouchLrRowEl: HTMLElement | null;
+  readonly qteTouchLeftBtn: HTMLButtonElement | null;
+  readonly qteTouchRightBtn: HTMLButtonElement | null;
+  readonly qteTouchTapBtn: HTMLButtonElement | null;
+  readonly promptsWrapEl: HTMLElement | null;
+  readonly promptPressureEl: HTMLElement | null;
+  readonly promptThreatEl: HTMLElement | null;
+  readonly promptActionEl: HTMLElement | null;
+  readonly promptHintEl: HTMLElement | null;
+  readonly promptReleaseEl: HTMLElement | null;
+  readonly toastStackEl: HTMLElement | null;
+  readonly toastItems: readonly HTMLElement[];
+  readonly fpsEl: HTMLElement | null;
+}
+
+interface SushiHudRefs {
+  readonly touchActive: boolean;
+  readonly clockBoxEl: HTMLElement | null;
+  readonly clockTitleEl: HTMLElement | null;
+  readonly clockValEl: HTMLElement | null;
+  readonly clockFillEl: HTMLElement | null;
+  readonly wasabiValEl: HTMLElement | null;
+  readonly wasabiFillEl: HTMLElement | null;
+  readonly stamLabelEl: HTMLElement | null;
+  readonly stamValEl: HTMLElement | null;
+  readonly stamFillEl: HTMLElement | null;
+  readonly registerEl: HTMLElement | null;
+  readonly comboEl: HTMLElement | null;
+  readonly salesEl: HTMLElement | null;
+  readonly tipsEl: HTMLElement | null;
+  readonly dishesEl: HTMLElement | null;
+  readonly drinksEl: HTMLElement | null;
+  readonly trayEl: HTMLElement | null;
+  readonly muteBtnEl: HTMLButtonElement | null;
+  readonly pourCardEl: HTMLElement | null;
+  readonly pourTitleEl: HTMLElement | null;
+  readonly pourTrackEl: HTMLElement | null;
+  readonly pourGoodEl: HTMLElement | null;
+  readonly pourSweetEl: HTMLElement | null;
+  readonly pourFillEl: HTMLElement | null;
+  readonly pourFoamEl: HTMLElement | null;
+  readonly pourHintEl: HTMLElement | null;
+  readonly pourTouchBtn: HTMLButtonElement | null;
+  readonly wasabiCardEl: HTMLElement | null;
+  readonly wasabiQteTitleEl: HTMLElement | null;
+  readonly wasabiQteFillEl: HTMLElement | null;
+  readonly wasabiQteHintEl: HTMLElement | null;
+  readonly wasabiTouchRowEl: HTMLElement | null;
+  readonly wasabiTouchUpBtn: HTMLButtonElement | null;
+  readonly wasabiTouchDownBtn: HTMLButtonElement | null;
+  readonly promptsWrapEl: HTMLElement | null;
+  readonly wasabiEmptyEl: HTMLElement | null;
+  readonly promptInteractiveEl: HTMLElement | null;
+  readonly promptHintEl: HTMLElement | null;
+  readonly toastStackEl: HTMLElement | null;
+  readonly toastItems: readonly HTMLElement[];
+  readonly fpsEl: HTMLElement | null;
+}
+
+function setTextIfChanged(el: Element | null, next: string): void {
+  if (el && el.textContent !== next) el.textContent = next;
+}
+
+function setClassIfChanged(el: HTMLElement | null, next: string): void {
+  if (el && el.className !== next) el.className = next;
+}
+
+function setHiddenIfChanged(el: HTMLElement | null, hidden: boolean): void {
+  if (el && el.hidden !== hidden) el.hidden = hidden;
+}
+
+function setAttrIfChanged(el: Element | null, attr: string, value: string): void {
+  if (el && el.getAttribute(attr) !== value) el.setAttribute(attr, value);
+}
+
 export class HudOverlay {
   private readonly layerEl: HTMLDivElement;
   private readonly touchEl: HTMLDivElement;
@@ -240,6 +380,10 @@ export class HudOverlay {
   private latestState: SimState | null = null;
   private latestSettings: RenderSettings | null = null;
   private lastSignature = "";
+  private mountedLayout: "none" | "dive" | "sushi_service" = "none";
+  private mountedStructSig = "";
+  private diveRefs: DiveHudRefs | null = null;
+  private sushiRefs: SushiHudRefs | null = null;
   private lastDebugText = "";
   private zoneBannerUntilMs = 0;
   private damageFlashUntilMs = 0;
@@ -453,16 +597,31 @@ export class HudOverlay {
       } else if (ev.type === "pickup_collected") {
         const trophy = getBossTrophyDefinition(ev.itemId);
         const oreLabel = getOreSalvageLabel(ev.itemId);
-        if (trophy) this.pushToast(`★ BOSS TROPHY: ${trophy.trophyName} (+${ev.amount}g)`, 4200);
-        else if (ev.kind === "ammo_box") this.pushToast(`Ammo Crate +${ev.amount} darts`);
-        else if (ev.kind === "weapon_crate" && ev.itemId === TUNING.scooter.itemId) {
-          this.pushToast("Sea Scooter equipped! Dive-only speed boost", 2800);
-        } else if (ev.kind === "weapon_crate") this.pushToast(`Salvage Chest! ${getFirearmById(ev.itemId).name} (dive-only) +${ev.amount}g`);
-        else if (ev.kind === "harpoon_tip") {
+        if (ev.itemId === "seabed_escape_pod") {
+          this.pushToast("★ Seabed Escape Pod unlocked at 248m!", 4400);
+        } else if (trophy) {
+          this.pushToast(`★ BOSS TROPHY: ${trophy.trophyName} (+${ev.amount}g)`, 4200);
+        } else if (ev.kind === "ammo_box") {
+          this.pushToast(`Ammo Crate +${ev.amount} darts`);
+        } else if (ev.kind === "weapon_crate" && isDiveGadgetId(ev.itemId)) {
+          const g = getDiveGadgetById(ev.itemId);
+          this.pushToast(
+            ev.itemId === TUNING.scooter.itemId
+              ? "Sea Scooter equipped! Hold [Shift] to boost"
+              : `Gadget: ${g?.name ?? capitalize(ev.itemId)}! Press [G] to deploy`,
+            3000,
+          );
+        } else if (ev.kind === "weapon_crate") {
+          this.pushToast(`Salvage Chest! ${getFirearmById(ev.itemId).name} (dive-only) +${ev.amount}g`);
+        } else if (ev.kind === "harpoon_tip") {
           this.pushToast(`Harpoon Tip: ${ev.itemId.toUpperCase()} (dive-only)!`, 2600);
-        } else if (ev.kind === "o2_tank") this.pushToast(`Spare Tank +${ev.amount} O2`);
-        else if (ev.kind === "material") this.pushToast(`${oreLabel ?? capitalize(ev.itemId)} · +${ev.amount}g`);
-        else if (ev.kind === "gold_cache") this.pushToast(`Sunken Coins +${ev.amount}g`);
+        } else if (ev.kind === "o2_tank") {
+          this.pushToast(`Spare Tank +${ev.amount} O2`);
+        } else if (ev.kind === "material") {
+          this.pushToast(`${oreLabel ?? capitalize(ev.itemId)} · +${ev.amount}g`);
+        } else if (ev.kind === "gold_cache") {
+          this.pushToast(`Sunken Coins +${ev.amount}g`);
+        }
       } else if (ev.type === "oxygen_refilled") {
         this.pushToast(`O2 Refilled +${Math.round(ev.amount)}`);
       } else if (ev.type === "upgrade_purchased") {
@@ -517,6 +676,8 @@ export class HudOverlay {
       this.callbacks.onSelectWeaponSlot("firearm", canReload);
     } else if (slot === "drone") {
       this.callbacks.onTriggerDroneExtract();
+    } else if (slot === "gadget") {
+      this.callbacks.onTriggerUseGadget?.();
     }
   }
 
@@ -1081,56 +1242,48 @@ export class HudOverlay {
 
     const d = state.dive;
     const su = state.sushi;
-    const activeBoss = state.phase === "dive" && d ? getActiveBossHud(d) : null;
-    const zoneBannerFlash = now < this.zoneBannerUntilMs ? 1 : 0;
-    const damageFlash = now < this.damageFlashUntilMs ? 1 : 0;
-    const scooterInfo = state.phase === "dive" && d ? getDiveScooterFuel(d) : null;
-    const nearAnchor = state.phase === "dive" && d ? findNearbyWolfEelAnchor(d.diver.x, d.diver.y) !== null : false;
-    const nearPulley =
-      state.phase === "dive" &&
-      d !== null &&
-      Boolean(activeBoss?.pulley?.ready) &&
-      Math.hypot(d.diver.x - MANTIS_PULLEY.x, d.diver.y - MANTIS_PULLEY.y) <= MANTIS_PULLEY.interactRadius;
-    const sig =
-      state.phase === "dive" && d
+
+    // Hot zero-thrash path 1: Active Dive HUD (mounts DOM skeleton once per structural change;
+    // patches O2 dial, depth, weight, boss HP, QTE needle/gauge, slots, prompts, toasts & FPS in place)
+    if (state.phase === "dive" && d) {
+      const rescueOpen = d.exitReason === "oxygen_depleted";
+      const rescueSig = rescueOpen
+        ? d.bag
+            .filter((item) => !item.droneExtracted && !(item.kind === "material" && item.itemId === "gold_coins"))
+            .map((item) => `${item.uid}:${item.keptOnRescue ? 1 : 0}`)
+            .join(",")
+        : "";
+      const pauseSig =
+        state.paused && !rescueOpen
+          ? [
+              1,
+              settings.targetFps,
+              settings.classicTickSnap ? 1 : 0,
+              settings.reducedMotion ? 1 : 0,
+              settings.colorblindPalette,
+              Math.round(settings.masterVolume * 20),
+              Math.round(settings.musicVolume * 20),
+              Math.round(settings.sfxVolume * 20),
+            ].join(":")
+          : "0";
+      const diveStructSig = `dive|${touchActive ? 1 : 0}|${pauseSig}|${rescueOpen ? `1:${rescueSig}` : "0"}`;
+      if (this.mountedLayout !== "dive" || diveStructSig !== this.mountedStructSig) {
+        this.mountDiveHud(state, d, settings, touchActive);
+        this.mountedLayout = "dive";
+        this.mountedStructSig = diveStructSig;
+        this.sushiRefs = null;
+        this.lastSignature = "";
+      }
+      this.patchDiveHud(state, d, settings, measuredFps, touchActive, now);
+      return;
+    }
+
+    // Hot zero-thrash path 2: Active Night Sushi Service HUD (mounts DOM skeleton once per structural change;
+    // patches clock, wasabi, stamina, register, pour/wasabi QTE bars, prompts, toasts & FPS in place)
+    if (state.phase === "sushi_service" && su) {
+      const pauseSig = state.paused
         ? [
-            state.phase,
-            state.paused ? 1 : 0,
-            d.exitReason,
-            d.isNightDive ? 1 : 0,
-            damageFlash,
-            d.diver.action === "hitstun" ? 1 : 0,
-            d.diver.action === "carving" ? Math.round(d.diver.actionTicks / 2) : 0,
-            Math.round(d.diver.oxygen),
-            d.diver.maxOxygen,
-            d.depthMeters.toFixed(1),
-            d.currentZone,
-            zoneBannerFlash,
-            isHeadlampActiveAtDepth(d.depthMeters) ? 1 : 0,
-            d.diver.pressureTier,
-            d.diver.warningLevel,
-            d.diver.weightKg.toFixed(1),
-            d.diver.overweightTier,
-            d.bag.length,
-            scooterInfo?.active ? Math.round(scooterInfo.ratio * 20) : -1,
-            d.activeSlot,
-            d.harpoon.tip,
-            d.harpoon.phase,
-            d.knifeCooldownTicks > 0 ? 1 : 0,
-            d.droneExtractionsRemaining,
-            d.harpoon.struggle ? `${d.harpoon.struggle.kind}:${Math.round(d.harpoon.struggle.gauge)}:${d.harpoon.struggle.pointerPos.toFixed(2)}:${d.harpoon.struggle.expectedSide}` : "",
-            d.primaryFirearm ? `${d.primaryFirearm.weaponId}:${d.primaryFirearm.ammoInMag}/${d.primaryFirearm.reserveAmmo}:${d.primaryFirearm.reloadTicks > 0 ? 1 : 0}` : "",
-            d.catchesCount,
-            getDiveCarriedGold(d),
-            Math.round(d.diver.surfaceHoldSec * 10),
-            nearAnchor ? 1 : 0,
-            nearPulley ? 1 : 0,
-            d.escapePods.some((p) => Math.hypot(d.diver.x - p.x, d.diver.y - p.y) <= TUNING.world.escapePodInteractRadius) ? 1 : 0,
-            d.creatures.find((c) => c.aiState === "telegraph" && (c.behavior === "boss" || c.speciesId === "crimson_saw_shark" || c.speciesId === "thresher_shark" || c.speciesId === "abyssal_ridge_shark"))?.speciesId ?? "",
-            d.creatures.some((c) => c.aiState === "carvable" && Math.hypot(d.diver.x - c.x, d.diver.y - c.y) <= TUNING.world.carveInteractRadius + c.radius) ? 1 : 0,
-            activeBoss ? `${activeBoss.id}:${activeBoss.hp}:${activeBoss.phase}:${activeBoss.aiState}:${activeBoss.attackKind}:${activeBoss.isSuctionActive ? 1 : 0}:${activeBoss.pulley?.ready ? 1 : 0}` : "",
-            activeToastCount,
-            settings.showFpsOverlay ? measuredFps : 0,
+            1,
             settings.targetFps,
             settings.classicTickSnap ? 1 : 0,
             settings.reducedMotion ? 1 : 0,
@@ -1138,94 +1291,69 @@ export class HudOverlay {
             Math.round(settings.masterVolume * 20),
             Math.round(settings.musicVolume * 20),
             Math.round(settings.sfxVolume * 20),
-            touchActive ? 1 : 0,
-          ].join("|")
-        : state.phase === "sushi_service" && su
-          ? [
-              state.phase,
-              state.paused ? 1 : 0,
-              Math.ceil(su.remainingTicks / SIM_TICK_HZ),
-              su.lastSpurtActive ? 1 : 0,
-              su.wasabiCharges,
-              su.wasabiLowWarning ? 1 : 0,
-              Math.round(su.server.stamina),
-              su.server.moveMode,
-              su.server.tray.map((t) => t.recipeOrDrinkId).join(","),
-              su.revenueGold,
-              su.tipsGold,
-              su.dishesServed,
-              su.drinksServed,
-              su.perfectPours,
-              su.tablesCleaned,
-              su.customersWalkedOut,
-              su.passPlates.length,
-              su.seats.length,
-              su.hallStaff.map((m) => `${m.staffId}:${m.task}`).join(","),
-              su.kitchenStaff.map((m) => `${m.staffId}:${m.task}`).join(","),
-              su.customers.filter((c) => c.state === "waiting_drink").length,
-              su.cookingSlots.map((c) => `${c.recipeId ?? ""}:${c.progressSec >= c.durationSec && c.durationSec > 0 ? 1 : 0}`).join(";"),
-              su.activeQte
-                ? su.activeQte.kind === "pour_drink"
-                  ? `pour:${su.activeQte.drink}:${Math.round(su.activeQte.fillRatio * 100)}:${Math.round(su.activeQte.foamRatio * 100)}:${su.activeQte.pouring ? 1 : 0}:${su.activeQte.released ? 1 : 0}`
-                  : `wasabi:${Math.round(su.activeQte.progress * 100)}:${su.activeQte.expectedDir ?? 1}:${su.activeQte.rhythmStreak ?? 0}:${su.activeQte.completed ? 1 : 0}`
-                : describeSushiContextPrompt(su)?.label ?? "",
-              activeToastCount,
-              settings.showFpsOverlay ? measuredFps : 0,
-              settings.targetFps,
-              settings.classicTickSnap ? 1 : 0,
-              settings.reducedMotion ? 1 : 0,
-              settings.colorblindPalette,
-              muted ? 1 : 0,
-              Math.round(settings.masterVolume * 20),
-              Math.round(settings.musicVolume * 20),
-              Math.round(settings.sfxVolume * 20),
-              touchActive ? 1 : 0,
-            ].join("|")
-          : [
-              state.phase,
-              state.day,
-              state.timeOfDay,
-              state.weather,
-              state.meta.gold,
-              Object.entries(state.meta.pantry)
-                .map(([k, v]) => `${k}:${v}`)
-                .join(","),
-              Object.entries(state.meta.discoveredSpecies)
-                .map(([k, v]) => `${k}:${v.caughtCount}:${v.bestStar}`)
-                .join(","),
-              `${state.meta.gear.o2TankLevel}:${state.meta.gear.divingSuitLevel}:${state.meta.gear.cargoBoxLevel}:${state.meta.gear.harpoonLevel}:${state.meta.gear.knifeLevel}:${state.meta.gear.salvageDroneLevel}`,
-              `${state.meta.gear.equippedFirearmId ?? ""}:${state.meta.gear.ownedFirearmIds.join(",")}:${Object.entries(state.meta.gear.weaponBlueprints).map(([k, v]) => `${k}=${v}`).join(",")}`,
-              state.meta.recipes.map((r) => `${r.recipeId}:${r.level}`).join(","),
-              state.meta.staff.map((s) => `${s.staffId}:${s.level}:${s.assignment}`).join(","),
-              state.meta.recruitCandidates.join(","),
-              `${state.meta.reputation.rank}:${state.meta.reputation.likes}:${state.meta.reputation.highestDishTaste}:${state.meta.reputation.researchedRecipeCount}`,
-              state.meta.lastDiveSummary
-                ? `${state.meta.lastDiveSummary.day}:${state.meta.lastDiveSummary.exitReason}:${state.meta.lastDiveSummary.goldFound}:${state.meta.lastDiveSummary.securedItems.length}`
-                : "",
-              state.meta.lastNightSummary
-                ? `${state.meta.lastNightSummary.day}:${state.meta.lastNightSummary.netProfitGold}:${state.meta.lastNightSummary.dishesServed}`
-                : "",
-              su
-                ? `${su.totalTicks}:${su.menu.map((m) => `${m.recipeId ?? ""}:${m.stockedServings}:${m.autoSupply ? 1 : 0}`).join(";")}`
-                : "",
-              this.boatTab,
-              this.sushiTab,
-              this.hasExistingSave ? 1 : 0,
-              this.recoveryNotice ?? "",
-              packReport.mode,
-              packReport.overriddenKeys,
-              packReport.audioKeys,
-              packReport.hasCachedPack ? 1 : 0,
-              packReport.statusMessage,
-              settings.targetFps,
-              muted ? 1 : 0,
-              activeToastCount,
-              settings.showFpsOverlay ? measuredFps : 0,
-              touchActive ? 1 : 0,
-            ].join("|");
+          ].join(":")
+        : "0";
+      const sushiStructSig = `sushi_service|${touchActive ? 1 : 0}|${pauseSig}`;
+      if (this.mountedLayout !== "sushi_service" || sushiStructSig !== this.mountedStructSig) {
+        this.mountSushiHud(state, su, settings, touchActive, muted);
+        this.mountedLayout = "sushi_service";
+        this.mountedStructSig = sushiStructSig;
+        this.diveRefs = null;
+        this.lastSignature = "";
+      }
+      this.patchSushiHud(state, su, settings, measuredFps, touchActive, muted);
+      return;
+    }
 
-    if (sig === this.lastSignature) return;
+    const sig = [
+      state.phase,
+      state.day,
+      state.timeOfDay,
+      state.weather,
+      state.meta.gold,
+      Object.entries(state.meta.pantry)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(","),
+      Object.entries(state.meta.discoveredSpecies)
+        .map(([k, v]) => `${k}:${v.caughtCount}:${v.bestStar}`)
+        .join(","),
+      `${state.meta.gear.o2TankLevel}:${state.meta.gear.divingSuitLevel}:${state.meta.gear.cargoBoxLevel}:${state.meta.gear.harpoonLevel}:${state.meta.gear.knifeLevel}:${state.meta.gear.salvageDroneLevel}`,
+      `${state.meta.gear.equippedFirearmId ?? ""}:${state.meta.gear.ownedFirearmIds.join(",")}:${Object.entries(state.meta.gear.weaponBlueprints).map(([k, v]) => `${k}=${v}`).join(",")}`,
+      state.meta.recipes.map((r) => `${r.recipeId}:${r.level}`).join(","),
+      state.meta.staff.map((s) => `${s.staffId}:${s.level}:${s.assignment}`).join(","),
+      state.meta.recruitCandidates.join(","),
+      `${state.meta.reputation.rank}:${state.meta.reputation.likes}:${state.meta.reputation.highestDishTaste}:${state.meta.reputation.researchedRecipeCount}`,
+      state.meta.lastDiveSummary
+        ? `${state.meta.lastDiveSummary.day}:${state.meta.lastDiveSummary.exitReason}:${state.meta.lastDiveSummary.goldFound}:${state.meta.lastDiveSummary.securedItems.length}`
+        : "",
+      state.meta.lastNightSummary
+        ? `${state.meta.lastNightSummary.day}:${state.meta.lastNightSummary.netProfitGold}:${state.meta.lastNightSummary.dishesServed}`
+        : "",
+      su
+        ? `${su.totalTicks}:${su.menu.map((m) => `${m.recipeId ?? ""}:${m.stockedServings}:${m.autoSupply ? 1 : 0}`).join(";")}`
+        : "",
+      this.boatTab,
+      this.sushiTab,
+      this.hasExistingSave ? 1 : 0,
+      this.recoveryNotice ?? "",
+      packReport.mode,
+      packReport.overriddenKeys,
+      packReport.audioKeys,
+      packReport.hasCachedPack ? 1 : 0,
+      packReport.statusMessage,
+      settings.targetFps,
+      muted ? 1 : 0,
+      activeToastCount,
+      settings.showFpsOverlay ? measuredFps : 0,
+      touchActive ? 1 : 0,
+    ].join("|");
+
+    if (sig === this.lastSignature && this.mountedLayout === "none") return;
     this.lastSignature = sig;
+    this.mountedLayout = "none";
+    this.mountedStructSig = "";
+    this.diveRefs = null;
+    this.sushiRefs = null;
 
     const fpsHtml = settings.showFpsOverlay ? `<div class="kd-fps">${measuredFps} FPS · 50 Hz sim</div>` : "";
     const toastHtml =
@@ -1263,7 +1391,7 @@ export class HudOverlay {
               ${
                 touchActive
                   ? "Left Stick: Swim · Drag Screen or Fire: Aim &amp; Harpoon · Dash: Boost · Knife: Slash · Tap Top Slots: Switch Gear &amp; Drone"
-                  : "WASD: Swim · Shift: Dash/Dodge · Mouse: Aim · LMB: Fire/Reel · RMB: Aim/Cancel QTE · K/V: Knife · 1/2/3/Q: Gear · F: Drone · R: Reload"
+                  : "WASD: Swim · Shift: Dash/Dodge · Mouse: Aim · LMB: Fire/Reel · RMB: Aim/Cancel QTE · K/V: Knife · 1/2/3/Q: Gear · G: Gadget · F: Drone · R: Reload"
               }
             </div>
           </div>
@@ -1383,11 +1511,41 @@ export class HudOverlay {
                   `;
                 }).join("");
 
+                const equippedCharms = getEquippedCharmIds(state.meta.gear);
+                const charmCards = DIVER_CHARMS.map((charm) => {
+                  const forged = isCharmForged(state.meta.gear, charm.id);
+                  const equipped = isCharmEquipped(state.meta.gear, charm.id);
+                  const canForge = canForgeCharm(state.meta.gold, state.meta.pantry, state.meta.gear, charm.id);
+                  const slotsFull = !equipped && equippedCharms.length >= MAX_EQUIPPED_CHARMS;
+                  const matHtml = !forged ? renderMaterialCostHtml(charm.requiredMaterials, state.meta.pantry, "Req") : "";
+                  return `
+                    <div class="kd-upgrade-card">
+                      <div>
+                        <div class="kd-row">
+                          <span class="kd-upgrade-title"><span class="kd-menu-dot" style="background:${charm.accentHex};"></span>${escapeHtml(charm.name)}</span>
+                          <span class="kd-upgrade-lv">${equipped ? "Equipped" : forged ? "Forged" : "Locked"}</span>
+                        </div>
+                        <div class="kd-upgrade-stat">${escapeHtml(charm.summary)}</div>
+                        ${matHtml}
+                      </div>
+                      <div class="kd-row" style="gap:6px;margin-top:4px;">
+                        ${
+                          forged
+                            ? `<button type="button" class="kd-btn kd-btn-sm ${equipped ? "kd-tab-active" : "kd-btn-accent"}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.toggleCharm(charm.id)}" ${slotsFull ? "disabled" : ""}>${equipped ? "Unequip" : slotsFull ? `${MAX_EQUIPPED_CHARMS}/${MAX_EQUIPPED_CHARMS} Full` : "Equip"}</button>`
+                            : `<button type="button" class="kd-btn kd-btn-sm ${canForge ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.forgeCharm(charm.id)}" ${!canForge ? "disabled" : ""}>Forge · ${charm.costGold}g</button>`
+                        }
+                      </div>
+                    </div>
+                  `;
+                }).join("");
+
                 return `
                   <div class="kd-workshop-scroll">
                     <div class="kd-upgrade-grid">${weaponCards}</div>
                     <div class="kd-prep-heading" style="color:#7dd3fc;margin:10px 0 6px;">Elemental Harpoon Tips</div>
                     <div class="kd-upgrade-grid">${tipCards}</div>
+                    <div class="kd-prep-heading" style="color:#e9d5ff;margin:10px 0 6px;">Boss Trophy Diver Charms (${equippedCharms.length}/${MAX_EQUIPPED_CHARMS} Equipped)</div>
+                    <div class="kd-upgrade-grid">${charmCards}</div>
                   </div>
                 `;
               })()
@@ -1401,9 +1559,10 @@ export class HudOverlay {
               const trophyCount = bossDef ? (state.meta.pantry[bossDef.trophyItemId] ?? 0) : 0;
               const discovered = Boolean(rec || trophyCount > 0 || fillets > 0);
               const zoneLabel = sp.zoneId ? getDepthZoneById(sp.zoneId).shortName : "Blue Hole";
+              const bossCooldown = bossDef ? getBossCooldownDaysRemaining(state.meta.gear, bossDef.id, state.day) : 0;
               const detailText = discovered
                 ? bossDef
-                  ? `Trophies ${trophyCount} (${bossDef.trophyName}) · Cuts ${fillets}`
+                  ? `Trophies ${trophyCount} (${bossDef.trophyName}) · Cuts ${fillets} · ${bossCooldown > 0 ? `Bounty in ${bossCooldown}d` : "Bounty Active"}`
                   : `Caught ${rec ? rec.caughtCount : 0} · Best ${rec ? rec.heaviestKg.toFixed(1) : "0.0"} kg · Pantry ${fillets}`
                 : `${sp.minDepthMeters}–${sp.maxDepthMeters}m ${zoneLabel}${sp.isRare ? " · Rare 3★" : ""}`;
               const sellControlsHtml =
@@ -1476,392 +1635,6 @@ export class HudOverlay {
           </div>
         </div>
         ${toastHtml}
-        ${fpsHtml}
-      `;
-      return;
-    }
-
-    if (state.phase === "dive" && d) {
-      const zoneDef = getDepthZoneById(d.currentZone);
-      const headlampOn = isHeadlampActiveAtDepth(d.depthMeters) || d.isNightDive;
-      const showDamagePulse = damageFlash === 1 || d.diver.action === "hitstun";
-      const releaseItem = pickQuickReleaseBagItem(d.bag);
-      const releaseItemName = releaseItem
-        ? (getSpeciesById(releaseItem.speciesId ?? "")?.name ??
-          getOreSalvageLabel(releaseItem.itemId) ??
-          capitalize(releaseItem.itemId))
-        : "";
-      const releaseHoldPct =
-        d.diver.action === "carving"
-          ? Math.min(100, Math.round((d.diver.actionTicks / TUNING.overweight.quickReleaseHoldTicks) * 100))
-          : 0;
-      const o2Pct = Math.max(0, Math.min(100, (d.diver.oxygen / Math.max(1, d.diver.maxOxygen)) * 100));
-      const o2Cls = d.diver.warningLevel === "urgent" ? "urgent" : d.diver.warningLevel === "low" ? "warn" : "";
-      const wtPct = Math.max(0, Math.min(100, (d.diver.weightKg / Math.max(1, d.diver.overweightLimitKg)) * 100));
-      const wtCls = d.diver.overweightTier === 2 ? "urgent" : d.diver.overweightTier === 1 ? "warn" : "";
-      const pressureCls =
-        d.diver.pressureTier === "limit"
-          ? "limit"
-          : d.diver.pressureTier === "danger"
-            ? "danger"
-            : d.diver.pressureTier === "warning"
-              ? "warn"
-              : "safe";
-      const pressureTag =
-        d.diver.pressureTier === "safe"
-          ? ""
-          : `<span class="kd-dc-flag ${pressureCls}">${d.diver.pressureTier === "limit" ? "CRUSH" : d.diver.pressureTier.toUpperCase()}</span>`;
-      const firearmName = d.primaryFirearm ? getFirearmById(d.primaryFirearm.weaponId).shortName : "Rifle";
-      const firearmLabel = d.primaryFirearm
-        ? d.primaryFirearm.reloadTicks > 0
-          ? "RELOAD"
-          : `${d.primaryFirearm.ammoInMag}/${d.primaryFirearm.reserveAmmo}`
-        : "—";
-      const dialRadius = 38;
-      const dialCirc = 2 * Math.PI * dialRadius;
-      const dialOffset = dialCirc * (1 - o2Pct / 100);
-      const dialStateCls = showDamagePulse ? "urgent" : o2Cls || (pressureCls === "limit" ? "urgent" : pressureCls === "danger" ? "warn" : "");
-
-      const bossBannerHtml = activeBoss
-        ? (() => {
-            const bossPct = Math.max(0, Math.min(100, (activeBoss.hp / Math.max(1, activeBoss.maxHp)) * 100));
-            const phaseRoman = activeBoss.phase === 3 ? "III" : activeBoss.phase === 2 ? "II" : "I";
-            const statusTag =
-              activeBoss.aiState === "telegraph"
-                ? `<span class="kd-boss-tag alert">⚠ ${escapeHtml(activeBoss.attackLabel)}</span>`
-                : activeBoss.isVulnerable
-                  ? `<span class="kd-boss-tag vuln">EXPOSED · CRIT!</span>`
-                  : activeBoss.isArmoredFront
-                    ? `<span class="kd-boss-tag armor">SHELL ARMORED</span>`
-                    : "";
-            return `
-              <div class="kd-hud-tc">
-                <div class="kd-boss-hud">
-                  <div class="kd-boss-head">
-                    <div>
-                      <span class="kd-boss-name">${escapeHtml(activeBoss.name.toUpperCase())}</span>
-                      <span class="kd-boss-title">${escapeHtml(activeBoss.title)}</span>
-                    </div>
-                    <div class="kd-boss-badges">
-                      ${statusTag}
-                      <span class="kd-boss-phase">PHASE ${phaseRoman}</span>
-                    </div>
-                  </div>
-                  <div class="kd-boss-track">
-                    <div class="kd-boss-fill" style="width:${bossPct.toFixed(1)}%;"></div>
-                    <span class="kd-boss-tick" style="left:33%;"></span>
-                    <span class="kd-boss-tick" style="left:66%;"></span>
-                  </div>
-                  <div class="kd-boss-foot">
-                    <span>${escapeHtml(activeBoss.weakPointHint)}</span>
-                    <span class="kd-num">${activeBoss.hp} / ${activeBoss.maxHp} HP</span>
-                  </div>
-                </div>
-              </div>
-            `;
-          })()
-        : "";
-
-      const renderInteractivePrompt = (desktopText: string, touchText: string, holdPct = 0): string => {
-        if (touchActive) {
-          const fillStyle = holdPct > 0 ? ` style="--hold-pct:${holdPct}%;"` : "";
-          return `<button type="button" class="kd-prompt-pill kd-prompt-interactive${holdPct > 0 ? " is-holding" : ""}" data-touch-prompt-act${fillStyle}>${touchText}</button>`;
-        }
-        return `<div class="kd-prompt-pill">${desktopText}</div>`;
-      };
-
-      const surfaceHoldPct = Math.max(
-        0,
-        Math.min(100, Math.round((d.diver.surfaceHoldSec / Math.max(0.1, TUNING.world.surfaceReturnHoldSec)) * 100)),
-      );
-      const nearPodObj = d.escapePods.find(
-        (p) => Math.hypot(d.diver.x - p.x, d.diver.y - p.y) <= TUNING.world.escapePodInteractRadius,
-      );
-      const podHoldPct = nearPodObj
-        ? Math.max(0, Math.min(100, Math.round((nearPodObj.holdProgressSec / Math.max(0.1, TUNING.world.escapePodHoldSec)) * 100)))
-        : 0;
-
-      let bottomHtml = "";
-      if (d.harpoon.phase === "struggle" && d.harpoon.struggle) {
-        const q = d.harpoon.struggle;
-        const pct = Math.max(0, Math.min(100, (q.gauge / q.maxGauge) * 100));
-        const instruction = touchActive
-          ? q.kind === "tap"
-            ? "TAP TO REEL IN!"
-            : q.kind === "alternate_lr"
-              ? `PULL ${q.expectedSide === -1 ? "◄ LEFT" : "RIGHT ►"}!`
-              : "TAP IN GREEN ZONE!"
-          : q.kind === "tap"
-            ? "TAP SPACE / CLICK TO REEL!"
-            : q.kind === "alternate_lr"
-              ? `PULL ${q.expectedSide === -1 ? "◄ A / LEFT" : "D / RIGHT ►"}!`
-              : "HIT SPACE / CLICK IN GREEN!";
-        const timingHtml =
-          q.kind === "timing_bar"
-            ? `<div class="kd-timing-track"><div class="kd-timing-sweet"></div><div class="kd-timing-needle" style="left:${Math.round(q.pointerPos * 100)}%;"></div></div>`
-            : "";
-        const touchQteControls = touchActive
-          ? q.kind === "alternate_lr"
-            ? `<div class="kd-qte-touch-row">
-                <button type="button" class="kd-btn kd-qte-touch-btn ${q.expectedSide === -1 ? "kd-btn-primary" : ""}" data-touch-qte="left">◄ PULL LEFT</button>
-                <button type="button" class="kd-btn kd-qte-touch-btn ${q.expectedSide === 1 ? "kd-btn-primary" : ""}" data-touch-qte="right">PULL RIGHT ►</button>
-              </div>`
-            : `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>${q.kind === "timing_bar" ? "TAP — STRIKE GREEN" : "TAP — REEL"}</button>`
-          : "";
-        bottomHtml = `
-          <div class="kd-qte-card"${touchActive && q.kind !== "alternate_lr" ? " data-touch-prompt-act" : ""}>
-            <div class="kd-qte-title">${instruction}</div>
-            ${timingHtml}
-            <div class="kd-bar-track kd-dive-bar"><div class="kd-bar-fill kd-bar-wt" style="width:${pct.toFixed(1)}%;"></div></div>
-            ${touchQteControls}
-          </div>
-        `;
-      } else {
-        const apexLock = d.creatures.find(
-          (c) =>
-            c.aiState === "telegraph" &&
-            (c.behavior === "boss" ||
-              c.speciesId === "crimson_saw_shark" ||
-              c.speciesId === "thresher_shark" ||
-              c.speciesId === "abyssal_ridge_shark"),
-        );
-        const nearCarve = d.creatures.find((c) => c.aiState === "carvable" && Math.hypot(d.diver.x - c.x, d.diver.y - c.y) <= TUNING.world.carveInteractRadius + c.radius);
-        if (d.diver.pressureTier === "danger" || d.diver.pressureTier === "limit") {
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ ${d.diver.pressureTier === "limit" ? "CRUSHING DEPTH PRESSURE" : "HIGH DEPTH PRESSURE"} — ASCEND ABOVE ${d.diver.safeDepthMeters}m!</div>`;
-        }
-        if (activeBoss?.isSuctionActive) {
-          bottomHtml += nearAnchor
-            ? renderInteractivePrompt(
-                "HOLD [SPACE] — GRIP IRON ANCHOR TO RESIST SUCTION!",
-                "HOLD — Grip Iron Anchor",
-              )
-            : `<div class="kd-prompt-pill kd-prompt-danger">${
-                touchActive
-                  ? "⚠ VORTEX SUCTION — Swim to Iron Anchor &amp; Hold!"
-                  : "⚠ VORTEX SUCTION — SWIM TO IRON ANCHOR &amp; HOLD [SPACE]!"
-              }</div>`;
-        } else if (apexLock) {
-          const threatName = (getSpeciesById(apexLock.speciesId)?.name ?? "PREDATOR").toUpperCase();
-          const atkText = activeBoss && activeBoss.id === apexLock.id ? ` ${activeBoss.attackLabel}` : " CHARGING";
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ ${escapeHtml(threatName)}${escapeHtml(atkText)} — ${touchActive ? "TAP DASH CLEAR!" : "DASH CLEAR!"}</div>`;
-        }
-        if (nearPulley) {
-          bottomHtml += renderInteractivePrompt(
-            "PRESS [SPACE] — Drop Wrecking Ball on Mantis Shrimp!",
-            "TAP — Drop Wrecking Ball",
-          );
-        } else if (activeBoss?.pulley?.ready && activeBoss.aiState !== "stunned") {
-          bottomHtml += `<div class="kd-station-hint">Shoot or pull the overhead brass pulley latch to smash &amp; stun Mantis Shrimp</div>`;
-        }
-        if (releaseHoldPct > 0 && releaseItem) {
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">Releasing ${escapeHtml(releaseItemName)} (${(releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1)} kg)… ${releaseHoldPct}%</div>`;
-        }
-        if (nearCarve) {
-          const carveName = escapeHtml(getSpeciesById(nearCarve.speciesId)?.name ?? "Apex");
-          bottomHtml += renderInteractivePrompt(
-            `PRESS SPACE OR K/V — Carve ${carveName} Cut (${nearCarve.carvesRemaining})`,
-            `TAP — Carve ${carveName} (${nearCarve.carvesRemaining})`,
-          );
-        } else if (nearPodObj) {
-          bottomHtml += renderInteractivePrompt(
-            "HOLD SPACE — Launch Escape Pod",
-            podHoldPct > 0 ? `HOLD — Launching Pod (${podHoldPct}%)` : "HOLD — Launch Escape Pod",
-            podHoldPct,
-          );
-        } else if (d.depthMeters <= TUNING.world.surfaceExtractDepthMeters) {
-          bottomHtml += renderInteractivePrompt(
-            "HOLD SPACE — Return to Boat",
-            surfaceHoldPct > 0 ? `HOLD — Returning to Boat (${surfaceHoldPct}%)` : "HOLD — Return to Boat",
-            surfaceHoldPct,
-          );
-        }
-      }
-
-      const rescueModalHtml =
-        d.exitReason === "oxygen_depleted"
-          ? (() => {
-              const droneSafeCount = d.bag.filter(
-                (item) => item.droneExtracted && !(item.kind === "material" && item.itemId === "gold_coins"),
-              ).length;
-              const rescueChoices = d.bag.filter(
-                (item) => !item.droneExtracted && !(item.kind === "material" && item.itemId === "gold_coins"),
-              );
-              const rows = rescueChoices
-                .map((item) => {
-                  const trophy = item.kind === "relic" ? getBossTrophyDefinition(item.itemId) : undefined;
-                  const oreLabel = item.kind === "material" ? getOreSalvageLabel(item.itemId) : undefined;
-                  const name = trophy
-                    ? `★ Trophy: ${trophy.trophyName}`
-                    : oreLabel
-                      ? oreLabel
-                      : item.speciesId
-                        ? (getSpeciesById(item.speciesId)?.name ?? capitalize(item.speciesId))
-                        : capitalize(item.itemId);
-                  const spec = item.speciesId ? getSpeciesById(item.speciesId) : undefined;
-                  const rescueFillets = item.speciesId
-                    ? item.kind === "fillet"
-                      ? item.quantity
-                      : (spec ? spec.filletYield[item.starRank] : item.starRank) * item.quantity
-                    : 0;
-                  const valLabel = trophy
-                    ? "Trophy Relic"
-                    : item.kind === "material" || item.kind === "relic"
-                      ? `×${item.quantity} material`
-                      : `${formatStars(item.starRank)} · ${rescueFillets}f → Pantry`;
-                  return `
-                    <button type="button" class="kd-catch-row kd-rescue-row ${item.keptOnRescue ? "pinned" : ""}" data-action="pick_rescue_item" data-uid="${item.uid}">
-                      <span><strong>${escapeHtml(name)}</strong> · ${(item.unitWeightKg * item.quantity).toFixed(1)} kg</span>
-                      <span style="color:#fde047;font-weight:800;">${valLabel} · SAVE</span>
-                    </button>
-                  `;
-                })
-                .join("");
-              return `
-                <div class="kd-center kd-modal-backdrop kd-rescue-backdrop">
-                  <div class="kd-panel kd-summary-card" style="border-color:rgba(251,113,133,0.8);">
-                    <div class="kd-kicker" style="color:#fda4af;">Emergency Rescue · O₂ Depleted</div>
-                    <h2 style="margin:0 0 6px;color:#ffe4e6;">Choose 1 Item to Salvage</h2>
-                    <div class="kd-notice" style="margin-bottom:8px;">You can only cling to a single catch during emergency extraction. Remaining carried items will be lost.${droneSafeCount > 0 ? ` (${droneSafeCount} drone-lifted item${droneSafeCount === 1 ? " is" : "s are"} already safe on the boat!)` : ""}</div>
-                    <div class="kd-catch-rows">${rows}</div>
-                    <div class="kd-row">
-                      <span style="font-size:12px;color:#cbd5e1;">${touchActive ? "Tap any item above to keep it" : "Click any item above to keep it"}</span>
-                      <button type="button" class="kd-btn kd-btn-sm kd-btn-primary" data-action="ack_summary">Auto-Keep Best Item</button>
-                    </div>
-                  </div>
-                </div>
-              `;
-            })()
-          : "";
-      const pauseHtml = state.paused && !rescueModalHtml ? this.renderPauseModal("Dive Paused", "Resume Dive", settings) : "";
-      const damageVignetteHtml = showDamagePulse ? `<div class="kd-damage-vignette"></div>` : "";
-      const releaseWt = releaseItem ? (releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1) : "0.0";
-      const quickReleaseLabel = touchActive
-        ? `TAP — Drop Heavy Catch (−${releaseWt} kg)`
-        : `[X] Drop ${escapeHtml(releaseItemName)} (−${releaseWt} kg)`;
-      const quickReleaseDesktopHtml =
-        d.diver.overweightTier > 0 && releaseItem
-          ? `<button type="button" class="kd-btn kd-btn-sm kd-drop-btn kd-drop-btn-desktop" data-action="drop_bag_item" data-uid="${releaseItem.uid}">${quickReleaseLabel}</button>`
-          : "";
-      const quickReleaseMobileHtml =
-        d.diver.overweightTier > 0 && releaseItem
-          ? `<button type="button" class="kd-btn kd-btn-sm kd-drop-btn kd-drop-btn-mobile" data-action="drop_bag_item" data-uid="${releaseItem.uid}">${quickReleaseLabel}</button>`
-          : "";
-      const keyBadge = (label: string): string => (touchActive ? "" : `<span class="kd-dc-key">${label}</span>`);
-      const scooterSlotHtml = scooterInfo?.active
-        ? `
-          <button type="button" class="kd-dc-slot utility-active" data-slot-select="scooter" aria-label="Sea Scooter ${Math.ceil(scooterInfo.ratio * 100)} percent">
-            ${keyBadge("SHIFT")}
-            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" fill="currentColor" />
-            </svg>
-            <span class="kd-dc-slot-name">Scooter</span>
-            <span class="kd-dc-slot-meta kd-num">${Math.ceil(scooterInfo.ratio * 100)}%</span>
-          </button>
-        `
-        : "";
-      const droneSlotHtml = `
-          <button type="button" class="kd-dc-slot ${d.droneExtractionsRemaining <= 0 ? "depleted" : ""}" data-slot-select="drone" aria-label="Salvage Drone ${d.droneExtractionsRemaining} remaining">
-            ${keyBadge("F")}
-            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="2" />
-              <path d="M4 8h5M15 8h5M6.5 8l2 3M17.5 8l-2 3M12 16.2V20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-            </svg>
-            <span class="kd-dc-slot-name">Drone</span>
-            <span class="kd-dc-slot-meta kd-num">×${d.droneExtractionsRemaining}</span>
-          </button>
-        `;
-      const itemSlotHtml = `${scooterSlotHtml}${droneSlotHtml}`;
-
-      const firearmKeyLabel = d.primaryFirearm && d.primaryFirearm.ammoInMag === 0 && d.primaryFirearm.reserveAmmo > 0 ? "R" : "2";
-      const diveToastHtml = this.toasts.length
-        ? `<div class="kd-toast-stack kd-toast-dive">${this.toasts.map((t) => `<div class="kd-toast">${escapeHtml(t.text)}</div>`).join("")}</div>`
-        : "";
-
-      this.layerEl.innerHTML = `
-        ${damageVignetteHtml}
-        ${bossBannerHtml}
-
-        <div class="kd-dive-bl">
-          ${quickReleaseDesktopHtml}
-          <div class="kd-dc-cluster ${dialStateCls}" style="--zone-accent:${zoneDef.accentHex};">
-            <div class="kd-dc-dial ${dialStateCls}" aria-label="Oxygen ${Math.ceil(d.diver.oxygen)} of ${d.diver.maxOxygen}">
-              <svg class="kd-dc-svg" viewBox="0 0 92 92" aria-hidden="true">
-                <circle class="kd-dc-ticks" cx="46" cy="46" r="42" />
-                <circle class="kd-dc-track" cx="46" cy="46" r="${dialRadius}" />
-                <circle
-                  class="kd-dc-ring ${o2Cls}"
-                  cx="46"
-                  cy="46"
-                  r="${dialRadius}"
-                  stroke-dasharray="${dialCirc.toFixed(2)}"
-                  stroke-dashoffset="${dialOffset.toFixed(2)}"
-                />
-              </svg>
-              <div class="kd-dc-dial-readout">
-                <span class="kd-dc-o2-tag">O₂</span>
-                <span class="kd-dc-o2-val kd-num">${Math.ceil(d.diver.oxygen)}</span>
-                <span class="kd-dc-o2-max kd-num">/${d.diver.maxOxygen}</span>
-              </div>
-            </div>
-
-            <div class="kd-dc-readouts">
-              <div class="kd-dc-depth-line">
-                <span class="kd-dc-depth kd-num">${d.depthMeters.toFixed(1)}<small>m</small></span>
-                ${pressureTag}
-                ${headlampOn ? `<span class="kd-dc-lamp" title="Headlamp Active">◉</span>` : ""}
-              </div>
-              <div class="kd-dc-zone ${zoneBannerFlash ? "flash" : ""}">
-                <span class="kd-dc-zone-dot"></span>
-                <span>${d.isNightDive ? "Night · " : ""}${escapeHtml(zoneDef.shortName)}</span>
-              </div>
-              <div class="kd-dc-weight ${wtCls}">
-                <div class="kd-dc-weight-row">
-                  <span>WT</span>
-                  <span class="kd-num">${d.diver.weightKg.toFixed(1)} / ${d.diver.cargoCapacityKg.toFixed(1)} kg</span>
-                </div>
-                <div class="kd-dc-wt-track">
-                  <div class="kd-bar-fill kd-bar-wt ${wtCls}" style="width:${wtPct.toFixed(1)}%;"></div>
-                </div>
-              </div>
-            </div>
-            <button type="button" class="kd-dc-pause" data-action="resume" aria-label="Pause Dive" title="Pause">❚❚</button>
-          </div>
-        </div>
-
-        <div class="kd-dive-br">
-          <div class="kd-dc-slots">
-            <button type="button" class="kd-dc-slot ${d.activeSlot === "harpoon" ? "active" : ""}" data-slot-select="harpoon" aria-pressed="${d.activeSlot === "harpoon"}">
-              ${keyBadge("1")}
-              <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M3 19L19 5M19 5l-5.5.8M19 5l-.8 5.5M14.5 9.5l-2-2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
-              </svg>
-              <span class="kd-dc-slot-name">Harpoon</span>
-              <span class="kd-dc-slot-meta kd-num">${d.harpoon.tip.toUpperCase()}</span>
-            </button>
-            <button type="button" class="kd-dc-slot ${d.activeSlot === "firearm" ? "active" : ""}" data-slot-select="firearm" aria-pressed="${d.activeSlot === "firearm"}">
-              ${keyBadge(firearmKeyLabel)}
-              <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M3 11h14l4-1.5v3L17 14h-4l-1.5 5H8.5l1.2-5H6l-3 2v-5z" fill="currentColor" />
-              </svg>
-              <span class="kd-dc-slot-name">${escapeHtml(firearmName)}</span>
-              <span class="kd-dc-slot-meta kd-num">${firearmLabel}</span>
-            </button>
-            <button type="button" class="kd-dc-slot ${d.activeSlot === "knife" ? "active" : ""}" data-slot-select="knife" aria-pressed="${d.activeSlot === "knife"}">
-              ${keyBadge("3/K")}
-              <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M4 20l5-5m0 0l9-10c1 3.2.2 6.8-2.4 9.2L11 16.8 9 15z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="currentColor" fill-opacity="0.28" />
-              </svg>
-              <span class="kd-dc-slot-name">Knife</span>
-              <span class="kd-dc-slot-meta kd-num">${d.knifeCooldownTicks > 0 ? "WAIT" : "MELEE"}</span>
-            </button>
-            ${itemSlotHtml}
-          </div>
-        </div>
-
-        <div class="kd-hud-bc kd-hud-bc-dive">${quickReleaseMobileHtml}${bottomHtml}</div>
-        ${diveToastHtml}
-        ${rescueModalHtml}
-        ${pauseHtml}
         ${fpsHtml}
       `;
       return;
@@ -2190,209 +1963,6 @@ export class HudOverlay {
       return;
     }
 
-    // Night Sushi Bar — Live active service HUD
-    if (state.phase === "sushi_service" && su) {
-      const clockPct = Math.max(0, Math.min(100, (su.remainingTicks / Math.max(1, su.totalTicks)) * 100));
-      const wasabiPct = Math.max(0, Math.min(100, (su.wasabiCharges / Math.max(1, su.maxWasabiCharges)) * 100));
-      const wasabiCls = su.wasabiCharges <= 0 ? "urgent" : su.wasabiLowWarning ? "warn" : "";
-      const stamPct = Math.max(0, Math.min(100, (su.server.stamina / Math.max(1, su.server.maxStamina)) * 100));
-      const stamCls = su.server.moveMode === "exhausted" ? "urgent" : stamPct < 30 ? "warn" : "";
-      const combo = computeServiceCombo(su);
-      const waitingTea = su.customers.filter((c) => c.state === "waiting_drink").length;
-      const trayText =
-        su.server.tray.length > 0
-          ? su.server.tray
-              .map((item) =>
-                item.kind === "drink"
-                  ? (DRINK_CATALOG[item.recipeOrDrinkId as "green_tea" | "draft_beer"]?.name ?? capitalize(item.recipeOrDrinkId))
-                  : (getRecipeById(item.recipeOrDrinkId)?.shortName ?? item.recipeOrDrinkId),
-              )
-              .join(" + ")
-          : "Empty";
-
-      let bottomHtml = "";
-      let nextActCaption = "SERVE";
-      if (su.activeQte?.kind === "pour_drink") {
-        const isBeer = su.activeQte.drink === "draft_beer";
-        nextActCaption = isBeer ? "HOLD TAP" : "HOLD POUR";
-        const fillPct = Math.max(0, Math.min(100, su.activeQte.fillRatio * 100));
-        const foamPct = Math.max(0, Math.min(100 - fillPct, su.activeQte.foamRatio * 100));
-        const totalRatio = su.activeQte.fillRatio + su.activeQte.foamRatio;
-        const foamOver = isBeer && (totalRatio > 1.0 || su.activeQte.foamRatio > TUNING.sushi.beerFoamOverLimit);
-        const inSweet = isBeer
-          ? !foamOver &&
-            su.activeQte.fillRatio >= TUNING.sushi.beerSweetFillMin &&
-            su.activeQte.fillRatio <= TUNING.sushi.beerSweetFillMax &&
-            su.activeQte.foamRatio >= TUNING.sushi.beerSweetFoamMin &&
-            su.activeQte.foamRatio <= TUNING.sushi.beerSweetFoamMax &&
-            totalRatio >= 0.76 &&
-            totalRatio <= 0.98
-          : su.activeQte.fillRatio >= TUNING.sushi.pourSweetMin && su.activeQte.fillRatio <= TUNING.sushi.pourSweetMax;
-        const pourBarHtml = isBeer
-          ? `<div class="kd-pour-track" data-qte-drink="draft_beer">
-               <div class="kd-pour-good" style="left:58%;width:40%;"></div>
-               <div class="kd-pour-sweet" style="left:76%;width:22%;"></div>
-               <div class="kd-pour-fill ${inSweet ? "sweet" : ""}" style="width:${fillPct.toFixed(1)}%;background:${foamOver ? "#ef4444" : "#f59e0b"};"></div>
-               <div class="kd-pour-foam" style="position:absolute;top:0;bottom:0;left:${fillPct.toFixed(1)}%;width:${foamPct.toFixed(1)}%;background:${foamOver ? "#fda4af" : "#fefce8"};opacity:0.95;border-radius:0 4px 4px 0;"></div>
-             </div>`
-          : `<div class="kd-pour-track" data-qte-drink="green_tea">
-               <div class="kd-pour-good"></div>
-               <div class="kd-pour-sweet"></div>
-               <div class="kd-pour-fill ${inSweet ? "sweet" : ""}" style="width:${fillPct.toFixed(1)}%;"></div>
-             </div>`;
-        bottomHtml = `
-          <div class="kd-qte-card kd-qte-warm kd-qte-wide"${touchActive ? " data-touch-prompt-act" : ""}>
-            <div class="kd-qte-title">${
-              isBeer
-                ? `🍺 DRAFT BEER POUR · ${Math.round(fillPct)}% + ${Math.round(su.activeQte.foamRatio * 100)}% Foam${foamOver ? " · ⚠ FOAM OVER!" : ""}`
-                : `🍵 GREEN TEA POUR · ${Math.round(fillPct)}%`
-            }</div>
-            ${pourBarHtml}
-            <div style="font-size:11px;color:#fef3c7;margin-top:5px;">
-              ${
-                su.activeQte.released
-                  ? isBeer
-                    ? "Settling golden head onto tray…"
-                    : "Placing hot cup onto tray…"
-                  : isBeer
-                    ? touchActive
-                      ? "HOLD TO POUR DRAFT BEER — RELEASE FOR 62%–78% LIQUID + CREAMY HEAD (NO FOAM-OVER)!"
-                      : "HOLD SPACE / CLICK / S TO POUR BEER — RELEASE BEFORE FOAM-OVER (76%–98% TOTAL)!"
-                    : touchActive
-                      ? "HOLD BELOW OR SERVE TO POUR — RELEASE IN GREEN (72%–88%)!"
-                      : "HOLD SPACE / CLICK / S TO POUR — RELEASE IN GREEN (72%–88%)!"
-              }
-            </div>
-            ${touchActive && !su.activeQte.released ? `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>HOLD — Pour ${isBeer ? "Draft Beer" : "Tea"}</button>` : ""}
-          </div>
-        `;
-      } else if (su.activeQte?.kind === "grate_wasabi") {
-        nextActCaption = "GRATE";
-        const pct = Math.max(0, Math.min(100, su.activeQte.progress * 100));
-        const expDir = su.activeQte.expectedDir ?? 1;
-        const streak = su.activeQte.rhythmStreak ?? 0;
-        bottomHtml = `
-          <div class="kd-qte-card kd-qte-warm kd-qte-wide" data-qte-wasabi="active">
-            <div class="kd-qte-title">🌿 WASABI GRATER · ${su.wasabiCharges}% / ${su.maxWasabiCharges}%${streak >= 2 ? ` · 🔥 RHYTHM ×${streak}` : ""}</div>
-            <div class="kd-bar-track" style="height:14px;">
-              <div class="kd-bar-fill kd-bar-wasabi" style="width:${pct.toFixed(1)}%;"></div>
-            </div>
-            <div style="font-size:12px;color:#dcfce7;margin-top:6px;font-weight:700;">
-              ${
-                su.activeQte.completed
-                  ? "Fresh mound ready!"
-                  : touchActive
-                    ? `ALTERNATE STROKES: TAP ${expDir === 1 ? "▲ UP" : "▼ DOWN"}!`
-                    : `ALTERNATE W / S (OR ↑ / ↓) — NEXT STROKE: ${expDir === 1 ? "▲ W / UP" : "▼ S / DOWN"}`
-              }
-            </div>
-            ${
-              touchActive && !su.activeQte.completed
-                ? `<div class="kd-qte-touch-row">
-                     <button type="button" class="kd-btn kd-qte-touch-btn ${expDir === 1 ? "kd-btn-primary" : ""}" data-touch-grate="up">▲ GRATE UP</button>
-                     <button type="button" class="kd-btn kd-qte-touch-btn ${expDir === -1 ? "kd-btn-primary" : ""}" data-touch-grate="down">▼ GRATE DOWN</button>
-                   </div>`
-                : ""
-            }
-          </div>
-        `;
-      } else {
-        const prompt = describeSushiContextPrompt(su);
-        if (su.wasabiCharges <= 0) {
-          bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ WASABI EMPTY — HEAD FAR LEFT TO GRATE!</div>`;
-        }
-        if (prompt) {
-          if (prompt.kind === "hint") {
-            bottomHtml += `<div class="kd-station-hint">${escapeHtml(prompt.label)}</div>`;
-          } else if (touchActive) {
-            const mapped = formatTouchSushiPrompt(prompt.kind, prompt.label);
-            nextActCaption = mapped.actCaption;
-            bottomHtml += `<button type="button" class="kd-prompt-pill kd-prompt-warm kd-prompt-interactive" data-touch-prompt-act>${escapeHtml(mapped.label)}</button>`;
-          } else {
-            bottomHtml += `<div class="kd-prompt-pill kd-prompt-warm">${escapeHtml(prompt.label)}</div>`;
-          }
-        } else {
-          const staffNote =
-            su.hallStaff.length + su.kitchenStaff.length > 0
-              ? ` · Staff H${su.hallStaff.length}/K${su.kitchenStaff.length}`
-              : "";
-          bottomHtml += `<div class="kd-station-hint">${
-            touchActive
-              ? `Wasabi (Left) · Pass (${su.passPlates.length} ready) · Drinks (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote}`
-              : `Wasabi [Left] · Pass (${su.passPlates.length} ready) · Drinks (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote} · Bus [Space]`
-          }</div>`;
-        }
-      }
-      if (this.touchActBtnEl && nextActCaption !== this.lastTouchActCaption) {
-        this.lastTouchActCaption = nextActCaption;
-        this.touchActBtnEl.textContent = nextActCaption;
-      }
-
-      const pauseHtml = state.paused ? this.renderPauseModal("Service Paused", "Resume Service", settings) : "";
-
-      this.layerEl.innerHTML = `
-        <div class="kd-hud-tl kd-sushi-tl">
-          <div class="kd-meter-box kd-meter-warm ${su.lastSpurtActive ? "urgent" : ""}">
-            <div class="kd-meter-head">
-              <span style="color:#fef08a;">${su.lastSpurtActive ? "🔥 LAST SPURT" : `NIGHT ${state.day} SERVICE`}</span>
-              <span>${formatClock(su.remainingTicks)}</span>
-            </div>
-            <div class="kd-bar-track">
-              <div class="kd-bar-fill ${su.lastSpurtActive ? "kd-bar-o2 urgent" : "kd-bar-clock"}" style="width:${clockPct.toFixed(1)}%;"></div>
-            </div>
-            <div class="kd-mini-meters">
-              <div>
-                <div class="kd-mini-head"><span>WASABI</span><span>${su.wasabiCharges}%</span></div>
-                <div class="kd-bar-track" style="height:8px;">
-                  <div class="kd-bar-fill kd-bar-wasabi ${wasabiCls}" style="width:${wasabiPct.toFixed(1)}%;"></div>
-                </div>
-              </div>
-              <div>
-                <div class="kd-mini-head"><span>${su.server.moveMode === "exhausted" ? "TIRED" : "STAMINA"}</span><span>${Math.round(su.server.stamina)}%</span></div>
-                <div class="kd-bar-track" style="height:8px;">
-                  <div class="kd-bar-fill kd-bar-o2 ${stamCls}" style="width:${stamPct.toFixed(1)}%;"></div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="kd-hud-tr kd-sushi-tr">
-          <div class="kd-meter-box kd-meter-warm">
-            <div class="kd-meter-head">
-              <span style="color:#fde047;">REGISTER · ${su.revenueGold + su.tipsGold}g</span>
-              <span class="kd-combo-pill">×${combo.multiplier.toFixed(1)}</span>
-            </div>
-            <div class="kd-row kd-sushi-meta-row" style="font-size:11px;color:#fef3c7;">
-              <span>Sales ${su.revenueGold}g</span>
-              <span style="color:#86efac;">Tips +${su.tipsGold}g</span>
-              <span>Dishes ${su.dishesServed}</span>
-            </div>
-            <div class="kd-row kd-sushi-meta-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
-              <span>Drinks ${su.drinksServed}${su.perfectPours > 0 ? ` (${su.perfectPours}★)` : ""}</span>
-              <span class="kd-tray-label">Tray: ${escapeHtml(trayText)}</span>
-            </div>
-          </div>
-          <div class="kd-chip-group kd-sushi-util-btns">
-            ${
-              touchActive
-                ? `<button type="button" class="kd-btn kd-btn-sm" data-action="toggle_mute" title="Toggle Audio">${muted ? "Muted" : "Sound"}</button>
-                   <button type="button" class="kd-btn kd-btn-sm" data-action="ack_summary">Close</button>`
-                : `${muteBtnHtml}
-                   <button type="button" class="kd-btn kd-btn-sm" data-action="ack_summary">Close Early</button>`
-            }
-            <button type="button" class="kd-btn kd-btn-sm kd-mobile-pause-btn" data-action="resume" aria-label="Pause Service">❚❚</button>
-          </div>
-        </div>
-
-        <div class="kd-hud-bc kd-hud-bc-sushi">${bottomHtml}</div>
-        ${toastHtml}
-        ${pauseHtml}
-        ${fpsHtml}
-      `;
-      return;
-    }
-
     // End-of-Night Payout Ledger (`night_summary`)
     if (state.phase === "night_summary") {
       const sum = state.meta.lastNightSummary;
@@ -2440,6 +2010,1089 @@ export class HudOverlay {
       </div>
       ${fpsHtml}
     `;
+  }
+
+  private mountDiveHud(
+    state: SimState,
+    d: NonNullable<SimState["dive"]>,
+    settings: RenderSettings,
+    touchActive: boolean,
+  ): void {
+    const dialRadius = 38;
+    const dialCirc = 2 * Math.PI * dialRadius;
+    const rescueModalHtml =
+      d.exitReason === "oxygen_depleted"
+        ? (() => {
+            const droneSafeCount = d.bag.filter(
+              (item) => item.droneExtracted && !(item.kind === "material" && item.itemId === "gold_coins"),
+            ).length;
+            const rescueChoices = d.bag.filter(
+              (item) => !item.droneExtracted && !(item.kind === "material" && item.itemId === "gold_coins"),
+            );
+            const rows = rescueChoices
+              .map((item) => {
+                const trophy = item.kind === "relic" ? getBossTrophyDefinition(item.itemId) : undefined;
+                const oreLabel = item.kind === "material" ? getOreSalvageLabel(item.itemId) : undefined;
+                const name = trophy
+                  ? `★ Trophy: ${trophy.trophyName}`
+                  : oreLabel
+                    ? oreLabel
+                    : item.speciesId
+                      ? (getSpeciesById(item.speciesId)?.name ?? capitalize(item.speciesId))
+                      : capitalize(item.itemId);
+                const spec = item.speciesId ? getSpeciesById(item.speciesId) : undefined;
+                const rescueFillets = item.speciesId
+                  ? item.kind === "fillet"
+                    ? item.quantity
+                    : (spec ? spec.filletYield[item.starRank] : item.starRank) * item.quantity
+                  : 0;
+                const valLabel = trophy
+                  ? "Trophy Relic"
+                  : item.kind === "material" || item.kind === "relic"
+                    ? `×${item.quantity} material`
+                    : `${formatStars(item.starRank)} · ${rescueFillets}f → Pantry`;
+                return `
+                  <button type="button" class="kd-catch-row kd-rescue-row ${item.keptOnRescue ? "pinned" : ""}" data-action="pick_rescue_item" data-uid="${item.uid}">
+                    <span><strong>${escapeHtml(name)}</strong> · ${(item.unitWeightKg * item.quantity).toFixed(1)} kg</span>
+                    <span style="color:#fde047;font-weight:800;">${valLabel} · SAVE</span>
+                  </button>
+                `;
+              })
+              .join("");
+            return `
+              <div class="kd-center kd-modal-backdrop kd-rescue-backdrop">
+                <div class="kd-panel kd-summary-card" style="border-color:rgba(251,113,133,0.8);">
+                  <div class="kd-kicker" style="color:#fda4af;">Emergency Rescue · O₂ Depleted</div>
+                  <h2 style="margin:0 0 6px;color:#ffe4e6;">Choose 1 Item to Salvage</h2>
+                  <div class="kd-notice" style="margin-bottom:8px;">You can only cling to a single catch during emergency extraction. Remaining carried items will be lost.${droneSafeCount > 0 ? ` (${droneSafeCount} drone-lifted item${droneSafeCount === 1 ? " is" : "s are"} already safe on the boat!)` : ""}</div>
+                  <div class="kd-catch-rows">${rows}</div>
+                  <div class="kd-row">
+                    <span style="font-size:12px;color:#cbd5e1;">${touchActive ? "Tap any item above to keep it" : "Click any item above to keep it"}</span>
+                    <button type="button" class="kd-btn kd-btn-sm kd-btn-primary" data-action="ack_summary">Auto-Keep Best Item</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          })()
+        : "";
+    const pauseHtml = state.paused && !rescueModalHtml ? this.renderPauseModal("Dive Paused", "Resume Dive", settings) : "";
+    const keyBadge = (label: string, attr?: string): string =>
+      touchActive ? "" : `<span class="kd-dc-key"${attr ? ` ${attr}` : ""}>${label}</span>`;
+    const actionPromptMarkup = touchActive
+      ? `<button type="button" class="kd-prompt-pill kd-prompt-interactive" data-touch-prompt-act data-dh="prompt-action" hidden></button>`
+      : `<div class="kd-prompt-pill" data-dh="prompt-action" hidden></div>`;
+
+    this.layerEl.innerHTML = `
+      <div class="kd-damage-vignette" data-dh="dmg-vig" hidden></div>
+      <div class="kd-hud-tc" data-dh="boss-wrap" hidden>
+        <div class="kd-boss-hud">
+          <div class="kd-boss-head">
+            <div>
+              <span class="kd-boss-name" data-dh="boss-name"></span>
+              <span class="kd-boss-title" data-dh="boss-title"></span>
+            </div>
+            <div class="kd-boss-badges">
+              <span class="kd-boss-tag" data-dh="boss-tag" hidden></span>
+              <span class="kd-boss-phase" data-dh="boss-phase">PHASE I</span>
+            </div>
+          </div>
+          <div class="kd-boss-track">
+            <div class="kd-boss-fill" data-dh="boss-fill" style="width:100%;"></div>
+            <span class="kd-boss-tick" style="left:33%;"></span>
+            <span class="kd-boss-tick" style="left:66%;"></span>
+          </div>
+          <div class="kd-boss-foot">
+            <span data-dh="boss-hint"></span>
+            <span class="kd-num" data-dh="boss-hp"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="kd-dive-bl">
+        <button type="button" class="kd-btn kd-btn-sm kd-drop-btn kd-drop-btn-desktop" data-action="drop_bag_item" data-uid="0" data-dh="drop-desktop" hidden></button>
+        <div class="kd-dc-cluster" data-dh="cluster">
+          <div class="kd-dc-dial" data-dh="dial">
+            <svg class="kd-dc-svg" viewBox="0 0 92 92" aria-hidden="true">
+              <circle class="kd-dc-ticks" cx="46" cy="46" r="42" />
+              <circle class="kd-dc-track" cx="46" cy="46" r="${dialRadius}" />
+              <circle class="kd-dc-ring" data-dh="o2-ring" cx="46" cy="46" r="${dialRadius}" stroke-dasharray="${dialCirc.toFixed(2)}" stroke-dashoffset="0" />
+            </svg>
+            <div class="kd-dc-dial-readout">
+              <span class="kd-dc-o2-tag">O₂</span>
+              <span class="kd-dc-o2-val kd-num" data-dh="o2-val"></span>
+              <span class="kd-dc-o2-max kd-num" data-dh="o2-max"></span>
+            </div>
+          </div>
+
+          <div class="kd-dc-readouts">
+            <div class="kd-dc-depth-line">
+              <span class="kd-dc-depth kd-num"><span data-dh="depth-num">0.0</span><small>m</small></span>
+              <span class="kd-dc-flag" data-dh="pressure-flag" hidden></span>
+              <span class="kd-dc-lamp" data-dh="lamp" title="Headlamp Active" hidden>◉</span>
+            </div>
+            <div class="kd-dc-zone" data-dh="zone">
+              <span class="kd-dc-zone-dot"></span>
+              <span data-dh="zone-text"></span>
+            </div>
+            <div class="kd-dc-weight" data-dh="wt-wrap">
+              <div class="kd-dc-weight-row">
+                <span>WT</span>
+                <span class="kd-num" data-dh="wt-text"></span>
+              </div>
+              <div class="kd-dc-wt-track">
+                <div class="kd-bar-fill kd-bar-wt" data-dh="wt-fill" style="width:0%;"></div>
+              </div>
+            </div>
+          </div>
+          <button type="button" class="kd-dc-pause" data-action="resume" aria-label="Pause Dive" title="Pause">❚❚</button>
+        </div>
+        <div class="kd-dc-charms" data-dh="charms-wrap" hidden>
+          <span class="kd-dc-charm-pill" data-dh="charm-0" hidden></span>
+          <span class="kd-dc-charm-pill" data-dh="charm-1" hidden></span>
+        </div>
+      </div>
+
+      <div class="kd-dive-br">
+        <div class="kd-dc-slots">
+          <button type="button" class="kd-dc-slot" data-slot-select="harpoon" data-dh="slot-harpoon" aria-pressed="false">
+            ${keyBadge("1")}
+            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 19L19 5M19 5l-5.5.8M19 5l-.8 5.5M14.5 9.5l-2-2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+            </svg>
+            <span class="kd-dc-slot-name">Harpoon</span>
+            <span class="kd-dc-slot-meta kd-num" data-dh="slot-harpoon-meta">STEEL</span>
+          </button>
+          <button type="button" class="kd-dc-slot" data-slot-select="firearm" data-dh="slot-firearm" aria-pressed="false">
+            ${keyBadge("2", 'data-dh="slot-firearm-key"')}
+            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 11h14l4-1.5v3L17 14h-4l-1.5 5H8.5l1.2-5H6l-3 2v-5z" fill="currentColor" />
+            </svg>
+            <span class="kd-dc-slot-name" data-dh="slot-firearm-name">Rifle</span>
+            <span class="kd-dc-slot-meta kd-num" data-dh="slot-firearm-meta">—</span>
+          </button>
+          <button type="button" class="kd-dc-slot" data-slot-select="knife" data-dh="slot-knife" aria-pressed="false">
+            ${keyBadge("3/K")}
+            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 20l5-5m0 0l9-10c1 3.2.2 6.8-2.4 9.2L11 16.8 9 15z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="currentColor" fill-opacity="0.28" />
+            </svg>
+            <span class="kd-dc-slot-name">Knife</span>
+            <span class="kd-dc-slot-meta kd-num" data-dh="slot-knife-meta">MELEE</span>
+          </button>
+          <button type="button" class="kd-dc-slot utility-active" data-slot-select="gadget" data-dh="slot-utility" hidden>
+            ${keyBadge("G", 'data-dh="slot-utility-key"')}
+            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" fill="currentColor" />
+            </svg>
+            <span class="kd-dc-slot-name" data-dh="slot-utility-name">Gadget</span>
+            <span class="kd-dc-slot-meta kd-num" data-dh="slot-utility-meta">—</span>
+          </button>
+          <button type="button" class="kd-dc-slot" data-slot-select="drone" data-dh="slot-drone">
+            ${keyBadge("F")}
+            <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="2" />
+              <path d="M4 8h5M15 8h5M6.5 8l2 3M17.5 8l-2 3M12 16.2V20" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            <span class="kd-dc-slot-name">Drone</span>
+            <span class="kd-dc-slot-meta kd-num" data-dh="slot-drone-meta">×0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="kd-hud-bc kd-hud-bc-dive">
+        <button type="button" class="kd-btn kd-btn-sm kd-drop-btn kd-drop-btn-mobile" data-action="drop_bag_item" data-uid="0" data-dh="drop-mobile" hidden></button>
+        <div class="kd-qte-card" data-dh="qte-card" hidden>
+          <div class="kd-qte-title" data-dh="qte-title"></div>
+          <div class="kd-timing-track" data-dh="qte-timing-track" hidden>
+            <div class="kd-timing-sweet"></div>
+            <div class="kd-timing-needle" data-dh="qte-timing-needle" style="left:50%;"></div>
+          </div>
+          <div class="kd-bar-track kd-dive-bar"><div class="kd-bar-fill kd-bar-wt" data-dh="qte-gauge-fill" style="width:0%;"></div></div>
+          <div class="kd-qte-touch-row" data-dh="qte-touch-lr" hidden>
+            <button type="button" class="kd-btn kd-qte-touch-btn" data-touch-qte="left" data-dh="qte-touch-left">◄ PULL LEFT</button>
+            <button type="button" class="kd-btn kd-qte-touch-btn" data-touch-qte="right" data-dh="qte-touch-right">PULL RIGHT ►</button>
+          </div>
+          <button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act data-dh="qte-touch-tap" hidden>TAP — REEL</button>
+        </div>
+        <div class="kd-stack" style="gap:6px;align-items:center;" data-dh="prompts-wrap">
+          <div class="kd-prompt-pill kd-prompt-danger" data-dh="prompt-pressure" hidden></div>
+          <div class="kd-prompt-pill kd-prompt-danger" data-dh="prompt-threat" hidden></div>
+          ${actionPromptMarkup}
+          <div class="kd-station-hint" data-dh="prompt-hint" hidden></div>
+          <div class="kd-prompt-pill kd-prompt-danger" data-dh="prompt-release" hidden></div>
+        </div>
+      </div>
+
+      <div class="kd-toast-stack kd-toast-dive" data-dh="toast-stack" hidden>
+        <div class="kd-toast" data-dh="toast-0" hidden></div>
+        <div class="kd-toast" data-dh="toast-1" hidden></div>
+        <div class="kd-toast" data-dh="toast-2" hidden></div>
+        <div class="kd-toast" data-dh="toast-3" hidden></div>
+      </div>
+      ${rescueModalHtml}
+      ${pauseHtml}
+      <div class="kd-fps" data-dh="fps" hidden></div>
+    `;
+
+    const q = <T extends Element>(key: string): T | null =>
+      this.layerEl.querySelector<T>(`[data-dh="${key}"]`);
+    this.diveRefs = {
+      touchActive,
+      dialCirc,
+      damageVignetteEl: q<HTMLElement>("dmg-vig"),
+      bossWrapEl: q<HTMLElement>("boss-wrap"),
+      bossNameEl: q<HTMLElement>("boss-name"),
+      bossTitleEl: q<HTMLElement>("boss-title"),
+      bossTagEl: q<HTMLElement>("boss-tag"),
+      bossPhaseEl: q<HTMLElement>("boss-phase"),
+      bossFillEl: q<HTMLElement>("boss-fill"),
+      bossHintEl: q<HTMLElement>("boss-hint"),
+      bossHpTextEl: q<HTMLElement>("boss-hp"),
+      quickReleaseDesktopBtn: q<HTMLButtonElement>("drop-desktop"),
+      quickReleaseMobileBtn: q<HTMLButtonElement>("drop-mobile"),
+      clusterEl: q<HTMLElement>("cluster"),
+      dialEl: q<HTMLElement>("dial"),
+      o2RingEl: q<SVGElement>("o2-ring"),
+      o2ValEl: q<HTMLElement>("o2-val"),
+      o2MaxEl: q<HTMLElement>("o2-max"),
+      depthNumEl: q<HTMLElement>("depth-num"),
+      pressureFlagEl: q<HTMLElement>("pressure-flag"),
+      lampEl: q<HTMLElement>("lamp"),
+      zoneEl: q<HTMLElement>("zone"),
+      zoneTextEl: q<HTMLElement>("zone-text"),
+      wtWrapEl: q<HTMLElement>("wt-wrap"),
+      wtTextEl: q<HTMLElement>("wt-text"),
+      wtFillEl: q<HTMLElement>("wt-fill"),
+      charmsWrapEl: q<HTMLElement>("charms-wrap"),
+      charmPills: [q<HTMLElement>("charm-0"), q<HTMLElement>("charm-1")].filter((el): el is HTMLElement => el !== null),
+      slotHarpoonBtn: q<HTMLButtonElement>("slot-harpoon"),
+      slotHarpoonMetaEl: q<HTMLElement>("slot-harpoon-meta"),
+      slotFirearmBtn: q<HTMLButtonElement>("slot-firearm"),
+      slotFirearmKeyEl: q<HTMLElement>("slot-firearm-key"),
+      slotFirearmNameEl: q<HTMLElement>("slot-firearm-name"),
+      slotFirearmMetaEl: q<HTMLElement>("slot-firearm-meta"),
+      slotKnifeBtn: q<HTMLButtonElement>("slot-knife"),
+      slotKnifeMetaEl: q<HTMLElement>("slot-knife-meta"),
+      slotUtilityBtn: q<HTMLButtonElement>("slot-utility"),
+      slotUtilityKeyEl: q<HTMLElement>("slot-utility-key"),
+      slotUtilityNameEl: q<HTMLElement>("slot-utility-name"),
+      slotUtilityMetaEl: q<HTMLElement>("slot-utility-meta"),
+      slotDroneBtn: q<HTMLButtonElement>("slot-drone"),
+      slotDroneMetaEl: q<HTMLElement>("slot-drone-meta"),
+      qteCardEl: q<HTMLElement>("qte-card"),
+      qteTitleEl: q<HTMLElement>("qte-title"),
+      qteTimingTrackEl: q<HTMLElement>("qte-timing-track"),
+      qteTimingNeedleEl: q<HTMLElement>("qte-timing-needle"),
+      qteGaugeFillEl: q<HTMLElement>("qte-gauge-fill"),
+      qteTouchLrRowEl: q<HTMLElement>("qte-touch-lr"),
+      qteTouchLeftBtn: q<HTMLButtonElement>("qte-touch-left"),
+      qteTouchRightBtn: q<HTMLButtonElement>("qte-touch-right"),
+      qteTouchTapBtn: q<HTMLButtonElement>("qte-touch-tap"),
+      promptsWrapEl: q<HTMLElement>("prompts-wrap"),
+      promptPressureEl: q<HTMLElement>("prompt-pressure"),
+      promptThreatEl: q<HTMLElement>("prompt-threat"),
+      promptActionEl: q<HTMLElement>("prompt-action"),
+      promptHintEl: q<HTMLElement>("prompt-hint"),
+      promptReleaseEl: q<HTMLElement>("prompt-release"),
+      toastStackEl: q<HTMLElement>("toast-stack"),
+      toastItems: [
+        q<HTMLElement>("toast-0"),
+        q<HTMLElement>("toast-1"),
+        q<HTMLElement>("toast-2"),
+        q<HTMLElement>("toast-3"),
+      ].filter((el): el is HTMLElement => el !== null),
+      fpsEl: q<HTMLElement>("fps"),
+    };
+  }
+
+  private patchDiveHud(
+    state: SimState,
+    d: NonNullable<SimState["dive"]>,
+    settings: RenderSettings,
+    measuredFps: number,
+    touchActive: boolean,
+    now: number,
+  ): void {
+    const r = this.diveRefs;
+    if (!r) return;
+
+    const zoneDef = getDepthZoneById(d.currentZone);
+    const headlampOn = isHeadlampActiveAtDepth(d.depthMeters) || d.isNightDive;
+    const zoneBannerFlash = now < this.zoneBannerUntilMs;
+    const showDamagePulse = now < this.damageFlashUntilMs || d.diver.action === "hitstun";
+    const activeBoss = getActiveBossHud(d);
+    const fangRangeMult = hasEquippedCharm(state.meta.gear, "fang_grip") ? FANG_GRIP_INTERACT_RANGE_MULT : 1;
+    const nearAnchor = findNearbyWolfEelAnchor(d.diver.x, d.diver.y, fangRangeMult) !== null;
+    const nearPulley =
+      Boolean(activeBoss?.pulley?.ready) &&
+      Math.hypot(d.diver.x - MANTIS_PULLEY.x, d.diver.y - MANTIS_PULLEY.y) <=
+        MANTIS_PULLEY.interactRadius * fangRangeMult;
+
+    setHiddenIfChanged(r.damageVignetteEl, !showDamagePulse);
+
+    // O2 Dial & Dive Computer Cluster
+    const o2Pct = Math.max(0, Math.min(100, (d.diver.oxygen / Math.max(1, d.diver.maxOxygen)) * 100));
+    const o2Cls = d.diver.warningLevel === "urgent" ? "urgent" : d.diver.warningLevel === "low" ? "warn" : "";
+    const wtPct = Math.max(0, Math.min(100, (d.diver.weightKg / Math.max(1, d.diver.overweightLimitKg)) * 100));
+    const wtCls = d.diver.overweightTier === 2 ? "urgent" : d.diver.overweightTier === 1 ? "warn" : "";
+    const pressureCls =
+      d.diver.pressureTier === "limit"
+        ? "limit"
+        : d.diver.pressureTier === "danger"
+          ? "danger"
+          : d.diver.pressureTier === "warning"
+            ? "warn"
+            : "safe";
+    const dialStateCls = showDamagePulse
+      ? "urgent"
+      : o2Cls || (pressureCls === "limit" ? "urgent" : pressureCls === "danger" ? "warn" : "");
+
+    setClassIfChanged(r.clusterEl, dialStateCls ? `kd-dc-cluster ${dialStateCls}` : "kd-dc-cluster");
+    r.clusterEl?.style.setProperty("--zone-accent", zoneDef.accentHex);
+    setClassIfChanged(r.dialEl, dialStateCls ? `kd-dc-dial ${dialStateCls}` : "kd-dc-dial");
+    const o2Ceil = Math.ceil(d.diver.oxygen);
+    setAttrIfChanged(r.dialEl, "aria-label", `Oxygen ${o2Ceil} of ${d.diver.maxOxygen}`);
+    const dialOffset = (r.dialCirc * (1 - o2Pct / 100)).toFixed(2);
+    setAttrIfChanged(r.o2RingEl, "class", o2Cls ? `kd-dc-ring ${o2Cls}` : "kd-dc-ring");
+    setAttrIfChanged(r.o2RingEl, "stroke-dashoffset", dialOffset);
+    setTextIfChanged(r.o2ValEl, String(o2Ceil));
+    setTextIfChanged(r.o2MaxEl, `/${d.diver.maxOxygen}`);
+
+    setTextIfChanged(r.depthNumEl, d.depthMeters.toFixed(1));
+    if (d.diver.pressureTier === "safe") {
+      setHiddenIfChanged(r.pressureFlagEl, true);
+    } else {
+      setHiddenIfChanged(r.pressureFlagEl, false);
+      setClassIfChanged(r.pressureFlagEl, `kd-dc-flag ${pressureCls}`);
+      setTextIfChanged(r.pressureFlagEl, d.diver.pressureTier === "limit" ? "CRUSH" : d.diver.pressureTier.toUpperCase());
+    }
+    setHiddenIfChanged(r.lampEl, !headlampOn);
+    setClassIfChanged(r.zoneEl, zoneBannerFlash ? "kd-dc-zone flash" : "kd-dc-zone");
+    setTextIfChanged(r.zoneTextEl, `${d.isNightDive ? "Night · " : ""}${zoneDef.shortName}`);
+    setClassIfChanged(r.wtWrapEl, wtCls ? `kd-dc-weight ${wtCls}` : "kd-dc-weight");
+    setTextIfChanged(r.wtTextEl, `${d.diver.weightKg.toFixed(1)} / ${d.diver.cargoCapacityKg.toFixed(1)} kg`);
+    setClassIfChanged(r.wtFillEl, wtCls ? `kd-bar-fill kd-bar-wt ${wtCls}` : "kd-bar-fill kd-bar-wt");
+    if (r.wtFillEl) {
+      const nextW = `${wtPct.toFixed(1)}%`;
+      if (r.wtFillEl.style.width !== nextW) r.wtFillEl.style.width = nextW;
+    }
+
+    // Equipped Boss Trophy Diver Charm badges + Prism Carapace shield timer
+    const equippedCharms = getEquippedCharmIds(state.meta.gear);
+    setHiddenIfChanged(r.charmsWrapEl, equippedCharms.length === 0);
+    for (let i = 0; i < r.charmPills.length; i++) {
+      const pill = r.charmPills[i]!;
+      const cid = equippedCharms[i];
+      if (!cid) {
+        setHiddenIfChanged(pill, true);
+        continue;
+      }
+      const cDef = getCharmById(cid);
+      const isPrism = cid === "prism_carapace";
+      const cdTicks = isPrism ? Math.max(0, Math.round(d.diver.shieldCooldownTicks ?? 0)) : 0;
+      const label = isPrism
+        ? cdTicks > 0
+          ? `Prism ${Math.ceil(cdTicks / SIM_TICK_HZ)}s`
+          : "Prism READY"
+        : (cDef?.shortName ?? cid);
+      setHiddenIfChanged(pill, false);
+      setClassIfChanged(pill, isPrism && cdTicks > 0 ? "kd-dc-charm-pill recharging" : "kd-dc-charm-pill");
+      setTextIfChanged(pill, label);
+    }
+
+    // Quick-release overweight catch buttons
+    const releaseItem = pickQuickReleaseBagItem(d.bag);
+    const showQuickRelease = d.diver.overweightTier > 0 && releaseItem !== null;
+    if (showQuickRelease && releaseItem) {
+      const releaseItemName =
+        getSpeciesById(releaseItem.speciesId ?? "")?.name ??
+        getOreSalvageLabel(releaseItem.itemId) ??
+        capitalize(releaseItem.itemId);
+      const releaseWt = (releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1);
+      const label = touchActive
+        ? `TAP — Drop Heavy Catch (−${releaseWt} kg)`
+        : `[X] Drop ${releaseItemName} (−${releaseWt} kg)`;
+      const uidStr = String(releaseItem.uid);
+      for (const btn of [r.quickReleaseDesktopBtn, r.quickReleaseMobileBtn]) {
+        if (!btn) continue;
+        setHiddenIfChanged(btn, false);
+        setAttrIfChanged(btn, "data-uid", uidStr);
+        setTextIfChanged(btn, label);
+      }
+    } else {
+      setHiddenIfChanged(r.quickReleaseDesktopBtn, true);
+      setHiddenIfChanged(r.quickReleaseMobileBtn, true);
+    }
+
+    // Boss HP Banner
+    if (activeBoss) {
+      setHiddenIfChanged(r.bossWrapEl, false);
+      const bossPct = Math.max(0, Math.min(100, (activeBoss.hp / Math.max(1, activeBoss.maxHp)) * 100));
+      const phaseRoman = activeBoss.phase === 3 ? "III" : activeBoss.phase === 2 ? "II" : "I";
+      setTextIfChanged(r.bossNameEl, activeBoss.name.toUpperCase());
+      setTextIfChanged(r.bossTitleEl, activeBoss.title);
+      setTextIfChanged(r.bossPhaseEl, `PHASE ${phaseRoman}`);
+      setTextIfChanged(r.bossHintEl, activeBoss.weakPointHint);
+      setTextIfChanged(r.bossHpTextEl, `${activeBoss.hp} / ${activeBoss.maxHp} HP`);
+      if (r.bossFillEl) {
+        const nextW = `${bossPct.toFixed(1)}%`;
+        if (r.bossFillEl.style.width !== nextW) r.bossFillEl.style.width = nextW;
+      }
+      if (activeBoss.aiState === "telegraph") {
+        setHiddenIfChanged(r.bossTagEl, false);
+        setClassIfChanged(r.bossTagEl, "kd-boss-tag alert");
+        setTextIfChanged(r.bossTagEl, `⚠ ${activeBoss.attackLabel}`);
+      } else if (activeBoss.isVulnerable) {
+        setHiddenIfChanged(r.bossTagEl, false);
+        setClassIfChanged(r.bossTagEl, "kd-boss-tag vuln");
+        setTextIfChanged(r.bossTagEl, "EXPOSED · CRIT!");
+      } else if (activeBoss.isArmoredFront) {
+        setHiddenIfChanged(r.bossTagEl, false);
+        setClassIfChanged(r.bossTagEl, "kd-boss-tag armor");
+        setTextIfChanged(r.bossTagEl, "SHELL ARMORED");
+      } else {
+        setHiddenIfChanged(r.bossTagEl, true);
+      }
+    } else {
+      setHiddenIfChanged(r.bossWrapEl, true);
+    }
+
+    // Weapon, Reserve Gadget / Scooter & Drone Slots
+    setClassIfChanged(r.slotHarpoonBtn, d.activeSlot === "harpoon" ? "kd-dc-slot active" : "kd-dc-slot");
+    setAttrIfChanged(r.slotHarpoonBtn, "aria-pressed", String(d.activeSlot === "harpoon"));
+    setTextIfChanged(r.slotHarpoonMetaEl, d.harpoon.tip.toUpperCase());
+
+    const firearmName = d.primaryFirearm ? getFirearmById(d.primaryFirearm.weaponId).shortName : "Rifle";
+    const firearmLabel = d.primaryFirearm
+      ? d.primaryFirearm.reloadTicks > 0
+        ? "RELOAD"
+        : `${d.primaryFirearm.ammoInMag}/${d.primaryFirearm.reserveAmmo}`
+      : "—";
+    const firearmKeyLabel =
+      d.primaryFirearm && d.primaryFirearm.ammoInMag === 0 && d.primaryFirearm.reserveAmmo > 0 ? "R" : "2";
+    setClassIfChanged(r.slotFirearmBtn, d.activeSlot === "firearm" ? "kd-dc-slot active" : "kd-dc-slot");
+    setAttrIfChanged(r.slotFirearmBtn, "aria-pressed", String(d.activeSlot === "firearm"));
+    setTextIfChanged(r.slotFirearmKeyEl, firearmKeyLabel);
+    setTextIfChanged(r.slotFirearmNameEl, firearmName);
+    setTextIfChanged(r.slotFirearmMetaEl, firearmLabel);
+
+    setClassIfChanged(r.slotKnifeBtn, d.activeSlot === "knife" ? "kd-dc-slot active" : "kd-dc-slot");
+    setAttrIfChanged(r.slotKnifeBtn, "aria-pressed", String(d.activeSlot === "knife"));
+    setTextIfChanged(r.slotKnifeMetaEl, d.knifeCooldownTicks > 0 ? "WAIT" : "MELEE");
+
+    const scooterInfo = getDiveScooterFuel(d);
+    const reserveGadget = getDiveReserveGadget(d);
+    if (scooterInfo.active) {
+      setHiddenIfChanged(r.slotUtilityBtn, false);
+      setAttrIfChanged(r.slotUtilityBtn, "data-slot-select", "scooter");
+      setAttrIfChanged(r.slotUtilityBtn, "aria-label", `Sea Scooter ${Math.ceil(scooterInfo.ratio * 100)} percent`);
+      setClassIfChanged(r.slotUtilityBtn, "kd-dc-slot utility-active");
+      setTextIfChanged(r.slotUtilityKeyEl, "SHIFT");
+      setTextIfChanged(r.slotUtilityNameEl, "Scooter");
+      setTextIfChanged(r.slotUtilityMetaEl, `${Math.ceil(scooterInfo.ratio * 100)}%`);
+    } else if (reserveGadget) {
+      setHiddenIfChanged(r.slotUtilityBtn, false);
+      setAttrIfChanged(r.slotUtilityBtn, "data-slot-select", "gadget");
+      setAttrIfChanged(r.slotUtilityBtn, "aria-label", `${reserveGadget.name} ${reserveGadget.charges} charges`);
+      setClassIfChanged(
+        r.slotUtilityBtn,
+        reserveGadget.activeTicks > 0 || reserveGadget.charges > 0 ? "kd-dc-slot utility-active" : "kd-dc-slot depleted",
+      );
+      setTextIfChanged(r.slotUtilityKeyEl, "G");
+      setTextIfChanged(r.slotUtilityNameEl, reserveGadget.shortName);
+      const metaLabel =
+        reserveGadget.activeTicks > 0 && reserveGadget.id === "sonar_ping"
+          ? `ON ${Math.ceil(reserveGadget.activeTicks / SIM_TICK_HZ)}s`
+          : `×${reserveGadget.charges}`;
+      setTextIfChanged(r.slotUtilityMetaEl, metaLabel);
+    } else {
+      setHiddenIfChanged(r.slotUtilityBtn, true);
+    }
+
+    setClassIfChanged(r.slotDroneBtn, d.droneExtractionsRemaining <= 0 ? "kd-dc-slot depleted" : "kd-dc-slot");
+    setAttrIfChanged(r.slotDroneBtn, "aria-label", `Salvage Drone ${d.droneExtractionsRemaining} remaining`);
+    setTextIfChanged(r.slotDroneMetaEl, `×${d.droneExtractionsRemaining}`);
+
+    // Harpoon Struggle QTE OR Contextual Prompts (zero innerHTML mutation!)
+    if (d.harpoon.phase === "struggle" && d.harpoon.struggle) {
+      const q = d.harpoon.struggle;
+      const pct = Math.max(0, Math.min(100, (q.gauge / q.maxGauge) * 100));
+      const instruction = touchActive
+        ? q.kind === "tap"
+          ? "TAP TO REEL IN!"
+          : q.kind === "alternate_lr"
+            ? `PULL ${q.expectedSide === -1 ? "◄ LEFT" : "RIGHT ►"}!`
+            : "TAP IN GREEN ZONE!"
+        : q.kind === "tap"
+          ? "TAP SPACE / CLICK TO REEL!"
+          : q.kind === "alternate_lr"
+            ? `PULL ${q.expectedSide === -1 ? "◄ A / LEFT" : "D / RIGHT ►"}!`
+            : "HIT SPACE / CLICK IN GREEN!";
+      setHiddenIfChanged(r.qteCardEl, false);
+      setHiddenIfChanged(r.promptsWrapEl, true);
+      if (r.qteCardEl) {
+        if (touchActive && q.kind !== "alternate_lr") {
+          setAttrIfChanged(r.qteCardEl, "data-touch-prompt-act", "");
+        } else if (r.qteCardEl.hasAttribute("data-touch-prompt-act")) {
+          r.qteCardEl.removeAttribute("data-touch-prompt-act");
+        }
+      }
+      setTextIfChanged(r.qteTitleEl, instruction);
+      setHiddenIfChanged(r.qteTimingTrackEl, q.kind !== "timing_bar");
+      if (q.kind === "timing_bar" && r.qteTimingNeedleEl) {
+        const leftStr = `${Math.round(q.pointerPos * 100)}%`;
+        if (r.qteTimingNeedleEl.style.left !== leftStr) r.qteTimingNeedleEl.style.left = leftStr;
+      }
+      if (r.qteGaugeFillEl) {
+        const wStr = `${pct.toFixed(1)}%`;
+        if (r.qteGaugeFillEl.style.width !== wStr) r.qteGaugeFillEl.style.width = wStr;
+      }
+      const showLrTouch = touchActive && q.kind === "alternate_lr";
+      const showTapTouch = touchActive && q.kind !== "alternate_lr";
+      setHiddenIfChanged(r.qteTouchLrRowEl, !showLrTouch);
+      setHiddenIfChanged(r.qteTouchTapBtn, !showTapTouch);
+      if (showLrTouch) {
+        setClassIfChanged(r.qteTouchLeftBtn, q.expectedSide === -1 ? "kd-btn kd-qte-touch-btn kd-btn-primary" : "kd-btn kd-qte-touch-btn");
+        setClassIfChanged(r.qteTouchRightBtn, q.expectedSide === 1 ? "kd-btn kd-qte-touch-btn kd-btn-primary" : "kd-btn kd-qte-touch-btn");
+      } else if (showTapTouch) {
+        setTextIfChanged(r.qteTouchTapBtn, q.kind === "timing_bar" ? "TAP — STRIKE GREEN" : "TAP — REEL");
+      }
+    } else {
+      setHiddenIfChanged(r.qteCardEl, true);
+      setHiddenIfChanged(r.promptsWrapEl, false);
+
+      if (d.diver.pressureTier === "danger" || d.diver.pressureTier === "limit") {
+        setHiddenIfChanged(r.promptPressureEl, false);
+        setTextIfChanged(
+          r.promptPressureEl,
+          `⚠ ${d.diver.pressureTier === "limit" ? "CRUSHING DEPTH PRESSURE" : "HIGH DEPTH PRESSURE"} — ASCEND ABOVE ${d.diver.safeDepthMeters}m!`,
+        );
+      } else {
+        setHiddenIfChanged(r.promptPressureEl, true);
+      }
+
+      const apexLock = d.creatures.find(
+        (c) =>
+          c.aiState === "telegraph" &&
+          (c.behavior === "boss" ||
+            c.speciesId === "crimson_saw_shark" ||
+            c.speciesId === "thresher_shark" ||
+            c.speciesId === "abyssal_ridge_shark"),
+      );
+      if (activeBoss?.isSuctionActive && !nearAnchor) {
+        setHiddenIfChanged(r.promptThreatEl, false);
+        setTextIfChanged(
+          r.promptThreatEl,
+          touchActive
+            ? "⚠ VORTEX SUCTION — Swim to Iron Anchor & Hold!"
+            : "⚠ VORTEX SUCTION — SWIM TO IRON ANCHOR & HOLD [SPACE]!",
+        );
+      } else if (!activeBoss?.isSuctionActive && apexLock) {
+        const threatName = (getSpeciesById(apexLock.speciesId)?.name ?? "PREDATOR").toUpperCase();
+        const atkText = activeBoss && activeBoss.id === apexLock.id ? ` ${activeBoss.attackLabel}` : " CHARGING";
+        setHiddenIfChanged(r.promptThreatEl, false);
+        setTextIfChanged(
+          r.promptThreatEl,
+          `⚠ ${threatName}${atkText} — ${touchActive ? "TAP DASH CLEAR!" : "DASH CLEAR!"}`,
+        );
+      } else {
+        setHiddenIfChanged(r.promptThreatEl, true);
+      }
+
+      const surfaceHoldPct = Math.max(
+        0,
+        Math.min(100, Math.round((d.diver.surfaceHoldSec / Math.max(0.1, TUNING.world.surfaceReturnHoldSec)) * 100)),
+      );
+      const nearPodObj = d.escapePods.find(
+        (p) => Math.hypot(d.diver.x - p.x, d.diver.y - p.y) <= TUNING.world.escapePodInteractRadius,
+      );
+      const podHoldPct = nearPodObj
+        ? Math.max(0, Math.min(100, Math.round((nearPodObj.holdProgressSec / Math.max(0.1, TUNING.world.escapePodHoldSec)) * 100)))
+        : 0;
+      const nearCarve = d.creatures.find(
+        (c) => c.aiState === "carvable" && Math.hypot(d.diver.x - c.x, d.diver.y - c.y) <= TUNING.world.carveInteractRadius + c.radius,
+      );
+
+      let actionText = "";
+      let actionHoldPct = 0;
+      if (activeBoss?.isSuctionActive && nearAnchor) {
+        actionText = touchActive
+          ? "HOLD — Grip Iron Anchor"
+          : "HOLD [SPACE] — GRIP IRON ANCHOR TO RESIST SUCTION!";
+      } else if (nearPulley) {
+        actionText = touchActive
+          ? "TAP — Drop Wrecking Ball"
+          : "PRESS [SPACE] — Drop Wrecking Ball on Mantis Shrimp!";
+      } else if (nearCarve) {
+        const carveName = getSpeciesById(nearCarve.speciesId)?.name ?? "Apex";
+        actionText = touchActive
+          ? `TAP — Carve ${carveName} (${nearCarve.carvesRemaining})`
+          : `PRESS SPACE OR K/V — Carve ${carveName} Cut (${nearCarve.carvesRemaining})`;
+      } else if (nearPodObj) {
+        actionText = touchActive
+          ? podHoldPct > 0
+            ? `HOLD — Launching Pod (${podHoldPct}%)`
+            : "HOLD — Launch Escape Pod"
+          : "HOLD SPACE — Launch Escape Pod";
+        actionHoldPct = podHoldPct;
+      } else if (d.depthMeters <= TUNING.world.surfaceExtractDepthMeters) {
+        actionText = touchActive
+          ? surfaceHoldPct > 0
+            ? `HOLD — Returning to Boat (${surfaceHoldPct}%)`
+            : "HOLD — Return to Boat"
+          : "HOLD SPACE — Return to Boat";
+        actionHoldPct = surfaceHoldPct;
+      }
+
+      if (actionText && r.promptActionEl) {
+        setHiddenIfChanged(r.promptActionEl, false);
+        setTextIfChanged(r.promptActionEl, actionText);
+        if (touchActive) {
+          setClassIfChanged(
+            r.promptActionEl,
+            actionHoldPct > 0
+              ? "kd-prompt-pill kd-prompt-interactive is-holding"
+              : "kd-prompt-pill kd-prompt-interactive",
+          );
+          r.promptActionEl.style.setProperty("--hold-pct", `${actionHoldPct}%`);
+        }
+      } else {
+        setHiddenIfChanged(r.promptActionEl, true);
+      }
+
+      if (!nearPulley && activeBoss?.pulley?.ready && activeBoss.aiState !== "stunned") {
+        setHiddenIfChanged(r.promptHintEl, false);
+        setTextIfChanged(
+          r.promptHintEl,
+          "Shoot or pull the overhead brass pulley latch to smash & stun Mantis Shrimp",
+        );
+      } else {
+        setHiddenIfChanged(r.promptHintEl, true);
+      }
+
+      const releaseHoldPct =
+        d.diver.action === "carving"
+          ? Math.min(100, Math.round((d.diver.actionTicks / TUNING.overweight.quickReleaseHoldTicks) * 100))
+          : 0;
+      if (releaseHoldPct > 0 && releaseItem) {
+        const releaseItemName =
+          getSpeciesById(releaseItem.speciesId ?? "")?.name ??
+          getOreSalvageLabel(releaseItem.itemId) ??
+          capitalize(releaseItem.itemId);
+        setHiddenIfChanged(r.promptReleaseEl, false);
+        setTextIfChanged(
+          r.promptReleaseEl,
+          `Releasing ${releaseItemName} (${(releaseItem.unitWeightKg * releaseItem.quantity).toFixed(1)} kg)… ${releaseHoldPct}%`,
+        );
+      } else {
+        setHiddenIfChanged(r.promptReleaseEl, true);
+      }
+    }
+
+    // Toasts & FPS Counter (zero innerHTML!)
+    setHiddenIfChanged(r.toastStackEl, this.toasts.length === 0);
+    for (let i = 0; i < r.toastItems.length; i++) {
+      const slot = r.toastItems[i]!;
+      const toast = this.toasts[i];
+      if (toast) {
+        setHiddenIfChanged(slot, false);
+        setTextIfChanged(slot, toast.text);
+      } else {
+        setHiddenIfChanged(slot, true);
+      }
+    }
+
+    setHiddenIfChanged(r.fpsEl, !settings.showFpsOverlay);
+    if (settings.showFpsOverlay) {
+      setTextIfChanged(r.fpsEl, `${measuredFps} FPS · 50 Hz sim`);
+    }
+  }
+
+  private mountSushiHud(
+    state: SimState,
+    _su: NonNullable<SimState["sushi"]>,
+    settings: RenderSettings,
+    touchActive: boolean,
+    muted: boolean,
+  ): void {
+    const pauseHtml = state.paused ? this.renderPauseModal("Service Paused", "Resume Service", settings) : "";
+    const promptNode = touchActive
+      ? `<button type="button" class="kd-prompt-pill kd-prompt-warm kd-prompt-interactive" data-touch-prompt-act data-sh="prompt-act" hidden></button>`
+      : `<div class="kd-prompt-pill kd-prompt-warm" data-sh="prompt-act" hidden></div>`;
+
+    this.layerEl.innerHTML = `
+      <div class="kd-hud-tl kd-sushi-tl">
+        <div class="kd-meter-box kd-meter-warm" data-sh="clock-box">
+          <div class="kd-meter-head">
+            <span style="color:#fef08a;" data-sh="clock-title">NIGHT ${state.day} SERVICE</span>
+            <span data-sh="clock-val">0:00</span>
+          </div>
+          <div class="kd-bar-track">
+            <div class="kd-bar-fill kd-bar-clock" data-sh="clock-fill" style="width:100%;"></div>
+          </div>
+          <div class="kd-mini-meters">
+            <div>
+              <div class="kd-mini-head"><span>WASABI</span><span data-sh="wasabi-val">100%</span></div>
+              <div class="kd-bar-track" style="height:8px;">
+                <div class="kd-bar-fill kd-bar-wasabi" data-sh="wasabi-fill" style="width:100%;"></div>
+              </div>
+            </div>
+            <div>
+              <div class="kd-mini-head"><span data-sh="stam-label">STAMINA</span><span data-sh="stam-val">100%</span></div>
+              <div class="kd-bar-track" style="height:8px;">
+                <div class="kd-bar-fill kd-bar-o2" data-sh="stam-fill" style="width:100%;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="kd-hud-tr kd-sushi-tr">
+        <div class="kd-meter-box kd-meter-warm">
+          <div class="kd-meter-head">
+            <span style="color:#fde047;" data-sh="register">REGISTER · 0g</span>
+            <span class="kd-combo-pill" data-sh="combo">×1.0</span>
+          </div>
+          <div class="kd-row kd-sushi-meta-row" style="font-size:11px;color:#fef3c7;">
+            <span data-sh="sales">Sales 0g</span>
+            <span style="color:#86efac;" data-sh="tips">Tips +0g</span>
+            <span data-sh="dishes">Dishes 0</span>
+          </div>
+          <div class="kd-row kd-sushi-meta-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
+            <span data-sh="drinks">Drinks 0</span>
+            <span class="kd-tray-label" data-sh="tray">Tray: Empty</span>
+          </div>
+        </div>
+        <div class="kd-chip-group kd-sushi-util-btns">
+          <button type="button" class="kd-btn kd-btn-sm" data-action="toggle_mute" data-sh="mute-btn" title="Toggle Audio">${
+            touchActive ? (muted ? "Muted" : "Sound") : muted ? "Audio: OFF" : "Audio: ON"
+          }</button>
+          <button type="button" class="kd-btn kd-btn-sm" data-action="ack_summary">${touchActive ? "Close" : "Close Early"}</button>
+          <button type="button" class="kd-btn kd-btn-sm kd-mobile-pause-btn" data-action="resume" aria-label="Pause Service">❚❚</button>
+        </div>
+      </div>
+
+      <div class="kd-hud-bc kd-hud-bc-sushi">
+        <div class="kd-qte-card kd-qte-warm kd-qte-wide"${touchActive ? " data-touch-prompt-act" : ""} data-sh="pour-card" hidden>
+          <div class="kd-qte-title" data-sh="pour-title"></div>
+          <div class="kd-pour-track" data-qte-drink="green_tea" data-sh="pour-track">
+            <div class="kd-pour-good" data-sh="pour-good"></div>
+            <div class="kd-pour-sweet" data-sh="pour-sweet"></div>
+            <div class="kd-pour-fill" data-sh="pour-fill" style="width:0%;"></div>
+            <div class="kd-pour-foam" data-sh="pour-foam" style="position:absolute;top:0;bottom:0;left:0%;width:0%;background:#fefce8;opacity:0.95;border-radius:0 4px 4px 0;" hidden></div>
+          </div>
+          <div style="font-size:11px;color:#fef3c7;margin-top:5px;" data-sh="pour-hint"></div>
+          <button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act data-sh="pour-touch-btn" hidden>HOLD — Pour</button>
+        </div>
+
+        <div class="kd-qte-card kd-qte-warm kd-qte-wide" data-qte-wasabi="active" data-sh="wasabi-card" hidden>
+          <div class="kd-qte-title" data-sh="wasabi-qte-title"></div>
+          <div class="kd-bar-track" style="height:14px;">
+            <div class="kd-bar-fill kd-bar-wasabi" data-sh="wasabi-qte-fill" style="width:0%;"></div>
+          </div>
+          <div style="font-size:12px;color:#dcfce7;margin-top:6px;font-weight:700;" data-sh="wasabi-qte-hint"></div>
+          <div class="kd-qte-touch-row" data-sh="wasabi-touch-row" hidden>
+            <button type="button" class="kd-btn kd-qte-touch-btn" data-touch-grate="up" data-sh="wasabi-touch-up">▲ GRATE UP</button>
+            <button type="button" class="kd-btn kd-qte-touch-btn" data-touch-grate="down" data-sh="wasabi-touch-down">▼ GRATE DOWN</button>
+          </div>
+        </div>
+
+        <div class="kd-stack" style="gap:6px;align-items:center;" data-sh="prompts-wrap">
+          <div class="kd-prompt-pill kd-prompt-danger" data-sh="wasabi-empty" hidden>⚠ WASABI EMPTY — HEAD FAR LEFT TO GRATE!</div>
+          ${promptNode}
+          <div class="kd-station-hint" data-sh="prompt-hint" hidden></div>
+        </div>
+      </div>
+
+      <div class="kd-toast-stack" data-sh="toast-stack" hidden>
+        <div class="kd-toast" data-sh="toast-0" hidden></div>
+        <div class="kd-toast" data-sh="toast-1" hidden></div>
+        <div class="kd-toast" data-sh="toast-2" hidden></div>
+        <div class="kd-toast" data-sh="toast-3" hidden></div>
+      </div>
+      ${pauseHtml}
+      <div class="kd-fps" data-sh="fps" hidden></div>
+    `;
+
+    const q = <T extends Element>(key: string): T | null =>
+      this.layerEl.querySelector<T>(`[data-sh="${key}"]`);
+    this.sushiRefs = {
+      touchActive,
+      clockBoxEl: q<HTMLElement>("clock-box"),
+      clockTitleEl: q<HTMLElement>("clock-title"),
+      clockValEl: q<HTMLElement>("clock-val"),
+      clockFillEl: q<HTMLElement>("clock-fill"),
+      wasabiValEl: q<HTMLElement>("wasabi-val"),
+      wasabiFillEl: q<HTMLElement>("wasabi-fill"),
+      stamLabelEl: q<HTMLElement>("stam-label"),
+      stamValEl: q<HTMLElement>("stam-val"),
+      stamFillEl: q<HTMLElement>("stam-fill"),
+      registerEl: q<HTMLElement>("register"),
+      comboEl: q<HTMLElement>("combo"),
+      salesEl: q<HTMLElement>("sales"),
+      tipsEl: q<HTMLElement>("tips"),
+      dishesEl: q<HTMLElement>("dishes"),
+      drinksEl: q<HTMLElement>("drinks"),
+      trayEl: q<HTMLElement>("tray"),
+      muteBtnEl: q<HTMLButtonElement>("mute-btn"),
+      pourCardEl: q<HTMLElement>("pour-card"),
+      pourTitleEl: q<HTMLElement>("pour-title"),
+      pourTrackEl: q<HTMLElement>("pour-track"),
+      pourGoodEl: q<HTMLElement>("pour-good"),
+      pourSweetEl: q<HTMLElement>("pour-sweet"),
+      pourFillEl: q<HTMLElement>("pour-fill"),
+      pourFoamEl: q<HTMLElement>("pour-foam"),
+      pourHintEl: q<HTMLElement>("pour-hint"),
+      pourTouchBtn: q<HTMLButtonElement>("pour-touch-btn"),
+      wasabiCardEl: q<HTMLElement>("wasabi-card"),
+      wasabiQteTitleEl: q<HTMLElement>("wasabi-qte-title"),
+      wasabiQteFillEl: q<HTMLElement>("wasabi-qte-fill"),
+      wasabiQteHintEl: q<HTMLElement>("wasabi-qte-hint"),
+      wasabiTouchRowEl: q<HTMLElement>("wasabi-touch-row"),
+      wasabiTouchUpBtn: q<HTMLButtonElement>("wasabi-touch-up"),
+      wasabiTouchDownBtn: q<HTMLButtonElement>("wasabi-touch-down"),
+      promptsWrapEl: q<HTMLElement>("prompts-wrap"),
+      wasabiEmptyEl: q<HTMLElement>("wasabi-empty"),
+      promptInteractiveEl: q<HTMLElement>("prompt-act"),
+      promptHintEl: q<HTMLElement>("prompt-hint"),
+      toastStackEl: q<HTMLElement>("toast-stack"),
+      toastItems: [
+        q<HTMLElement>("toast-0"),
+        q<HTMLElement>("toast-1"),
+        q<HTMLElement>("toast-2"),
+        q<HTMLElement>("toast-3"),
+      ].filter((el): el is HTMLElement => el !== null),
+      fpsEl: q<HTMLElement>("fps"),
+    };
+  }
+
+  private patchSushiHud(
+    state: SimState,
+    su: NonNullable<SimState["sushi"]>,
+    settings: RenderSettings,
+    measuredFps: number,
+    touchActive: boolean,
+    muted: boolean,
+  ): void {
+    const r = this.sushiRefs;
+    if (!r) return;
+
+    const clockPct = Math.max(0, Math.min(100, (su.remainingTicks / Math.max(1, su.totalTicks)) * 100));
+    const wasabiPct = Math.max(0, Math.min(100, (su.wasabiCharges / Math.max(1, su.maxWasabiCharges)) * 100));
+    const wasabiCls = su.wasabiCharges <= 0 ? "urgent" : su.wasabiLowWarning ? "warn" : "";
+    const stamPct = Math.max(0, Math.min(100, (su.server.stamina / Math.max(1, su.server.maxStamina)) * 100));
+    const stamCls = su.server.moveMode === "exhausted" ? "urgent" : stamPct < 30 ? "warn" : "";
+    const combo = computeServiceCombo(su);
+    const waitingTea = su.customers.filter((c) => c.state === "waiting_drink").length;
+    const trayText =
+      su.server.tray.length > 0
+        ? su.server.tray
+            .map((item) =>
+              item.kind === "drink"
+                ? (DRINK_CATALOG[item.recipeOrDrinkId as "green_tea" | "draft_beer"]?.name ?? capitalize(item.recipeOrDrinkId))
+                : (getRecipeById(item.recipeOrDrinkId)?.shortName ?? item.recipeOrDrinkId),
+            )
+            .join(" + ")
+        : "Empty";
+
+    setClassIfChanged(r.clockBoxEl, su.lastSpurtActive ? "kd-meter-box kd-meter-warm urgent" : "kd-meter-box kd-meter-warm");
+    setTextIfChanged(r.clockTitleEl, su.lastSpurtActive ? "🔥 LAST SPURT" : `NIGHT ${state.day} SERVICE`);
+    setTextIfChanged(r.clockValEl, formatClock(su.remainingTicks));
+    setClassIfChanged(r.clockFillEl, su.lastSpurtActive ? "kd-bar-fill kd-bar-o2 urgent" : "kd-bar-fill kd-bar-clock");
+    if (r.clockFillEl) {
+      const w = `${clockPct.toFixed(1)}%`;
+      if (r.clockFillEl.style.width !== w) r.clockFillEl.style.width = w;
+    }
+
+    setTextIfChanged(r.wasabiValEl, `${su.wasabiCharges}%`);
+    setClassIfChanged(r.wasabiFillEl, wasabiCls ? `kd-bar-fill kd-bar-wasabi ${wasabiCls}` : "kd-bar-fill kd-bar-wasabi");
+    if (r.wasabiFillEl) {
+      const w = `${wasabiPct.toFixed(1)}%`;
+      if (r.wasabiFillEl.style.width !== w) r.wasabiFillEl.style.width = w;
+    }
+
+    setTextIfChanged(r.stamLabelEl, su.server.moveMode === "exhausted" ? "TIRED" : "STAMINA");
+    setTextIfChanged(r.stamValEl, `${Math.round(su.server.stamina)}%`);
+    setClassIfChanged(r.stamFillEl, stamCls ? `kd-bar-fill kd-bar-o2 ${stamCls}` : "kd-bar-fill kd-bar-o2");
+    if (r.stamFillEl) {
+      const w = `${stamPct.toFixed(1)}%`;
+      if (r.stamFillEl.style.width !== w) r.stamFillEl.style.width = w;
+    }
+
+    setTextIfChanged(r.registerEl, `REGISTER · ${su.revenueGold + su.tipsGold}g`);
+    setTextIfChanged(r.comboEl, `×${combo.multiplier.toFixed(1)}`);
+    setTextIfChanged(r.salesEl, `Sales ${su.revenueGold}g`);
+    setTextIfChanged(r.tipsEl, `Tips +${su.tipsGold}g`);
+    setTextIfChanged(r.dishesEl, `Dishes ${su.dishesServed}`);
+    setTextIfChanged(r.drinksEl, `Drinks ${su.drinksServed}${su.perfectPours > 0 ? ` (${su.perfectPours}★)` : ""}`);
+    setTextIfChanged(r.trayEl, `Tray: ${trayText}`);
+    setTextIfChanged(
+      r.muteBtnEl,
+      touchActive ? (muted ? "Muted" : "Sound") : muted ? "Audio: OFF" : "Audio: ON",
+    );
+
+    let nextActCaption = "SERVE";
+    if (su.activeQte?.kind === "pour_drink") {
+      const isBeer = su.activeQte.drink === "draft_beer";
+      nextActCaption = isBeer ? "HOLD TAP" : "HOLD POUR";
+      const fillPct = Math.max(0, Math.min(100, su.activeQte.fillRatio * 100));
+      const foamPct = Math.max(0, Math.min(100 - fillPct, su.activeQte.foamRatio * 100));
+      const totalRatio = su.activeQte.fillRatio + su.activeQte.foamRatio;
+      const foamOver = isBeer && (totalRatio > 1.0 || su.activeQte.foamRatio > TUNING.sushi.beerFoamOverLimit);
+      const inSweet = isBeer
+        ? !foamOver &&
+          su.activeQte.fillRatio >= TUNING.sushi.beerSweetFillMin &&
+          su.activeQte.fillRatio <= TUNING.sushi.beerSweetFillMax &&
+          su.activeQte.foamRatio >= TUNING.sushi.beerSweetFoamMin &&
+          su.activeQte.foamRatio <= TUNING.sushi.beerSweetFoamMax &&
+          totalRatio >= 0.76 &&
+          totalRatio <= 0.98
+        : su.activeQte.fillRatio >= TUNING.sushi.pourSweetMin && su.activeQte.fillRatio <= TUNING.sushi.pourSweetMax;
+
+      setHiddenIfChanged(r.pourCardEl, false);
+      setHiddenIfChanged(r.wasabiCardEl, true);
+      setHiddenIfChanged(r.promptsWrapEl, true);
+
+      setTextIfChanged(
+        r.pourTitleEl,
+        isBeer
+          ? `🍺 DRAFT BEER POUR · ${Math.round(fillPct)}% + ${Math.round(su.activeQte.foamRatio * 100)}% Foam${foamOver ? " · ⚠ FOAM OVER!" : ""}`
+          : `🍵 GREEN TEA POUR · ${Math.round(fillPct)}%`,
+      );
+      setAttrIfChanged(r.pourTrackEl, "data-qte-drink", isBeer ? "draft_beer" : "green_tea");
+      if (r.pourGoodEl) {
+        r.pourGoodEl.style.left = isBeer ? "58%" : "";
+        r.pourGoodEl.style.width = isBeer ? "40%" : "";
+      }
+      if (r.pourSweetEl) {
+        r.pourSweetEl.style.left = isBeer ? "76%" : "";
+        r.pourSweetEl.style.width = isBeer ? "22%" : "";
+      }
+      setClassIfChanged(r.pourFillEl, inSweet ? "kd-pour-fill sweet" : "kd-pour-fill");
+      if (r.pourFillEl) {
+        const w = `${fillPct.toFixed(1)}%`;
+        if (r.pourFillEl.style.width !== w) r.pourFillEl.style.width = w;
+        const bg = isBeer ? (foamOver ? "#ef4444" : "#f59e0b") : "";
+        if (r.pourFillEl.style.background !== bg) r.pourFillEl.style.background = bg;
+      }
+      setHiddenIfChanged(r.pourFoamEl, !isBeer);
+      if (isBeer && r.pourFoamEl) {
+        const l = `${fillPct.toFixed(1)}%`;
+        const w = `${foamPct.toFixed(1)}%`;
+        const bg = foamOver ? "#fda4af" : "#fefce8";
+        if (r.pourFoamEl.style.left !== l) r.pourFoamEl.style.left = l;
+        if (r.pourFoamEl.style.width !== w) r.pourFoamEl.style.width = w;
+        if (r.pourFoamEl.style.background !== bg) r.pourFoamEl.style.background = bg;
+      }
+      setTextIfChanged(
+        r.pourHintEl,
+        su.activeQte.released
+          ? isBeer
+            ? "Settling golden head onto tray…"
+            : "Placing hot cup onto tray…"
+          : isBeer
+            ? touchActive
+              ? "HOLD TO POUR DRAFT BEER — RELEASE FOR 62%–78% LIQUID + CREAMY HEAD (NO FOAM-OVER)!"
+              : "HOLD SPACE / CLICK / S TO POUR BEER — RELEASE BEFORE FOAM-OVER (76%–98% TOTAL)!"
+            : touchActive
+              ? "HOLD BELOW OR SERVE TO POUR — RELEASE IN GREEN (72%–88%)!"
+              : "HOLD SPACE / CLICK / S TO POUR — RELEASE IN GREEN (72%–88%)!",
+      );
+      setHiddenIfChanged(r.pourTouchBtn, !(touchActive && !su.activeQte.released));
+      if (touchActive && !su.activeQte.released) {
+        setTextIfChanged(r.pourTouchBtn, `HOLD — Pour ${isBeer ? "Draft Beer" : "Tea"}`);
+      }
+    } else if (su.activeQte?.kind === "grate_wasabi") {
+      nextActCaption = "GRATE";
+      const pct = Math.max(0, Math.min(100, su.activeQte.progress * 100));
+      const expDir = su.activeQte.expectedDir ?? 1;
+      const streak = su.activeQte.rhythmStreak ?? 0;
+
+      setHiddenIfChanged(r.pourCardEl, true);
+      setHiddenIfChanged(r.wasabiCardEl, false);
+      setHiddenIfChanged(r.promptsWrapEl, true);
+
+      setTextIfChanged(
+        r.wasabiQteTitleEl,
+        `🌿 WASABI GRATER · ${su.wasabiCharges}% / ${su.maxWasabiCharges}%${streak >= 2 ? ` · 🔥 RHYTHM ×${streak}` : ""}`,
+      );
+      if (r.wasabiQteFillEl) {
+        const w = `${pct.toFixed(1)}%`;
+        if (r.wasabiQteFillEl.style.width !== w) r.wasabiQteFillEl.style.width = w;
+      }
+      setTextIfChanged(
+        r.wasabiQteHintEl,
+        su.activeQte.completed
+          ? "Fresh mound ready!"
+          : touchActive
+            ? `ALTERNATE STROKES: TAP ${expDir === 1 ? "▲ UP" : "▼ DOWN"}!`
+            : `ALTERNATE W / S (OR ↑ / ↓) — NEXT STROKE: ${expDir === 1 ? "▲ W / UP" : "▼ S / DOWN"}`,
+      );
+      const showTouchGrate = touchActive && !su.activeQte.completed;
+      setHiddenIfChanged(r.wasabiTouchRowEl, !showTouchGrate);
+      if (showTouchGrate) {
+        setClassIfChanged(r.wasabiTouchUpBtn, expDir === 1 ? "kd-btn kd-qte-touch-btn kd-btn-primary" : "kd-btn kd-qte-touch-btn");
+        setClassIfChanged(r.wasabiTouchDownBtn, expDir === -1 ? "kd-btn kd-qte-touch-btn kd-btn-primary" : "kd-btn kd-qte-touch-btn");
+      }
+    } else {
+      setHiddenIfChanged(r.pourCardEl, true);
+      setHiddenIfChanged(r.wasabiCardEl, true);
+      setHiddenIfChanged(r.promptsWrapEl, false);
+
+      setHiddenIfChanged(r.wasabiEmptyEl, su.wasabiCharges > 0);
+      const prompt = describeSushiContextPrompt(su);
+      if (prompt) {
+        if (prompt.kind === "hint") {
+          setHiddenIfChanged(r.promptInteractiveEl, true);
+          setHiddenIfChanged(r.promptHintEl, false);
+          setTextIfChanged(r.promptHintEl, prompt.label);
+        } else if (touchActive) {
+          const mapped = formatTouchSushiPrompt(prompt.kind, prompt.label);
+          nextActCaption = mapped.actCaption;
+          setHiddenIfChanged(r.promptInteractiveEl, false);
+          setHiddenIfChanged(r.promptHintEl, true);
+          setTextIfChanged(r.promptInteractiveEl, mapped.label);
+        } else {
+          setHiddenIfChanged(r.promptInteractiveEl, false);
+          setHiddenIfChanged(r.promptHintEl, true);
+          setTextIfChanged(r.promptInteractiveEl, prompt.label);
+        }
+      } else {
+        const staffNote =
+          su.hallStaff.length + su.kitchenStaff.length > 0
+            ? ` · Staff H${su.hallStaff.length}/K${su.kitchenStaff.length}`
+            : "";
+        setHiddenIfChanged(r.promptInteractiveEl, true);
+        setHiddenIfChanged(r.promptHintEl, false);
+        setTextIfChanged(
+          r.promptHintEl,
+          touchActive
+            ? `Wasabi (Left) · Pass (${su.passPlates.length} ready) · Drinks (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote}`
+            : `Wasabi [Left] · Pass (${su.passPlates.length} ready) · Drinks (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote} · Bus [Space]`,
+        );
+      }
+    }
+
+    if (this.touchActBtnEl && nextActCaption !== this.lastTouchActCaption) {
+      this.lastTouchActCaption = nextActCaption;
+      this.touchActBtnEl.textContent = nextActCaption;
+    }
+
+    setHiddenIfChanged(r.toastStackEl, this.toasts.length === 0);
+    for (let i = 0; i < r.toastItems.length; i++) {
+      const slot = r.toastItems[i]!;
+      const toast = this.toasts[i];
+      if (toast) {
+        setHiddenIfChanged(slot, false);
+        setTextIfChanged(slot, toast.text);
+      } else {
+        setHiddenIfChanged(slot, true);
+      }
+    }
+
+    setHiddenIfChanged(r.fpsEl, !settings.showFpsOverlay);
+    if (settings.showFpsOverlay) {
+      setTextIfChanged(r.fpsEl, `${measuredFps} FPS · 50 Hz sim`);
+    }
   }
 
   dispose(): void {

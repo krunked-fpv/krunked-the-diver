@@ -14,6 +14,7 @@ import { FIREARMS, type FirearmDefinition, type MaterialRequirement } from "./ge
 
 export const MAX_WEAPON_TIER = 3 as const;
 export const MAX_HARPOON_TIP_TIER = 3 as const;
+export const SNIPER_BOSS_DAMAGE_MULTIPLIER = 1.2 as const;
 
 export const EQUIPPED_TIP_KEY = "equipped_tip" as const;
 
@@ -349,21 +350,21 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
     id: "sniper_rifle",
     name: "Sniper Rifle",
     shortName: "Sniper",
-    roleTag: "Boss Killer",
-    description: "Long-range armor-piercing rounds dealing 1.45× critical damage to apex & boss fauna.",
+    roleTag: "Precision Rifle",
+    description: "Long-range armor-piercing rounds dealing 1.20× bonus damage to apex & boss fauna.",
     spriteKey: "weapon_rifle_underwater",
-    damage: 58,
+    damage: 48,
     magCapacity: 3,
     startReserveAmmo: 9,
     cooldownTicks: 32,
     reloadTicks: 68,
-    tierBonusDamage: 24,
+    tierBonusDamage: 18,
     craftable: true,
     blueprintsRequired: 3,
     blueprintCostGold: 75,
     craftCostGold: 210,
     projectileKind: "bullet",
-    bossDamageMultiplier: 1.45,
+    bossDamageMultiplier: SNIPER_BOSS_DAMAGE_MULTIPLIER,
     nonLethalTranq: false,
     fireSfxKey: "sfx_sniper_shot",
     tiers: [
@@ -373,7 +374,7 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
         upgradeCostGold: 0,
         upgradeBlueprints: 0,
         element: "kinetic",
-        damage: 58,
+        damage: 48,
         statusKind: "none",
         statusValue: 0,
         projectileSpeed: 48,
@@ -383,7 +384,7 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
         netRadius: 0,
         maxCatchesPerNet: 0,
         maxTargetWeightKg: 0,
-        summary: "58 dmg (84 vs boss) · pierce 1",
+        summary: "48 dmg (58 vs boss) · pierce 1",
       },
       {
         tier: 2,
@@ -395,7 +396,7 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
           { itemId: "silver_ore", quantity: 1 },
         ],
         element: "shock",
-        damage: 82,
+        damage: 66,
         statusKind: "shock",
         statusValue: 95,
         projectileSpeed: 52,
@@ -405,7 +406,7 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
         netRadius: 0,
         maxCatchesPerNet: 0,
         maxTargetWeightKg: 0,
-        summary: "82 dmg (119 vs boss) · Shock slow",
+        summary: "66 dmg (79 vs boss) · Shock slow",
       },
       {
         tier: 3,
@@ -417,7 +418,7 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
           { itemId: "titanium_ore", quantity: 1 },
         ],
         element: "flame",
-        damage: 106,
+        damage: 84,
         statusKind: "flame",
         statusValue: 150,
         projectileSpeed: 56,
@@ -427,7 +428,7 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
         netRadius: 0,
         maxCatchesPerNet: 0,
         maxTargetWeightKg: 0,
-        summary: "106 dmg (154 vs boss) · Burn DoT · pierce 2",
+        summary: "84 dmg (101 vs boss) · Burn DoT · pierce 2",
       },
     ],
   },
@@ -674,8 +675,83 @@ export const WORKSHOP_CMD = Object.freeze({
   equipTip: (tip: Extract<HarpoonTipKind, "steel" | "shock" | "poison">) => `equip_tip:${tip}`,
   sellPantryFish: (speciesId: string, quantity = 1) =>
     `sell_pantry_fish:${speciesId}:${Math.max(1, Math.floor(quantity))}`,
+  forgeCharm: (charmId: string) => `forge_charm:${charmId}`,
+  toggleCharm: (charmId: string) => `toggle_charm:${charmId}`,
 });
 
 export const POISON_DOT_INTERVAL_TICKS = 25 as const;
 export const BURN_DOT_INTERVAL_TICKS = 20 as const;
 export const FLAME_BURN_DAMAGE_PER_PULSE = 5 as const;
+
+export type DiveGadgetId = "dive_scooter" | "uv_flare" | "sonar_ping" | "o2_booster";
+
+export interface DiveGadgetDefinition {
+  readonly id: DiveGadgetId;
+  readonly name: string;
+  readonly shortName: string;
+  readonly description: string;
+  readonly defaultCharges: number;
+  readonly cooldownTicks: number;
+  readonly activeDurationTicks: number;
+  readonly accentHex: string;
+}
+
+export const O2_BOOSTER_REFILL_AMOUNT = 45 as const;
+export const UV_FLARE_STUN_RADIUS = 14.5 as const;
+export const UV_FLARE_STUN_TICKS = 150 as const;
+export const UV_FLARE_INK_CLEAR_RADIUS = 28 as const;
+
+export const DIVE_GADGETS: readonly DiveGadgetDefinition[] = Object.freeze([
+  {
+    id: "dive_scooter",
+    name: "Sea Scooter",
+    shortName: "Scooter",
+    description: "Dive-only propulsion pack: hold Dash for +58% speed at half O2 burn.",
+    defaultCharges: 450,
+    cooldownTicks: 0,
+    activeDurationTicks: 0,
+    accentHex: "#22d3ee",
+  },
+  {
+    id: "uv_flare",
+    name: "UV Flash-Flare",
+    shortName: "UV Flare",
+    description: "Stuns nearby ambush/ink predators (14.5m) & clears Giant Squid ink clouds.",
+    defaultCharges: 2,
+    cooldownTicks: 40,
+    activeDurationTicks: 35,
+    accentHex: "#c084fc",
+  },
+  {
+    id: "sonar_ping",
+    name: "Sonar Ping",
+    shortName: "Sonar",
+    description: "Highlights rare 3★ fish and ore veins through Depths darkness for 8s.",
+    defaultCharges: 2,
+    cooldownTicks: 50,
+    activeDurationTicks: 400,
+    accentHex: "#38bdf8",
+  },
+  {
+    id: "o2_booster",
+    name: "Portable O2 Booster",
+    shortName: "O2 Boost",
+    description: "Emergency pocket canister restoring +45 O2 on demand.",
+    defaultCharges: 2,
+    cooldownTicks: 25,
+    activeDurationTicks: 20,
+    accentHex: "#4ade80",
+  },
+]);
+
+const DIVE_GADGET_BY_ID: ReadonlyMap<string, DiveGadgetDefinition> = new Map(
+  DIVE_GADGETS.map((g) => [g.id, g]),
+);
+
+export function getDiveGadgetById(id: string): DiveGadgetDefinition | undefined {
+  return DIVE_GADGET_BY_ID.get(id);
+}
+
+export function isDiveGadgetId(id: string): id is DiveGadgetId {
+  return DIVE_GADGET_BY_ID.has(id);
+}
