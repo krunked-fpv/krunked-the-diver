@@ -401,10 +401,18 @@ describe("Wave 3B: Dish Enhancement, Staff AI, and Cooksta Rank progression", ()
     const assistedTicks = runCookTicks(true);
     expect(assistedTicks).toBeLessThan(soloTicks);
 
-    // Autonomous Hall server Ren (Lv.2 -> perfect pours) handles dish delivery, tea pouring, and table bussing
-    let h = startBoatWithGold(2003, 600);
+    // Autonomous Hall server Ren (recruited via Tier 1 ad, trained Lv.2 -> perfect pours) handles dish delivery, tray-carried tea, and table bussing
+    let h = startBoatWithGold(2003, 1400);
     h = finalizeSimState({ ...h, meta: { ...h.meta, pantry: { amber_snapper: 4 } } });
     h = stepWith(h, { command: { type: "enter_sushi_prep" } }).state;
+    // Strict recruitment gating: hiring un-recruited Tier 1 Ren directly must be blocked until recruited
+    const blockedRen = stepWith(h, { command: { type: "hire_staff", staffId: "staff_ren" } }).state;
+    expect(blockedRen.meta.staff.some((s) => s.staffId === "staff_ren")).toBe(false);
+    // Run Tier 1 ad until staff_ren is in recruitCandidates (or seed pool via ad)
+    for (let attempt = 0; attempt < 3 && !h.meta.recruitCandidates.includes("staff_ren"); attempt++) {
+      h = stepWith(h, { command: { type: "recruit_staff", tier: 1 } }).state;
+    }
+    expect(h.meta.recruitCandidates).toContain("staff_ren");
     h = stepWith(h, { command: { type: "hire_staff", staffId: "staff_ren" } }).state;
     h = stepWith(h, { command: { type: "train_staff", staffId: "staff_ren" } }).state;
     h = stepWith(h, {
@@ -575,11 +583,13 @@ describe("Wave 3B: Save-migration compatibility, depth-adaptive audio, and custo
 
     // Mutate with Wave 3B progression and verify full persistence round-trip
     let s = hydrateSimStateFromSave(migrated.data, "boat");
-    s = finalizeSimState({ ...s, meta: { ...s.meta, gold: 1200 } });
+    s = finalizeSimState({ ...s, meta: { ...s.meta, gold: 1800 } });
     s = stepWith(s, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.buyBlueprint("tranq_rifle") } }).state;
     s = stepWith(s, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.buyBlueprint("tranq_rifle") } }).state;
     s = stepWith(s, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.craftWeapon("tranq_rifle") } }).state;
     s = stepWith(s, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.craftTip("poison") } }).state;
+    // Legacy save had empty recruitCandidates: run Tier 0 ad first before hiring Maki & Hana
+    s = stepWith(s, { command: { type: "recruit_staff", tier: 0 } }).state;
     s = stepWith(s, { command: { type: "hire_staff", staffId: "staff_maki" } }).state;
     s = stepWith(s, { command: { type: "train_staff", staffId: "staff_maki" } }).state;
     s = stepWith(s, { command: { type: "hire_staff", staffId: "staff_hana" } }).state;

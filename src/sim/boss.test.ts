@@ -8,6 +8,7 @@ import {
   DEPTH_ZONE_BANDS,
   HEADLAMP_ACTIVATION_DEPTH_METERS,
   MEDIUM_DEPTH_SPECIES,
+  NIGHT_REEF_SPECIES,
   SHALLOWS_SPECIES,
   SUIT_DEPTH_GATES,
   TUNING,
@@ -235,7 +236,8 @@ describe("Wave 3A: depth zones, pressure gating, headlamp & sculpted cave reacha
     expect(MEDIUM_DEPTH_SPECIES.length).toBe(9);
     expect(DEPTHS_SPECIES.length).toBe(8);
     expect(BOSS_SPECIES.length).toBe(3);
-    expect(ALL_SPECIES.length).toBe(31);
+    expect(NIGHT_REEF_SPECIES.length).toBe(4);
+    expect(ALL_SPECIES.length).toBe(35);
 
     const seenIds = new Set<string>();
     for (const sp of ALL_SPECIES) {

@@ -618,7 +618,10 @@ export function applyWorkshopFirearmCommand(
   return null;
 }
 
-/** Deterministically run a staff recruitment ad tier to highlight up to 3 unhired candidates. */
+/**
+ * Deterministically run a staff recruitment ad tier to roll and expand the
+ * applicant pool (`meta.recruitCandidates`) up to `ad.maxStaffTier`.
+ */
 export function applyRecruitStaff(
   meta: MetaState,
   tier: 0 | 1 | 2,
@@ -628,32 +631,59 @@ export function applyRecruitStaff(
 ): { meta: MetaState; rngState: number } {
   const ad = RECRUIT_AD_TIERS.find((t) => t.tier === tier) ?? RECRUIT_AD_TIERS[0]!;
   const owned = new Set(meta.staff.map((s) => s.staffId));
+  const existing = meta.recruitCandidates.filter((id) => !owned.has(id) && Boolean(getStaffById(id)));
+  const existingSet = new Set(existing);
   const pool = SUSHI_STAFF_CATALOG.filter((s) => !owned.has(s.id) && s.tier <= ad.maxStaffTier);
   if (pool.length === 0 || meta.gold < ad.costGold) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
     return { meta, rngState };
   }
+
   const rng = new DeterministicRng(rngState);
-  const shuffled = [...pool];
-  for (let i = shuffled.length - 1; i > 0; i--) {
-    const j = rng.nextInt(0, i);
-    const tmp = shuffled[i]!;
-    shuffled[i] = shuffled[j]!;
-    shuffled[j] = tmp;
+  const shuffle = <T>(arr: readonly T[]): T[] => {
+    const out = arr.slice();
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = rng.nextInt(0, i);
+      const tmp = out[i]!;
+      out[i] = out[j]!;
+      out[j] = tmp;
+    }
+    return out;
+  };
+
+  // Prioritize newly unlocked higher-tier elites, then any other unseen eligible staff
+  const unseenAtTier = shuffle(pool.filter((s) => !existingSet.has(s.id) && s.tier === ad.maxStaffTier));
+  const unseenOther = shuffle(pool.filter((s) => !existingSet.has(s.id) && s.tier < ad.maxStaffTier));
+  const newlyAdded = [...unseenAtTier, ...unseenOther].slice(0, 2).map((s) => s.id);
+
+  let nextCandidates: string[];
+  if (newlyAdded.length > 0) {
+    nextCandidates = [...existing, ...newlyAdded].slice(0, 6);
+  } else {
+    // All eligible applicants up to this tier are already visible -> refresh ordering deterministically
+    const refreshed = shuffle(pool).slice(0, 3).map((s) => s.id);
+    const merged = [...existing];
+    for (const id of refreshed) {
+      if (!merged.includes(id)) merged.push(id);
+    }
+    nextCandidates = merged.slice(0, 6);
   }
-  const picked = shuffled.slice(0, 3).map((s) => s.id);
+
   events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_confirm", gain: 0.85 });
   return {
     meta: {
       ...meta,
       gold: meta.gold - ad.costGold,
-      recruitCandidates: picked,
+      recruitCandidates: nextCandidates,
     },
     rngState: rng.getState(),
   };
 }
 
-/** Hire a sushi bar staff member and auto-assign to their preferred role if a slot is free. */
+/**
+ * Hire a sushi bar staff member strictly from the current `recruitCandidates`
+ * applicant pool and auto-assign to their preferred role if a slot is free.
+ */
 export function applyHireStaff(
   meta: MetaState,
   staffId: string,
@@ -663,6 +693,10 @@ export function applyHireStaff(
   const def = getStaffById(staffId);
   if (!def) return meta;
   if (meta.staff.some((s) => s.staffId === staffId)) return meta;
+  if (!meta.recruitCandidates.includes(staffId)) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
   if (meta.gold < def.hireCostGold) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
     return meta;

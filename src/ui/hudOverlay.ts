@@ -25,19 +25,22 @@ import {
   ALL_SPECIES,
   ALL_WEAPONS,
   COOKSTA_RANK_PERKS,
+  DRINK_CATALOG,
   GEAR_UPGRADE_TRACKS,
   HARPOON_TIP_DEFS,
   MAX_HALL_STAFF,
   MAX_KITCHEN_STAFF,
   RECRUIT_AD_TIERS,
+  SIGNATURE_RECIPES,
   SPECIAL_EVENT_NIGHTS,
   SUSHI_RECIPES,
-  SUSHI_STAFF_CATALOG,
   TUNING,
   WORKSHOP_CMD,
+  canResearchRecipe,
   computeKitchenCookSpeedMultiplier,
   computeReputationRank,
   computeTotalActiveStaffWages,
+  getAvailableArtisanFlames,
   getBlueprintCount,
   getCookstaRankPerk,
   getDepthZoneById,
@@ -49,6 +52,7 @@ import {
   getHallStaffStats,
   getHarpoonTipLevel,
   getHarpoonTipTierSpec,
+  getMaxServingsFromPantry,
   getNextCookstaRankPerk,
   getNextGearTier,
   getNextHarpoonTipTierSpec,
@@ -59,6 +63,7 @@ import {
   getRecipeById,
   getRecipeEnhanceFilletCost,
   getRecipePrice,
+  getRecipeServingIngredients,
   getRecipeTaste,
   getSpecialEventNight,
   getSpeciesById,
@@ -69,6 +74,7 @@ import {
   getWeaponTierSpec,
   hasRequiredMaterials,
   isHeadlampActiveAtDepth,
+  isRecipeUnlocked,
   type MaterialRequirement,
 } from "../data/index.js";
 import {
@@ -77,6 +83,7 @@ import {
   computeServiceCombo,
   countPantryFillets,
   describeSushiContextPrompt,
+  evaluateMenuVariety,
   findNearbyWolfEelAnchor,
   getActiveBossHud,
   getBossDefinition,
@@ -87,6 +94,7 @@ import {
   getStoredBossTrophies,
   getStoredMaterials,
   getTotalMenuServings,
+  getWeatherDiningModifiers,
   pickQuickReleaseBagItem,
   type BossId,
 } from "../sim/index.js";
@@ -97,6 +105,7 @@ export interface HudCallbacks {
   onTriggerDroneExtract(): void;
   onBeginPromptInteract(pointerId: number): void;
   onTriggerQteDirection(side: -1 | 1): void;
+  onTriggerGrateStroke?(dir: -1 | 1): void;
   onUpdateSettings(partial: Partial<RenderSettings>): void;
   onSelectAssetPack(mode: AssetPackMode): void;
   onLoadCustomPack(): void;
@@ -134,6 +143,19 @@ function formatStars(count: number): string {
 
 function capitalize(word: string): string {
   return word.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatWeatherEffectBadge(weather: SimState["weather"]): string {
+  switch (weather) {
+    case "heavy_rain":
+      return "Heavy Rain · Storm Tuna & +15% Tips";
+    case "rain":
+      return "Rain · Shallows Tuna & +8% Tips";
+    case "fog":
+      return "Fog · Bonus Ore/Salvage & Stealth";
+    default:
+      return "Sunny · Clear Reef";
+  }
 }
 
 function renderMaterialCostHtml(
@@ -176,8 +198,8 @@ function formatTouchSushiPrompt(
       return { label: `TAP — ${clean}`, actCaption: "SERVE" };
     case "pour":
       return {
-        label: clean.toLowerCase().includes("kettle") ? "TAP — Pour Tea" : `TAP — ${clean}`,
-        actCaption: "POUR TEA",
+        label: clean.toLowerCase().includes("beer") ? "TAP — Pour Draft Beer" : clean.toLowerCase().includes("kettle") ? "TAP — Pour Tea" : `TAP — ${clean}`,
+        actCaption: clean.toLowerCase().includes("beer") ? "POUR BEER" : "POUR TEA",
       };
     case "clean":
       return { label: `HOLD — ${clean}`, actCaption: "HOLD BUS" };
@@ -208,7 +230,7 @@ export class HudOverlay {
   private lastTouchActCaption = "SERVE";
   private suppressSlotClickUntilMs = 0;
 
-  private boatTab: "upgrades" | "workshop" | "ledger" = "upgrades";
+  private boatTab: "upgrades" | "workshop" | "staff" | "ledger" = "upgrades";
   private sushiTab: "menu" | "staff" | "cooksta" = "menu";
   private debugOpen = false;
   private godO2Enabled = false;
@@ -450,7 +472,15 @@ export class HudOverlay {
         const name = getRecipeById(ev.recipeId)?.shortName ?? capitalize(ev.recipeId);
         this.pushToast(`Served ${name} · +${ev.gold}g (+${ev.tipGold}g tip)${ev.liked ? " ♥" : ""}`, 2100);
       } else if (ev.type === "drink_poured") {
-        const tag = ev.grade === "perfect" ? "PERFECT POUR!" : ev.grade === "good" ? "Good Tea" : "Messy Pour";
+        const drinkLabel = DRINK_CATALOG[ev.drink]?.name ?? capitalize(ev.drink);
+        const tag =
+          ev.grade === "perfect"
+            ? `PERFECT ${drinkLabel.toUpperCase()}!`
+            : ev.grade === "good"
+              ? `Good ${drinkLabel}`
+              : ev.drink === "draft_beer"
+                ? "Foamed-Over Beer"
+                : "Messy Pour";
         this.pushToast(`${tag} · +${ev.gold}g`, 2100);
       } else if (ev.type === "wasabi_alert") {
         this.pushToast(ev.level === "empty" ? "⚠ Wasabi EMPTY — plating halted!" : `Wasabi running low (${ev.charges}%)`, 2500);
@@ -464,7 +494,10 @@ export class HudOverlay {
         this.pushToast("Guest left impatiently! Combo dropped.", 2200);
       } else if (ev.type === "recipe_updated") {
         const name = getRecipeById(ev.recipeId)?.shortName ?? capitalize(ev.recipeId);
-        this.pushToast(`Enhanced ${name} to Lv.${ev.newLevel}!`, 2300);
+        this.pushToast(
+          ev.researched ? `Researched Signature Platter: ${name}!` : `Enhanced ${name} to Lv.${ev.newLevel}!`,
+          2500,
+        );
       } else if (ev.type === "staff_updated") {
         const staffName = getStaffById(ev.staffId)?.name ?? ev.staffId;
         const verb = ev.action === "hired" ? "joined Tide Lantern!" : ev.action === "trained" ? `trained to Lv.${ev.level}!` : "reassigned.";
@@ -495,6 +528,13 @@ export class HudOverlay {
       e.preventDefault();
       e.stopPropagation();
       this.callbacks.onTriggerQteDirection(qteBtn.dataset["touchQte"] === "left" ? -1 : 1);
+      return;
+    }
+    const grateBtn = target.closest<HTMLElement>("[data-touch-grate]");
+    if (grateBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.callbacks.onTriggerGrateStroke?.(grateBtn.dataset["touchGrate"] === "up" ? 1 : -1);
       return;
     }
     const promptBtn = target.closest<HTMLElement>("[data-touch-prompt-act]");
@@ -610,8 +650,7 @@ export class HudOverlay {
         const slot = this.latestState?.sushi?.menu[slotIndex];
         const recipe = getRecipeById(slot?.recipeId);
         if (!slot || !slot.recipeId || !recipe || !this.latestState) break;
-        const pantryFillets = this.latestState.meta.pantry[recipe.speciesId] ?? 0;
-        const extra = Math.floor(pantryFillets / recipe.filletsPerServing);
+        const extra = getMaxServingsFromPantry(recipe, this.latestState.meta.pantry);
         this.callbacks.onCommand({
           type: "set_menu_slot",
           slotIndex,
@@ -654,7 +693,9 @@ export class HudOverlay {
           if (slot.recipeId && slot.stockedServings > 0) {
             const rec = getRecipeById(slot.recipeId);
             if (rec) {
-              combined[rec.speciesId] = (combined[rec.speciesId] ?? 0) + slot.stockedServings * rec.filletsPerServing;
+              for (const ing of getRecipeServingIngredients(rec)) {
+                combined[ing.itemId] = (combined[ing.itemId] ?? 0) + slot.stockedServings * ing.quantity;
+              }
             }
             this.callbacks.onCommand({
               type: "set_menu_slot",
@@ -693,6 +734,10 @@ export class HudOverlay {
         break;
       case "tab_workshop":
         this.boatTab = "workshop";
+        this.lastSignature = "";
+        break;
+      case "tab_staff":
+        this.boatTab = "staff";
         this.lastSignature = "";
         break;
       case "tab_ledger":
@@ -736,6 +781,13 @@ export class HudOverlay {
         const recipeId = btn.dataset["recipe"];
         if (recipeId) {
           this.callbacks.onCommand({ type: "enhance_recipe", recipeId });
+        }
+        break;
+      }
+      case "research_recipe": {
+        const recipeId = btn.dataset["recipe"];
+        if (recipeId) {
+          this.callbacks.onCommand({ type: "research_recipe", recipeId });
         }
         break;
       }
@@ -901,6 +953,85 @@ export class HudOverlay {
     `;
   }
 
+  private renderStaffPanelHtml(state: SimState): string {
+    const hallCount = state.meta.staff.filter((s) => s.assignment === "hall").length;
+    const kitchenCount = state.meta.staff.filter((s) => s.assignment === "kitchen").length;
+    const activeWages = computeTotalActiveStaffWages(state.meta.staff);
+    const cookMult = computeKitchenCookSpeedMultiplier(state.meta.staff);
+    const hiredIds = new Set(state.meta.staff.map((s) => s.staffId));
+    const hiredRows =
+      state.meta.staff.length > 0
+        ? state.meta.staff
+            .map((entry) => {
+              const def = getStaffById(entry.staffId);
+              if (!def) return "";
+              const trainCost = getStaffTrainCostGold(def, entry.level);
+              const canTrain = trainCost !== null && state.meta.gold >= trainCost;
+              const wage = getStaffDailyWage(def, entry.level);
+              const hallStats = getHallStaffStats(def, entry.level);
+              const cookPct = Math.round(getStaffCookSpeedBonus(def, entry.level) * 100);
+              const autoWasabiTag = entry.level >= TUNING.sushi.hallStaffWasabiMinLevel ? " · Auto-Wasabi" : "";
+              return `
+                <div class="kd-menu-slot">
+                  <div class="kd-menu-info">
+                    <div class="kd-menu-title"><strong>${escapeHtml(def.name)}</strong> · ${escapeHtml(def.title)} <span style="color:#fbbf24;">Lv.${entry.level}</span></div>
+                    <div class="kd-menu-meta">Cook +${cookPct}% · Speed ${hallStats.moveSpeed.toFixed(1)}${hallStats.poursPerfectTea ? " · Perfect Drinks" : ""}${autoWasabiTag} · Wage ${wage}g</div>
+                  </div>
+                  <div class="kd-menu-controls">
+                    <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "kitchen" ? "kd-auto-on" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="kitchen">Kitchen</button>
+                    <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "hall" ? "kd-auto-on" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="hall">Hall</button>
+                    <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "unassigned" ? "kd-tab-active" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="unassigned">Off</button>
+                    <button type="button" class="kd-btn kd-btn-sm kd-btn-warm" data-action="train_staff" data-staff="${def.id}" ${!canTrain ? "disabled" : ""}>${trainCost !== null ? `Train ${trainCost}g` : "Max"}</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="kd-menu-slot empty"><span style="color:#a8a29e;font-size:12px;">No staff hired yet — review applicants or run a Recruitment Ad →</span></div>`;
+
+    // Strictly gate applicants to rolled recruitCandidates (no 0g catalog bypass)
+    const candidateIds = state.meta.recruitCandidates.filter((id) => !hiredIds.has(id));
+    const recruitCards = candidateIds
+      .map((id) => {
+        const def = getStaffById(id);
+        if (!def) return "";
+        const canHire = state.meta.gold >= def.hireCostGold;
+        const tierLabel = def.tier === 2 ? "Elite T2" : def.tier === 1 ? "Pro T1" : "Starter T0";
+        return `
+          <div class="kd-pantry-card" data-recruit-card="${def.id}">
+            <div class="kd-row">
+              <strong style="font-size:12px;">${escapeHtml(def.name)} (${capitalize(def.preferredRole)})</strong>
+              <span style="color:#fde047;font-size:11px;font-weight:800;">${tierLabel} · ${def.baseWageGold}g/n</span>
+            </div>
+            <div style="font-size:11px;color:#d6d3d1;margin-top:3px;">${escapeHtml(def.summary)}</div>
+            <button type="button" class="kd-btn kd-btn-sm ${canHire ? "kd-btn-accent" : ""}" style="width:100%;margin-top:6px;" data-action="hire_staff" data-staff="${def.id}" ${!canHire ? "disabled" : ""}>Hire · ${def.hireCostGold}g</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    const adBtns = RECRUIT_AD_TIERS.map(
+      (ad) => `<button type="button" class="kd-btn kd-btn-sm" data-action="recruit_staff" data-tier="${ad.tier}" ${state.meta.gold < ad.costGold ? "disabled" : ""} title="Scouts up to Tier ${ad.maxStaffTier} applicants">${escapeHtml(ad.label)} (${ad.costGold}g)</button>`,
+    ).join("");
+
+    return `
+      <div class="kd-prep-columns">
+        <div>
+          <div class="kd-prep-heading">Roster · Kitchen ${kitchenCount}/${MAX_KITCHEN_STAFF} (×${cookMult.toFixed(2)}) · Hall ${hallCount}/${MAX_HALL_STAFF} · Wages ${activeWages}g</div>
+          <div class="kd-menu-list">${hiredRows}</div>
+          <div style="font-size:11px;color:#a8a29e;margin-top:6px;">Hall staff Lv.${TUNING.sushi.hallStaffWasabiMinLevel}+ automatically grate wasabi below 30% &amp; prioritize dirty seats when crowded.</div>
+        </div>
+        <div>
+          <div class="kd-row" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+            <div class="kd-prep-heading" style="margin-bottom:0;">Applicants (${candidateIds.length})</div>
+            <div class="kd-chip-group" style="gap:4px;">${adBtns}</div>
+          </div>
+          <div class="kd-pantry-grid">${recruitCards || `<div class="kd-notice" style="grid-column:1/-1;margin:0;">No unhired applicants in pool — run a Recruitment Ad above to scout Tier 1–2 elites!</div>`}</div>
+        </div>
+      </div>
+    `;
+  }
+
   render(
     state: SimState,
     settings: RenderSettings,
@@ -1035,8 +1166,8 @@ export class HudOverlay {
               su.cookingSlots.map((c) => `${c.recipeId ?? ""}:${c.progressSec >= c.durationSec && c.durationSec > 0 ? 1 : 0}`).join(";"),
               su.activeQte
                 ? su.activeQte.kind === "pour_drink"
-                  ? `pour:${Math.round(su.activeQte.fillRatio * 100)}:${su.activeQte.pouring ? 1 : 0}:${su.activeQte.released ? 1 : 0}`
-                  : `wasabi:${Math.round(su.activeQte.progress * 100)}:${su.activeQte.completed ? 1 : 0}`
+                  ? `pour:${su.activeQte.drink}:${Math.round(su.activeQte.fillRatio * 100)}:${Math.round(su.activeQte.foamRatio * 100)}:${su.activeQte.pouring ? 1 : 0}:${su.activeQte.released ? 1 : 0}`
+                  : `wasabi:${Math.round(su.activeQte.progress * 100)}:${su.activeQte.expectedDir ?? 1}:${su.activeQte.rhythmStreak ?? 0}:${su.activeQte.completed ? 1 : 0}`
                 : describeSushiContextPrompt(su)?.label ?? "",
               activeToastCount,
               settings.showFpsOverlay ? measuredFps : 0,
@@ -1067,7 +1198,7 @@ export class HudOverlay {
               state.meta.recipes.map((r) => `${r.recipeId}:${r.level}`).join(","),
               state.meta.staff.map((s) => `${s.staffId}:${s.level}:${s.assignment}`).join(","),
               state.meta.recruitCandidates.join(","),
-              `${state.meta.reputation.rank}:${state.meta.reputation.likes}:${state.meta.reputation.highestDishTaste}`,
+              `${state.meta.reputation.rank}:${state.meta.reputation.likes}:${state.meta.reputation.highestDishTaste}:${state.meta.reputation.researchedRecipeCount}`,
               state.meta.lastDiveSummary
                 ? `${state.meta.lastDiveSummary.day}:${state.meta.lastDiveSummary.exitReason}:${state.meta.lastDiveSummary.goldFound}:${state.meta.lastDiveSummary.securedItems.length}`
                 : "",
@@ -1260,7 +1391,9 @@ export class HudOverlay {
                   </div>
                 `;
               })()
-            : `<div class="kd-ledger-list"><div class="kd-notice" style="grid-column:1/-1;margin:0 0 6px;font-size:11px;">Night Sushi Bar pays 2×+ (plus tips &amp; dish levels). Sell surplus pantry fillets at the dock below for 50% cash anytime.</div>${ALL_SPECIES.map((sp) => {
+            : this.boatTab === "staff"
+              ? `<div class="kd-boat-body-scroll">${this.renderStaffPanelHtml(state)}</div>`
+              : `<div class="kd-ledger-list"><div class="kd-notice" style="grid-column:1/-1;margin:0 0 6px;font-size:11px;">Night Sushi Bar pays 2×+ (plus tips &amp; dish levels). Sell surplus pantry fillets at the dock below for 50% cash anytime.</div>${ALL_SPECIES.map((sp) => {
               const rec = state.meta.discoveredSpecies[sp.id];
               const fillets = state.meta.pantry[sp.id] ?? 0;
               const dockSellUnit = fillets > 0 ? getDockFishFilletSellPrice(sp.id) : 0;
@@ -1312,7 +1445,7 @@ export class HudOverlay {
           <div class="kd-topbar">
             <div class="kd-chip-group">
               <div class="kd-chip">Day ${state.day} · ${capitalize(state.timeOfDay)}</div>
-              <div class="kd-chip">${capitalize(state.weather)}</div>
+              <div class="kd-chip">${escapeHtml(formatWeatherEffectBadge(state.weather))}</div>
               <div class="kd-chip kd-chip-gold">${state.meta.gold}g Gold</div>
               <div class="kd-chip">Pantry: ${totalFillets} fillets</div>
               ${totalTrophies > 0 ? `<div class="kd-chip">Trophies: ${totalTrophies}</div>` : ""}
@@ -1330,6 +1463,7 @@ export class HudOverlay {
               <div class="kd-tabs" style="margin-bottom:0;">
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "upgrades" ? "kd-tab-active" : ""}" data-action="tab_upgrades">iDiver Upgrades</button>
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "workshop" ? "kd-tab-active" : ""}" data-action="tab_workshop">Workshop (${state.meta.gear.ownedFirearmIds.length})</button>
+                <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "staff" ? "kd-tab-active" : ""}" data-action="tab_staff">Staff &amp; Recruit (${state.meta.staff.length})</button>
                 <button type="button" class="kd-btn kd-btn-sm ${this.boatTab === "ledger" ? "kd-tab-active" : ""}" data-action="tab_ledger">Catch Ledger (${Object.keys(state.meta.discoveredSpecies).length}/${ALL_SPECIES.length})</button>
               </div>
               ${
@@ -1806,12 +1940,22 @@ export class HudOverlay {
       const totalFillets = countPantryFillets(state.meta.pantry);
       const durationSec = Math.round(su.totalTicks / SIM_TICK_HZ);
       const activeEvent = getSpecialEventNight(state.day, state.meta.reputation.rank);
+      const variety = evaluateMenuVariety(su.menu);
+      const weatherMods = getWeatherDiningModifiers(state.weather);
+      const artisanFlames = getAvailableArtisanFlames(state.meta);
       const hallCount = state.meta.staff.filter((s) => s.assignment === "hall").length;
       const kitchenCount = state.meta.staff.filter((s) => s.assignment === "kitchen").length;
-      const activeWages = computeTotalActiveStaffWages(state.meta.staff);
-      const cookMult = computeKitchenCookSpeedMultiplier(state.meta.staff);
       const eligibleRank = computeReputationRank(state.meta.reputation.likes, state.meta.reputation.highestDishTaste);
       const canRankUp = getRankIndex(eligibleRank) > getRankIndex(state.meta.reputation.rank);
+
+      const varietyBadgeHtml =
+        variety.varietyCount >= 4
+          ? `<div class="kd-notice" style="margin:0 0 8px;border-color:rgba(134,239,172,0.55);color:#bbf7d0;">★ Menu Variety Bonus (${variety.varietyCount} dishes): +25% Tips &amp; Satisfaction · Connoisseur Likes Boost!</div>`
+          : variety.varietyCount === 3
+            ? `<div class="kd-notice" style="margin:0 0 8px;border-color:rgba(253,224,71,0.5);color:#fef08a;">★ Menu Variety Bonus (3 dishes): +15% Tips &amp; Satisfaction · Add 1 more dish for +25%!</div>`
+            : variety.fatigueLevel > 0
+              ? `<div class="kd-notice" style="margin:0 0 8px;border-color:rgba(251,113,133,0.65);color:#fecdd3;">⚠ 1-Dish Auto-Supply Fatigue: Tier 2–3 guests crave variety &amp; may balk (−${Math.round((1 - variety.tipMultiplier) * 100)}% tips). Stock 3+ distinct dishes!</div>`
+              : `<div class="kd-notice" style="margin:0 0 8px;font-size:11px;">Curate 3 distinct dishes for +15% tips/satisfaction, or 4–5 dishes for +25%!</div>`;
 
       const slotsHtml = su.menu
         .map((slot) => {
@@ -1819,23 +1963,23 @@ export class HudOverlay {
           if (!rec) {
             return `
               <div class="kd-menu-slot empty">
-                <span style="color:#a8a29e;font-size:12px;">Slot ${slot.slotIndex + 1} · Empty — pick fish from cold pantry</span>
+                <span style="color:#a8a29e;font-size:12px;">Slot ${slot.slotIndex + 1} · Empty — pick fish or signature platter from pantry</span>
               </div>
             `;
           }
           const lv = getRecipeLevel(state.meta, rec.id);
-          const reserveFillets = state.meta.pantry[rec.speciesId] ?? 0;
-          const canInc = reserveFillets >= rec.filletsPerServing;
+          const extraServings = getMaxServingsFromPantry(rec, state.meta.pantry);
+          const canInc = extraServings >= 1;
           const isFeatured = activeEvent?.featuredRecipeId === rec.id;
           return `
             <div class="kd-menu-slot">
               <div class="kd-menu-info">
                 <div class="kd-menu-title">
                   <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>
-                  <strong>${escapeHtml(rec.name)}</strong> <span style="color:#fbbf24;font-size:11px;">Lv.${lv}</span>${isFeatured ? ` <span class="kd-combo-pill">VIP</span>` : ""}
+                  <strong>${escapeHtml(rec.name)}</strong> <span style="color:#fbbf24;font-size:11px;">Lv.${lv}</span>${rec.isSignature ? ` <span class="kd-combo-pill">SIG</span>` : ""}${rec.isNocturnal ? ` <span class="kd-combo-pill" style="background:#312e81;color:#c7d2fe;">NIGHT</span>` : ""}${isFeatured ? ` <span class="kd-combo-pill">VIP</span>` : ""}
                 </div>
                 <div class="kd-menu-meta">
-                  <span style="color:#fde047;">${slot.unitPriceGold}g</span> · Taste ${slot.tasteValue} · Reserve ${reserveFillets} fillet${reserveFillets === 1 ? "" : "s"}
+                  <span style="color:#fde047;">${slot.unitPriceGold}g</span> · Taste ${slot.tasteValue} · Reserve ${extraServings} serving${extraServings === 1 ? "" : "s"}
                 </div>
               </div>
               <div class="kd-menu-controls">
@@ -1853,9 +1997,11 @@ export class HudOverlay {
 
       const stockedRecipes = SUSHI_RECIPES.filter(
         (r) =>
-          (state.meta.pantry[r.speciesId] ?? 0) > 0 ||
-          su.menu.some((m) => m.recipeId === r.id) ||
-          getRecipeLevel(state.meta, r.id) > 1,
+          isRecipeUnlocked(state.meta, r) &&
+          (getMaxServingsFromPantry(r, state.meta.pantry) > 0 ||
+            (state.meta.pantry[r.speciesId] ?? 0) > 0 ||
+            su.menu.some((m) => m.recipeId === r.id) ||
+            getRecipeLevel(state.meta, r.id) > 1),
       ).sort((a, b) => b.basePriceGold - a.basePriceGold);
 
       const pantryHtml =
@@ -1863,26 +2009,38 @@ export class HudOverlay {
           ? stockedRecipes
               .map((rec) => {
                 const fillets = state.meta.pantry[rec.speciesId] ?? 0;
+                const availServings = getMaxServingsFromPantry(rec, state.meta.pantry);
                 const lv = getRecipeLevel(state.meta, rec.id);
                 const price = getEffectiveMenuRecipePrice(rec, lv, activeEvent);
                 const taste = getRecipeTaste(rec, lv);
                 const nextPrice = getRecipePrice(rec, lv + 1);
                 const nextTaste = getRecipeTaste(rec, lv + 1);
                 const enhanceCost = getRecipeEnhanceFilletCost(rec, lv);
-                const canAdd = fillets >= rec.filletsPerServing;
+                const canAdd = availServings >= 1;
                 const canEnhance = enhanceCost !== null && fillets >= enhanceCost;
+                const extraIngHtml =
+                  rec.extraIngredients && rec.extraIngredients.length > 0
+                    ? `<div style="font-size:10px;color:#67e8f9;margin-top:2px;">+ ${rec.extraIngredients
+                        .map((ex) => {
+                          const have = Math.floor(state.meta.pantry[ex.itemId] ?? 0);
+                          const label = getOreSalvageLabel(ex.itemId) ?? getSpeciesById(ex.itemId)?.name ?? capitalize(ex.itemId);
+                          return `${escapeHtml(label)} ${have}/${ex.quantity}`;
+                        })
+                        .join(" · ")}</div>`
+                    : "";
                 return `
                   <div class="kd-pantry-card">
                     <div class="kd-row">
                       <span style="font-weight:800;font-size:12px;">
-                        <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>${escapeHtml(rec.shortName)} <span style="color:#fbbf24;">Lv.${lv}</span>
+                        <span class="kd-menu-dot" style="background:${rec.accentHex};"></span>${escapeHtml(rec.shortName)} <span style="color:#fbbf24;">Lv.${lv}</span>${rec.isSignature ? ` <span style="color:#c084fc;font-size:10px;">★SIG</span>` : ""}
                       </span>
                       <span style="color:#fde047;font-weight:800;font-size:12px;">${price}g</span>
                     </div>
                     <div class="kd-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
                       <span>Taste ${taste} · ${rec.filletsPerServing}f/dish</span>
-                      <span>Stock: <strong>${fillets}</strong></span>
+                      <span>Ready: <strong>${availServings}</strong> (${fillets}f)</span>
                     </div>
+                    ${extraIngHtml}
                     ${enhanceCost !== null ? `<div style="font-size:10px;color:#86efac;margin-top:2px;">Lv.${lv + 1}: ${nextPrice}g · Taste ${nextTaste}</div>` : `<div style="font-size:10px;color:#fde047;margin-top:2px;">MAX LEVEL</div>`}
                     <div class="kd-row" style="gap:4px;margin-top:6px;">
                       <button type="button" class="kd-btn kd-btn-sm kd-btn-warm" style="flex:1;" data-action="menu_add_recipe" data-recipe="${rec.id}" ${!canAdd ? "disabled" : ""}>+ Serve</button>
@@ -1894,79 +2052,33 @@ export class HudOverlay {
               .join("")
           : `<div class="kd-notice" style="grid-column:1/-1;margin:0;">Your cold pantry is empty today! Skip evening to return to morning dive and harvest fresh Blue Hole fish.</div>`;
 
-      const staffBodyHtml = (() => {
-        const hiredIds = new Set(state.meta.staff.map((s) => s.staffId));
-        const hiredRows =
-          state.meta.staff.length > 0
-            ? state.meta.staff
-                .map((entry) => {
-                  const def = getStaffById(entry.staffId);
-                  if (!def) return "";
-                  const trainCost = getStaffTrainCostGold(def, entry.level);
-                  const canTrain = trainCost !== null && state.meta.gold >= trainCost;
-                  const wage = getStaffDailyWage(def, entry.level);
-                  const hallStats = getHallStaffStats(def, entry.level);
-                  const cookPct = Math.round(getStaffCookSpeedBonus(def, entry.level) * 100);
-                  return `
-                    <div class="kd-menu-slot">
-                      <div class="kd-menu-info">
-                        <div class="kd-menu-title"><strong>${escapeHtml(def.name)}</strong> · ${escapeHtml(def.title)} <span style="color:#fbbf24;">Lv.${entry.level}</span></div>
-                        <div class="kd-menu-meta">Cook +${cookPct}% · Speed ${hallStats.moveSpeed.toFixed(1)}${hallStats.poursPerfectTea ? " · Perfect Tea" : ""} · Wage ${wage}g</div>
-                      </div>
-                      <div class="kd-menu-controls">
-                        <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "kitchen" ? "kd-auto-on" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="kitchen">Kitchen</button>
-                        <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "hall" ? "kd-auto-on" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="hall">Hall</button>
-                        <button type="button" class="kd-btn kd-btn-sm ${entry.assignment === "unassigned" ? "kd-tab-active" : ""}" data-action="assign_staff" data-staff="${def.id}" data-role="unassigned">Off</button>
-                        <button type="button" class="kd-btn kd-btn-sm kd-btn-warm" data-action="train_staff" data-staff="${def.id}" ${!canTrain ? "disabled" : ""}>${trainCost !== null ? `Train ${trainCost}g` : "Max"}</button>
-                      </div>
-                    </div>
-                  `;
-                })
-                .join("")
-            : `<div class="kd-menu-slot empty"><span style="color:#a8a29e;font-size:12px;">No staff hired yet — recruit a Kitchen helper or Hall server →</span></div>`;
+      const lockedSignatures = SIGNATURE_RECIPES.filter((r) => !isRecipeUnlocked(state.meta, r));
+      const researchHtml =
+        lockedSignatures.length > 0
+          ? `<div class="kd-prep-heading" style="margin-top:10px;color:#e9d5ff;">Signature Platter Research · 🔥 ${artisanFlames} Artisan Flame${artisanFlames === 1 ? "" : "s"} Ready</div>
+             <div class="kd-pantry-grid">${lockedSignatures
+               .map((rec) => {
+                 const canUnlock = canResearchRecipe(state.meta, rec);
+                 const goldCost = rec.researchCostGold ?? 0;
+                 const minLikes = rec.researchMinLikes ?? 0;
+                 const matHtml = renderMaterialCostHtml(rec.researchMaterials, state.meta.pantry);
+                 return `
+                   <div class="kd-pantry-card" style="border-color:rgba(192,132,252,0.45);">
+                     <div class="kd-row">
+                       <strong style="font-size:12px;"><span class="kd-menu-dot" style="background:${rec.accentHex};"></span>${escapeHtml(rec.shortName)}</strong>
+                       <span style="color:#fde047;font-size:11px;font-weight:800;">${rec.basePriceGold}g · T${rec.baseTaste}</span>
+                     </div>
+                     <div style="font-size:10px;color:#d6d3d1;margin-top:2px;">${escapeHtml(rec.description ?? "Signature multi-ingredient platter")}</div>
+                     <div style="font-size:10px;color:#fbcfe8;margin-top:2px;">Req: ${goldCost}g · ${minLikes} ♥ · 1 Flame</div>
+                     ${matHtml}
+                     <button type="button" class="kd-btn kd-btn-sm ${canUnlock ? "kd-btn-accent" : ""}" style="width:100%;margin-top:5px;" data-action="research_recipe" data-recipe="${rec.id}" ${!canUnlock ? "disabled" : ""}>Research · ${goldCost}g</button>
+                   </div>
+                 `;
+               })
+               .join("")}</div>`
+          : "";
 
-        const candidateIds =
-          state.meta.recruitCandidates.length > 0
-            ? state.meta.recruitCandidates.filter((id) => !hiredIds.has(id))
-            : SUSHI_STAFF_CATALOG.filter((s) => !hiredIds.has(s.id)).map((s) => s.id);
-        const recruitCards = candidateIds
-          .map((id) => {
-            const def = getStaffById(id);
-            if (!def) return "";
-            const canHire = state.meta.gold >= def.hireCostGold;
-            return `
-              <div class="kd-pantry-card">
-                <div class="kd-row">
-                  <strong style="font-size:12px;">${escapeHtml(def.name)} (${capitalize(def.preferredRole)})</strong>
-                  <span style="color:#fde047;font-size:11px;font-weight:800;">${def.baseWageGold}g/night</span>
-                </div>
-                <div style="font-size:11px;color:#d6d3d1;margin-top:3px;">${escapeHtml(def.summary)}</div>
-                <button type="button" class="kd-btn kd-btn-sm ${canHire ? "kd-btn-accent" : ""}" style="width:100%;margin-top:6px;" data-action="hire_staff" data-staff="${def.id}" ${!canHire ? "disabled" : ""}>Hire · ${def.hireCostGold}g</button>
-              </div>
-            `;
-          })
-          .join("");
-
-        const adBtns = RECRUIT_AD_TIERS.map(
-          (ad) => `<button type="button" class="kd-btn kd-btn-sm" data-action="recruit_staff" data-tier="${ad.tier}" ${state.meta.gold < ad.costGold ? "disabled" : ""}>${escapeHtml(ad.label)} (${ad.costGold}g)</button>`,
-        ).join("");
-
-        return `
-          <div class="kd-prep-columns">
-            <div>
-              <div class="kd-prep-heading">Roster · Kitchen ${kitchenCount}/${MAX_KITCHEN_STAFF} (×${cookMult.toFixed(2)}) · Hall ${hallCount}/${MAX_HALL_STAFF} · Wages ${activeWages}g</div>
-              <div class="kd-menu-list">${hiredRows}</div>
-            </div>
-            <div>
-              <div class="kd-row" style="margin-bottom:6px;">
-                <div class="kd-prep-heading" style="margin-bottom:0;">Applicants</div>
-                <div class="kd-chip-group" style="gap:4px;">${adBtns}</div>
-              </div>
-              <div class="kd-pantry-grid">${recruitCards || `<div class="kd-notice" style="grid-column:1/-1;margin:0;">Full roster hired!</div>`}</div>
-            </div>
-          </div>
-        `;
-      })();
+      const staffBodyHtml = this.renderStaffPanelHtml(state);
 
       const cookstaBodyHtml = (() => {
         const curPerk = getCookstaRankPerk(state.meta.reputation.rank);
@@ -2013,7 +2125,7 @@ export class HudOverlay {
 
       const prepMainHtml =
         this.sushiTab === "menu"
-          ? `<div class="kd-prep-columns">
+          ? `${varietyBadgeHtml}<div class="kd-prep-columns">
               <div>
                 <div class="kd-prep-heading">Menu Slots (1–5) · Unsold manual servings wasted at close (Auto refills 1 at a time)</div>
                 <div class="kd-menu-list">${slotsHtml}</div>
@@ -2021,6 +2133,7 @@ export class HudOverlay {
               <div>
                 <div class="kd-prep-heading">Cold Pantry · Add or Enhance with Surplus Fillets</div>
                 <div class="kd-pantry-grid">${pantryHtml}</div>
+                ${researchHtml}
               </div>
             </div>`
           : this.sushiTab === "staff"
@@ -2035,6 +2148,7 @@ export class HudOverlay {
               <div class="kd-chip kd-chip-gold">${state.meta.gold}g Bank</div>
               <div class="kd-chip kd-chip-warm">Cooksta: ${capitalize(state.meta.reputation.rank)} (${state.meta.reputation.likes} ♥ · ${su.seats.length} seats)</div>
               <div class="kd-chip">Pantry: ${totalFillets} fillets</div>
+              ${weatherMods.tipMultiplier > 1 || state.weather === "fog" ? `<div class="kd-chip" style="border-color:#7dd3fc;color:#bae6fd;">${escapeHtml(formatWeatherEffectBadge(state.weather))}</div>` : ""}
               ${activeEvent ? `<div class="kd-chip" style="border-color:${activeEvent.accentHex};color:${activeEvent.accentHex};">★ ${escapeHtml(activeEvent.name)} (${activeEvent.priceMultiplier}×)</div>` : ""}
             </div>
             <div class="kd-chip-group">
@@ -2087,54 +2201,99 @@ export class HudOverlay {
       const waitingTea = su.customers.filter((c) => c.state === "waiting_drink").length;
       const trayText =
         su.server.tray.length > 0
-          ? su.server.tray.map((item) => getRecipeById(item.recipeOrDrinkId)?.shortName ?? item.recipeOrDrinkId).join(" + ")
+          ? su.server.tray
+              .map((item) =>
+                item.kind === "drink"
+                  ? (DRINK_CATALOG[item.recipeOrDrinkId as "green_tea" | "draft_beer"]?.name ?? capitalize(item.recipeOrDrinkId))
+                  : (getRecipeById(item.recipeOrDrinkId)?.shortName ?? item.recipeOrDrinkId),
+              )
+              .join(" + ")
           : "Empty";
 
       let bottomHtml = "";
       let nextActCaption = "SERVE";
       if (su.activeQte?.kind === "pour_drink") {
-        nextActCaption = "HOLD POUR";
-        const pct = Math.max(0, Math.min(100, su.activeQte.fillRatio * 100));
-        const inSweet = su.activeQte.fillRatio >= TUNING.sushi.pourSweetMin && su.activeQte.fillRatio <= TUNING.sushi.pourSweetMax;
+        const isBeer = su.activeQte.drink === "draft_beer";
+        nextActCaption = isBeer ? "HOLD TAP" : "HOLD POUR";
+        const fillPct = Math.max(0, Math.min(100, su.activeQte.fillRatio * 100));
+        const foamPct = Math.max(0, Math.min(100 - fillPct, su.activeQte.foamRatio * 100));
+        const totalRatio = su.activeQte.fillRatio + su.activeQte.foamRatio;
+        const foamOver = isBeer && (totalRatio > 1.0 || su.activeQte.foamRatio > TUNING.sushi.beerFoamOverLimit);
+        const inSweet = isBeer
+          ? !foamOver &&
+            su.activeQte.fillRatio >= TUNING.sushi.beerSweetFillMin &&
+            su.activeQte.fillRatio <= TUNING.sushi.beerSweetFillMax &&
+            su.activeQte.foamRatio >= TUNING.sushi.beerSweetFoamMin &&
+            su.activeQte.foamRatio <= TUNING.sushi.beerSweetFoamMax &&
+            totalRatio >= 0.76 &&
+            totalRatio <= 0.98
+          : su.activeQte.fillRatio >= TUNING.sushi.pourSweetMin && su.activeQte.fillRatio <= TUNING.sushi.pourSweetMax;
+        const pourBarHtml = isBeer
+          ? `<div class="kd-pour-track" data-qte-drink="draft_beer">
+               <div class="kd-pour-good" style="left:58%;width:40%;"></div>
+               <div class="kd-pour-sweet" style="left:76%;width:22%;"></div>
+               <div class="kd-pour-fill ${inSweet ? "sweet" : ""}" style="width:${fillPct.toFixed(1)}%;background:${foamOver ? "#ef4444" : "#f59e0b"};"></div>
+               <div class="kd-pour-foam" style="position:absolute;top:0;bottom:0;left:${fillPct.toFixed(1)}%;width:${foamPct.toFixed(1)}%;background:${foamOver ? "#fda4af" : "#fefce8"};opacity:0.95;border-radius:0 4px 4px 0;"></div>
+             </div>`
+          : `<div class="kd-pour-track" data-qte-drink="green_tea">
+               <div class="kd-pour-good"></div>
+               <div class="kd-pour-sweet"></div>
+               <div class="kd-pour-fill ${inSweet ? "sweet" : ""}" style="width:${fillPct.toFixed(1)}%;"></div>
+             </div>`;
         bottomHtml = `
           <div class="kd-qte-card kd-qte-warm kd-qte-wide"${touchActive ? " data-touch-prompt-act" : ""}>
-            <div class="kd-qte-title">🍵 GREEN TEA POUR · ${Math.round(pct)}%</div>
-            <div class="kd-pour-track">
-              <div class="kd-pour-good"></div>
-              <div class="kd-pour-sweet"></div>
-              <div class="kd-pour-fill ${inSweet ? "sweet" : ""}" style="width:${pct.toFixed(1)}%;"></div>
-            </div>
+            <div class="kd-qte-title">${
+              isBeer
+                ? `🍺 DRAFT BEER POUR · ${Math.round(fillPct)}% + ${Math.round(su.activeQte.foamRatio * 100)}% Foam${foamOver ? " · ⚠ FOAM OVER!" : ""}`
+                : `🍵 GREEN TEA POUR · ${Math.round(fillPct)}%`
+            }</div>
+            ${pourBarHtml}
             <div style="font-size:11px;color:#fef3c7;margin-top:5px;">
               ${
                 su.activeQte.released
-                  ? "Checking cup balance…"
-                  : touchActive
-                    ? "HOLD BELOW OR SERVE TO POUR — RELEASE IN GREEN (72%–88%)!"
-                    : "HOLD SPACE / CLICK / S TO POUR — RELEASE IN GREEN (72%–88%)!"
+                  ? isBeer
+                    ? "Settling golden head onto tray…"
+                    : "Placing hot cup onto tray…"
+                  : isBeer
+                    ? touchActive
+                      ? "HOLD TO POUR DRAFT BEER — RELEASE FOR 62%–78% LIQUID + CREAMY HEAD (NO FOAM-OVER)!"
+                      : "HOLD SPACE / CLICK / S TO POUR BEER — RELEASE BEFORE FOAM-OVER (76%–98% TOTAL)!"
+                    : touchActive
+                      ? "HOLD BELOW OR SERVE TO POUR — RELEASE IN GREEN (72%–88%)!"
+                      : "HOLD SPACE / CLICK / S TO POUR — RELEASE IN GREEN (72%–88%)!"
               }
             </div>
-            ${touchActive && !su.activeQte.released ? `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>HOLD — Pour Tea</button>` : ""}
+            ${touchActive && !su.activeQte.released ? `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>HOLD — Pour ${isBeer ? "Draft Beer" : "Tea"}</button>` : ""}
           </div>
         `;
       } else if (su.activeQte?.kind === "grate_wasabi") {
-        nextActCaption = "HOLD GRATE";
+        nextActCaption = "GRATE";
         const pct = Math.max(0, Math.min(100, su.activeQte.progress * 100));
+        const expDir = su.activeQte.expectedDir ?? 1;
+        const streak = su.activeQte.rhythmStreak ?? 0;
         bottomHtml = `
-          <div class="kd-qte-card kd-qte-warm kd-qte-wide"${touchActive ? " data-touch-prompt-act" : ""}>
-            <div class="kd-qte-title">🌿 WASABI GRATER · ${su.wasabiCharges}% / ${su.maxWasabiCharges}%</div>
+          <div class="kd-qte-card kd-qte-warm kd-qte-wide" data-qte-wasabi="active">
+            <div class="kd-qte-title">🌿 WASABI GRATER · ${su.wasabiCharges}% / ${su.maxWasabiCharges}%${streak >= 2 ? ` · 🔥 RHYTHM ×${streak}` : ""}</div>
             <div class="kd-bar-track" style="height:14px;">
               <div class="kd-bar-fill kd-bar-wasabi" style="width:${pct.toFixed(1)}%;"></div>
             </div>
-            <div style="font-size:11px;color:#dcfce7;margin-top:5px;">
+            <div style="font-size:12px;color:#dcfce7;margin-top:6px;font-weight:700;">
               ${
                 su.activeQte.completed
                   ? "Fresh mound ready!"
                   : touchActive
-                    ? "HOLD OR TAP BELOW TO GRATE FRESH WASABI!"
-                    : "TAP SPACE / W–S (OR HOLD SPACE) TO GRIND FRESH WASABI!"
+                    ? `ALTERNATE STROKES: TAP ${expDir === 1 ? "▲ UP" : "▼ DOWN"}!`
+                    : `ALTERNATE W / S (OR ↑ / ↓) — NEXT STROKE: ${expDir === 1 ? "▲ W / UP" : "▼ S / DOWN"}`
               }
             </div>
-            ${touchActive && !su.activeQte.completed ? `<button type="button" class="kd-btn kd-btn-primary kd-qte-touch-btn" data-touch-prompt-act>HOLD — Grate Wasabi</button>` : ""}
+            ${
+              touchActive && !su.activeQte.completed
+                ? `<div class="kd-qte-touch-row">
+                     <button type="button" class="kd-btn kd-qte-touch-btn ${expDir === 1 ? "kd-btn-primary" : ""}" data-touch-grate="up">▲ GRATE UP</button>
+                     <button type="button" class="kd-btn kd-qte-touch-btn ${expDir === -1 ? "kd-btn-primary" : ""}" data-touch-grate="down">▼ GRATE DOWN</button>
+                   </div>`
+                : ""
+            }
           </div>
         `;
       } else {
@@ -2143,7 +2302,9 @@ export class HudOverlay {
           bottomHtml += `<div class="kd-prompt-pill kd-prompt-danger">⚠ WASABI EMPTY — HEAD FAR LEFT TO GRATE!</div>`;
         }
         if (prompt) {
-          if (touchActive) {
+          if (prompt.kind === "hint") {
+            bottomHtml += `<div class="kd-station-hint">${escapeHtml(prompt.label)}</div>`;
+          } else if (touchActive) {
             const mapped = formatTouchSushiPrompt(prompt.kind, prompt.label);
             nextActCaption = mapped.actCaption;
             bottomHtml += `<button type="button" class="kd-prompt-pill kd-prompt-warm kd-prompt-interactive" data-touch-prompt-act>${escapeHtml(mapped.label)}</button>`;
@@ -2157,8 +2318,8 @@ export class HudOverlay {
               : "";
           bottomHtml += `<div class="kd-station-hint">${
             touchActive
-              ? `Wasabi (Left) · Pass (${su.passPlates.length} ready) · Tea (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote}`
-              : `Wasabi [Left] · Pass (${su.passPlates.length} ready) · Tea (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote} · Bus [Space]`
+              ? `Wasabi (Left) · Pass (${su.passPlates.length} ready) · Drinks (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote}`
+              : `Wasabi [Left] · Pass (${su.passPlates.length} ready) · Drinks (${waitingTea} waiting) · Seats 1–${su.seats.length}${staffNote} · Bus [Space]`
           }</div>`;
         }
       }
@@ -2208,7 +2369,7 @@ export class HudOverlay {
               <span>Dishes ${su.dishesServed}</span>
             </div>
             <div class="kd-row kd-sushi-meta-row" style="font-size:11px;color:#d6d3d1;margin-top:3px;">
-              <span>Tea ${su.drinksServed}${su.perfectPours > 0 ? ` (${su.perfectPours}★)` : ""}</span>
+              <span>Drinks ${su.drinksServed}${su.perfectPours > 0 ? ` (${su.perfectPours}★)` : ""}</span>
               <span class="kd-tray-label">Tray: ${escapeHtml(trayText)}</span>
             </div>
           </div>
@@ -2250,7 +2411,7 @@ export class HudOverlay {
             </div>
             <div class="kd-catch-rows">
               <div class="kd-catch-row"><span>Dishes Served</span><strong>${sum?.dishesServed ?? 0}</strong></div>
-              <div class="kd-catch-row"><span>Green Teas Poured</span><strong>${sum?.drinksServed ?? 0} (${sum?.perfectPours ?? 0} perfect)</strong></div>
+              <div class="kd-catch-row"><span>Drinks Poured</span><strong>${sum?.drinksServed ?? 0} (${sum?.perfectPours ?? 0} perfect)</strong></div>
               <div class="kd-catch-row"><span>Satisfied / Walkouts</span><strong>${sum?.customersSatisfied ?? 0} happy · ${sum?.customersWalkedOut ?? 0} left</strong></div>
               <div class="kd-catch-row"><span>Unsold &amp; Wasted Portions</span><strong style="color:${(sum?.dishesWasted ?? 0) > 0 ? "#fda4af" : "#86efac"};">${sum?.dishesWasted ?? 0}</strong></div>
               <div class="kd-catch-row"><span>Operating Expense</span><strong style="color:#fda4af;">−${sum?.operatingExpenseGold ?? 0}g</strong></div>

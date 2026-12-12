@@ -32,15 +32,20 @@ import {
   GEAR_UPGRADE_TRACKS,
   ORE_SALVAGE_CATALOG,
   RANK_ORDER,
+  RECRUIT_AD_TIERS,
+  SIGNATURE_RECIPES,
+  STARTER_RECRUIT_CANDIDATES,
   SUSHI_RECIPES,
   TUNING,
   WORKSHOP_CMD,
+  canResearchRecipe,
   deriveDiveStats,
   encodeHarpoonTip,
   getBlueprintCount,
   getEffectiveMenuRecipePrice,
   getHarpoonTipLevel,
   getMaxGearLevel,
+  getMaxServingsFromPantry,
   getMinGearLevel,
   getNextGearTier,
   getNextHarpoonTipTierSpec,
@@ -54,6 +59,7 @@ import {
   getWeaponById,
   harpoonTipKey,
   hasRequiredMaterials,
+  isRecipeUnlocked,
   weaponTierKey,
 } from "../src/data/index.js";
 import {
@@ -65,6 +71,8 @@ import {
   applyClaimRankUp,
   applyEnhanceRecipe,
   applyHireStaff,
+  applyRecruitStaff,
+  applyResearchRecipe,
   applySellPantryFish,
   applySetMenuSlot,
   applyTrainStaff,
@@ -103,8 +111,15 @@ const ARCHETYPES: readonly ArchetypeName[] = [
 ];
 
 const RUNS_PER_ARCHETYPE = 30;
-const ECONOMY_CAMPAIGNS = 30;
+const ECONOMY_CAMPAIGNS_PER_ARCHETYPE = 8;
 const ECONOMY_DAYS = 10;
+
+type EconomyArchetype = "Variety Chef" | "1-Dish Cheeser" | "Night Diver";
+const ECONOMY_ARCHETYPES: readonly EconomyArchetype[] = [
+  "Variety Chef",
+  "1-Dish Cheeser",
+  "Night Diver",
+];
 const BOSS_IDS: readonly BossId[] = [
   "boss_giant_squid",
   "boss_wolf_eel",
@@ -161,7 +176,24 @@ interface DaySnapshot {
   readonly oreConsumed: number;
   readonly maxDishLevel: number;
   readonly dockSalesGold: number;
+  readonly totalWaste: number;
+  readonly researchedCount: number;
   readonly cashSoftlock: boolean;
+}
+
+interface EconomyArchetypeSummary {
+  readonly archetype: EconomyArchetype;
+  readonly campaigns: number;
+  readonly day10AvgBankGold: number;
+  readonly day10AvgCumGold: number;
+  readonly avgNightProfit: number;
+  readonly avgHighestTaste: number;
+  readonly modalRank: ReputationRank;
+  readonly avgRankIndex: number;
+  readonly avgLikes: number;
+  readonly avgTotalWaste: number;
+  readonly avgResearched: number;
+  readonly avgGearProgPct: number;
 }
 
 interface EconomyDaySummary {
@@ -1025,17 +1057,21 @@ const GEAR_UPGRADE_PRIORITY: readonly GearUpgradeKey[] = [
   "knifeLevel",
 ];
 
-/** Zone ore nodes mirroring `src/sim/worldGen.ts` pickup depth bands. */
+/** Zone ore & culinary seasoning nodes mirroring `src/sim/worldGen.ts` pickup depth bands. */
 const ZONE_ORE_NODES: readonly {
   readonly itemId: string;
   readonly minSafeDepth: number;
   readonly bountyGold: number;
   readonly chance: number;
+  readonly isCulinary?: boolean;
 }[] = [
+  { itemId: "sea_kelp", minSafeDepth: 50, bountyGold: 12, chance: 0.78, isCulinary: true },
+  { itemId: "brine_sea_salt", minSafeDepth: 50, bountyGold: 18, chance: 0.65, isCulinary: true },
   { itemId: "copper_ore", minSafeDepth: 50, bountyGold: 28, chance: 0.85 },
   { itemId: "iron_ore", minSafeDepth: 80, bountyGold: 42, chance: 0.82 },
   { itemId: "silver_ore", minSafeDepth: 150, bountyGold: 56, chance: 0.88 },
   { itemId: "sunken_hull_salvage", minSafeDepth: 150, bountyGold: 72, chance: 0.72 },
+  { itemId: "abyssal_kombu", minSafeDepth: 150, bountyGold: 36, chance: 0.74, isCulinary: true },
   { itemId: "silver_ore", minSafeDepth: 150, bountyGold: 64, chance: 0.76 },
   { itemId: "amethyst_crystal", minSafeDepth: 230, bountyGold: 95, chance: 0.86 },
   { itemId: "titanium_ore", minSafeDepth: 375, bountyGold: 110, chance: 0.85 },
@@ -1064,17 +1100,22 @@ function executeRealisticDiveSettlement(
   state: SimState,
   rng: DeterministicRng,
   counters: { oreMined: number },
+  isNightDive = false,
 ): SimState {
   const stats = deriveDiveStats(state.meta.gear);
   const hasTranq = state.meta.gear.ownedFirearmIds.includes("tranq_rifle");
   const hasNet = state.meta.gear.ownedFirearmIds.includes("net_gun");
+  const weather = state.weather;
   // Starter Lv.1 O2 (100 bar) keeps Day 1 inside the sunlit upper reef shelf (3–13m);
   // higher O2 + Suit tiers progressively unlock deep Shallows, Medium Depth, and Abyssal Depths.
+  // On Night Dives, the diver accesses both nocturnal Shallows fauna and deeper +50% rare/3★ veins up to safeDepthMeters.
   const o2DepthReach =
     stats.maxOxygen <= 110
       ? state.day === 1 && state.timeOfDay === "morning"
         ? 10.5
-        : 13.5
+        : isNightDive
+          ? 42
+          : 13.5
       : stats.maxOxygen <= 155
         ? 84
         : stats.maxOxygen <= 210
@@ -1085,20 +1126,19 @@ function executeRealisticDiveSettlement(
   let nextUid = 1;
   let weightKg = 0;
 
-  // 1. Collect accessible zone ores (real crafting sinks!) within diver's safe suit rating
+  // 1. Collect accessible zone ores & culinary seaweeds (Fog boosts bonus salvage/ores!)
+  const fogOreBoost = weather === "fog" ? 1.25 : 1.0;
   for (let i = 0; i < ZONE_ORE_NODES.length; i++) {
     const node = ZONE_ORE_NODES[i]!;
     if (stats.safeDepthMeters < node.minSafeDepth) continue;
-    // Focus deeper dives on deeper ores while still grabbing copper/iron when needed
     const needCopper = (state.meta.pantry["copper_ore"] ?? 0) < 3;
     const needIron = (state.meta.pantry["iron_ore"] ?? 0) < 3;
     const needSilver = (state.meta.pantry["silver_ore"] ?? 0) < 4;
     if (node.itemId === "copper_ore" && stats.safeDepthMeters >= 150 && !needCopper) continue;
     if (node.itemId === "iron_ore" && stats.safeDepthMeters >= 230 && !needIron) continue;
     if (node.itemId === "silver_ore" && stats.safeDepthMeters >= 375 && !needSilver) continue;
-    // Lv.1 O2 divers only occasionally push all the way to the 41m copper seam
     const reachScale = node.itemId === "copper_ore" && stats.maxOxygen <= 110 ? 0.55 : 0.92;
-    if (rng.nextFloat() < node.chance * reachScale) {
+    if (rng.nextFloat() < Math.min(0.98, node.chance * reachScale * fogOreBoost)) {
       const w = ORE_SALVAGE_CATALOG[node.itemId]?.weightKg ?? 1.0;
       if (weightKg + w <= stats.overweightLimitKg) {
         bag.push({
@@ -1120,14 +1160,23 @@ function executeRealisticDiveSettlement(
           starRank: 1,
         });
         weightKg += w;
-        counters.oreMined += 1;
+        if (!node.isCulinary) counters.oreMined += 1;
       }
     }
   }
 
-  // Occasional sunken treasure coin cache
-  if (rng.nextFloat() < 0.45) {
-    const cacheGold = stats.safeDepthMeters >= 230 ? 90 : stats.safeDepthMeters >= 150 ? 50 : 25;
+  // Fog extra salvage cache; Night Dive sunken lantern coins
+  if (rng.nextFloat() < (weather === "fog" ? 0.78 : 0.45)) {
+    const cacheGold =
+      weather === "fog"
+        ? 58
+        : isNightDive
+          ? 65
+          : stats.safeDepthMeters >= 230
+            ? 90
+            : stats.safeDepthMeters >= 150
+              ? 50
+              : 25;
     bag.push({
       uid: nextUid++,
       kind: "material",
@@ -1139,21 +1188,36 @@ function executeRealisticDiveSettlement(
     });
   }
 
-  // 2. Catch zone-appropriate species weighted by spawnCount, HP vs harpoon power & depth reach
+  // 2. Catch zone-appropriate species (Night Dive targets nocturnal fauna +50% rare; Storm spawns Shallows crossovers)
   const weightedPool: { sp: (typeof ALL_SPECIES)[number]; weight: number }[] = [];
   let totalPoolWeight = 0;
   for (let i = 0; i < ALL_SPECIES.length; i++) {
     const sp = ALL_SPECIES[i]!;
-    if (sp.isBoss || sp.minDepthMeters > maxDepth - 2) continue;
-    if (sp.isApexPredator && stats.harpoonDamage < 28 && !hasTranq) continue;
-    // Starter 16-dmg harpoon rarely farms 40+ HP skittish/ambush fish in bulk on Day 1
+    if (sp.isBoss) continue;
+    if (sp.isNocturnal && !isNightDive) continue;
+    const stormCrossover =
+      !isNightDive &&
+      weather === "heavy_rain" &&
+      (sp.id === "bluefin_tuna" || sp.id === "great_barracuda");
+    if (!stormCrossover && sp.minDepthMeters > maxDepth - 2) continue;
+    if (sp.isApexPredator && stats.harpoonDamage < 28 && !hasTranq && !isNightDive) continue;
+    if (sp.isApexPredator && isNightDive && stats.harpoonDamage < 24 && !hasTranq) continue;
+
     let w = sp.spawnCount;
-    if (sp.maxHp > stats.harpoonDamage * 2.1 && !hasTranq) w *= 0.22;
-    if (sp.isRare) w *= 0.45;
-    // As suit unlocks deeper zones, divers naturally spend more dive time in their newest zone
-    if (maxDepth >= 130 && sp.minDepthMeters >= 100) w *= 2.4;
-    else if (maxDepth >= 80 && sp.minDepthMeters >= 45) w *= 2.1;
-    else if (maxDepth >= 50 && sp.minDepthMeters >= 14) w *= 1.25;
+    if (isNightDive) {
+      if (sp.isNocturnal) w *= maxDepth < 130 ? 4.8 : 2.2;
+      else if (sp.isRare) w *= 2.4; // +50% nocturnal rare encounter focus
+      else if (maxDepth >= 130 && sp.minDepthMeters >= 100) w *= 2.6;
+      else w *= 0.35;
+    }
+    if (sp.maxHp > stats.harpoonDamage * 2.1 && !hasTranq) w *= isNightDive ? 0.5 : 0.22;
+    if (sp.isRare && !isNightDive) w *= 0.45;
+    if (stormCrossover) w = 1.6;
+    if (!isNightDive) {
+      if (maxDepth >= 130 && sp.minDepthMeters >= 100) w *= 2.4;
+      else if (maxDepth >= 80 && sp.minDepthMeters >= 45) w *= 2.1;
+      else if (maxDepth >= 50 && sp.minDepthMeters >= 14) w *= 1.25;
+    }
     if (w > 0) {
       weightedPool.push({ sp, weight: w });
       totalPoolWeight += w;
@@ -1183,10 +1247,14 @@ function executeRealisticDiveSettlement(
     if (sp.minStarRank === 3) {
       star = 3;
     } else if (hasTranq || (hasNet && sp.weightKg <= 3.5)) {
-      star = rng.nextFloat() < 0.68 ? 3 : 2;
+      star = rng.nextFloat() < (isNightDive ? 0.84 : 0.68) ? 3 : 2;
     } else {
       const r = rng.nextFloat();
-      star = r < 0.25 ? 1 : r < 0.9 ? 2 : 3;
+      star = r < 0.2 ? 1 : 2;
+      // Night Dive +50% 3★ preservation on harpoon captures
+      if (isNightDive && star === 2 && rng.nextFloat() < 0.5) {
+        star = 3;
+      }
     }
     bag.push({
       uid: nextUid++,
@@ -1209,7 +1277,8 @@ function executeRealisticDiveSettlement(
       .slice(0, 4);
     for (let d = 0; d < stats.droneCalls; d++) {
       const sp = heavyTop[rng.nextInt(0, heavyTop.length - 1)]!;
-      const star: CatchQualityStar = hasTranq || sp.minStarRank === 3 ? 3 : 2;
+      const star: CatchQualityStar =
+        hasTranq || sp.minStarRank === 3 || (isNightDive && rng.nextFloat() < 0.5) ? 3 : 2;
       bag.push({
         uid: nextUid++,
         kind: "fish_whole",
@@ -1224,14 +1293,14 @@ function executeRealisticDiveSettlement(
     }
   }
 
-  // Occasional realistic blackout (5% chance) testing 1-item rescue + drone preservation
-  const blackout = state.day >= 2 && rng.nextFloat() < 0.05;
+  // Night Dive carries slightly higher predator danger (7% vs 5% daytime blackout rate)
+  const blackout = state.day >= 2 && rng.nextFloat() < (isNightDive ? 0.06 : 0.05);
   const reason = blackout ? "oxygen_depleted" : "surfaced";
 
   // Build minimal valid DiveState for real settleDiveExtraction()
   const mockDive: DiveState = {
     layoutSeed: rng.nextUint32(),
-    isNightDive: false,
+    isNightDive,
     elapsedTicks: Math.round(rng.nextRange(1800, 3400)),
     worldWidthUnits: TUNING.world.widthUnits,
     worldMaxDepthMeters: TUNING.world.maxDepthMeters,
@@ -1312,18 +1381,29 @@ function buildSushiServerInput(sushi: SushiServiceState, tickIdx: number): Input
 
   if (sushi.activeQte) {
     if (sushi.activeQte.kind === "pour_drink") {
-      inp.pourHeld = !sushi.activeQte.released && sushi.activeQte.fillRatio < 0.78;
+      if (sushi.activeQte.drink === "draft_beer") {
+        inp.pourHeld =
+          !sushi.activeQte.released &&
+          sushi.activeQte.fillRatio < 0.68 &&
+          sushi.activeQte.fillRatio + sushi.activeQte.foamRatio < 0.90;
+      } else {
+        inp.pourHeld = !sushi.activeQte.released && sushi.activeQte.fillRatio < 0.78;
+      }
       return inp;
     }
-    inp.grateDelta = tickIdx % 4 === 0 ? 1 : 0;
-    inp.interactHeld = true;
+    // Tactile alternating W/S rhythm strokes on 0.14s cadence
+    inp.grateDelta = tickIdx % 7 === 0 ? (sushi.activeQte.expectedDir ?? 1) : 0;
     return inp;
   }
 
-  // Priority 1: Refill empty/low wasabi before Chef Kuro stalls
-  if (sushi.wasabiCharges <= 20) {
+  const stationRange = TUNING.sushi.stationInteractRadius * 0.78;
+  const seatRange = TUNING.sushi.seatInteractRadius * 0.78;
+
+  // Priority 1: Refill empty/low wasabi before Chef Kuro stalls (if no Lv.4+ Hall staff already grating)
+  const hallGrating = sushi.hallStaff.some((hs) => hs.task === "grate_wasabi");
+  if (sushi.wasabiCharges <= 20 && !hallGrating) {
     const dist = sushi.wasabiStationX - sx;
-    if (Math.abs(dist) <= TUNING.sushi.stationInteractRadius * 0.85) {
+    if (Math.abs(dist) <= stationRange) {
       inp.interactPressed = true;
       return inp;
     }
@@ -1332,22 +1412,31 @@ function buildSushiServerInput(sushi: SushiServiceState, tickIdx: number): Input
     return inp;
   }
 
-  // Priority 2: Deliver dish already on tray
+  // Priority 2: Deliver dish or tray-carried drink already on tray
   if (sushi.server.tray.length > 0) {
     for (let i = 0; i < sushi.customers.length; i++) {
       const c = sushi.customers[i]!;
-      if (c.state !== "waiting_food" || !c.orderedRecipeId) continue;
       let match = false;
-      for (let t = 0; t < sushi.server.tray.length; t++) {
-        const ti = sushi.server.tray[t]!;
-        if (ti.kind === "dish" && ti.recipeOrDrinkId === c.orderedRecipeId) {
-          match = true;
-          break;
+      if (c.state === "waiting_food" && c.orderedRecipeId) {
+        for (let t = 0; t < sushi.server.tray.length; t++) {
+          const ti = sushi.server.tray[t]!;
+          if (ti.kind === "dish" && ti.recipeOrDrinkId === c.orderedRecipeId) {
+            match = true;
+            break;
+          }
+        }
+      } else if (c.state === "waiting_drink" && c.wantsDrink) {
+        for (let t = 0; t < sushi.server.tray.length; t++) {
+          const ti = sushi.server.tray[t]!;
+          if (ti.kind === "drink" && ti.recipeOrDrinkId === c.wantsDrink) {
+            match = true;
+            break;
+          }
         }
       }
       if (match) {
         const dist = c.x - sx;
-        if (Math.abs(dist) <= TUNING.sushi.seatInteractRadius * 0.85) {
+        if (Math.abs(dist) <= seatRange) {
           inp.interactPressed = true;
           return inp;
         }
@@ -1358,7 +1447,7 @@ function buildSushiServerInput(sushi: SushiServiceState, tickIdx: number): Input
     }
     // Discard orphaned tray item if guest walked out
     const distTrash = sushi.trashBinX - sx;
-    if (Math.abs(distTrash) <= TUNING.sushi.stationInteractRadius * 0.85) {
+    if (Math.abs(distTrash) <= stationRange) {
       inp.interactPressed = true;
       return inp;
     }
@@ -1369,7 +1458,7 @@ function buildSushiServerInput(sushi: SushiServiceState, tickIdx: number): Input
   // Priority 3: Pick up plated dish from pass
   if (sushi.passPlates.length > 0 && sushi.server.tray.length < sushi.server.maxTraySlots) {
     const dist = sushi.kitchenPassX - sx;
-    if (Math.abs(dist) <= TUNING.sushi.stationInteractRadius * 0.85) {
+    if (Math.abs(dist) <= stationRange) {
       inp.interactPressed = true;
       return inp;
     }
@@ -1378,19 +1467,18 @@ function buildSushiServerInput(sushi: SushiServiceState, tickIdx: number): Input
     return inp;
   }
 
-  // Priority 4: Pour tea for waiting guest
-  let teaGuest = null;
-  let longestTea = -1;
+  // Priority 4: Walk to Drink Station (Kettle / Beer Tap) to pour for waiting guest
+  let needsDrinkPour = false;
   for (let i = 0; i < sushi.customers.length; i++) {
     const c = sushi.customers[i]!;
-    if (c.state === "waiting_drink" && c.wantsDrink && c.stateTimerSec > longestTea) {
-      longestTea = c.stateTimerSec;
-      teaGuest = c;
+    if (c.state === "waiting_drink" && c.wantsDrink) {
+      needsDrinkPour = true;
+      break;
     }
   }
-  if (teaGuest) {
-    const dist = teaGuest.x - sx;
-    if (Math.abs(dist) <= TUNING.sushi.seatInteractRadius * 0.85) {
+  if (needsDrinkPour && sushi.server.tray.length < sushi.server.maxTraySlots) {
+    const dist = sushi.drinkStationX - sx;
+    if (Math.abs(dist) <= stationRange) {
       inp.interactPressed = true;
       return inp;
     }
@@ -1404,7 +1492,7 @@ function buildSushiServerInput(sushi: SushiServiceState, tickIdx: number): Input
     const seat = sushi.seats[i]!;
     if (!seat.hasTrash) continue;
     const dist = seat.x - sx;
-    if (Math.abs(dist) <= TUNING.sushi.seatInteractRadius * 0.85) {
+    if (Math.abs(dist) <= seatRange) {
       inp.interactHeld = true;
       inp.interactPressed = tickIdx % 6 === 0;
       return inp;
@@ -1546,30 +1634,45 @@ function spendBoatUpgrades(
   return { ...state, tick, meta };
 }
 
-function runSingleEconomyCampaign(campaignIdx: number): {
+function runSingleEconomyCampaign(
+  archetype: EconomyArchetype,
+  campaignIdx: number,
+): {
   readonly snapshots: readonly DaySnapshot[];
   readonly sushiTicksExecuted: number;
 } {
   const seed = ((0x71e00001 + campaignIdx * 104_729) >>> 0) || 1;
+  const init = createInitialSimState(seed);
   let state: SimState = {
-    ...createInitialSimState(seed),
+    ...init,
     phase: "boat",
     previousPhase: "title",
+    meta: {
+      ...init.meta,
+      recruitCandidates: [...STARTER_RECRUIT_CANDIDATES],
+    },
   };
   const diveRng = new DeterministicRng((seed ^ 0x55aa33cc) >>> 0);
-  const counters = { oreMined: 0, oreConsumed: 0, dockSalesGold: 0 };
+  const counters = { oreMined: 0, oreConsumed: 0, dockSalesGold: 0, totalWaste: 0 };
   const snapshots: DaySnapshot[] = [];
   let sushiTicksExecuted = 0;
 
   for (let day = 1; day <= ECONOMY_DAYS; day++) {
     // Morning Dive + Afternoon Dive
-    state = executeRealisticDiveSettlement(state, diveRng, counters);
-    state = executeRealisticDiveSettlement(state, diveRng, counters);
+    state = executeRealisticDiveSettlement(state, diveRng, counters, false);
+    state = executeRealisticDiveSettlement(state, diveRng, counters, false);
+
+    // Skilled Night Diver takes Night Dives strategically on Days 2–7 (harvesting nocturnal fauna +50% 3★ rares
+    // to accelerate gear, dish levels & Cooksta rank, then running full 90s Diamond banquets on Days 8–10)
+    const takeNightDive = archetype === "Night Diver" && day >= 2 && day <= 7;
+    if (takeNightDive) {
+      state = executeRealisticDiveSettlement(state, diveRng, counters, true);
+    }
 
     // Enter Night Sushi Prep
     let sushi: SushiServiceState = createSushiPrepState(
       state.day,
-      false,
+      state.nightDiveUsedToday,
       state.meta.reputation.rank,
       state.meta.staff,
     );
@@ -1582,7 +1685,7 @@ function runSingleEconomyCampaign(campaignIdx: number): {
     meta = rankUp.meta;
     if (rankUp.sushi) sushi = rankUp.sushi;
 
-    // Hire 1 Kitchen + 1 Hall helper once bank is healthy (Day 3+)
+    // Strict recruitment gating: hire starter Tier-0 Maki & Hana from recruitCandidates, then run Ads for Tier-1/2 elites
     if (state.day >= 3 && !meta.staff.some((s) => s.staffId === "staff_maki")) {
       const maki = getStaffById("staff_maki")!;
       if (meta.gold >= maki.hireCostGold + 180) {
@@ -1595,18 +1698,61 @@ function runSingleEconomyCampaign(campaignIdx: number): {
         meta = applyHireStaff(meta, "staff_hana", ++tick, prepEvents);
       }
     }
-    if (state.day >= 6 && meta.gold >= 380) {
-      const hanaEntry = meta.staff.find((s) => s.staffId === "staff_hana");
-      if (hanaEntry && hanaEntry.level < 4) {
-        meta = applyTrainStaff(meta, "staff_hana", ++tick, prepEvents);
+    // Run Tier-1 and Tier-2 Recruitment Ads once bank is healthy so mid/late-game gold sinks engage cleanly
+    if (state.day >= 5 && meta.staff.length < 4 && meta.gold >= 560) {
+      const targetAdTier: 1 | 2 = state.day >= 7 && meta.gold >= 1100 ? 2 : 1;
+      const hasTargetTier = meta.recruitCandidates.some((id) => (getStaffById(id)?.tier ?? 0) >= targetAdTier);
+      if (!hasTargetTier) {
+        const ad = RECRUIT_AD_TIERS[targetAdTier]!;
+        if (meta.gold >= ad.costGold + 350) {
+          const rec = applyRecruitStaff(meta, targetAdTier, diveRng.getState(), ++tick, prepEvents);
+          meta = rec.meta;
+        }
+      }
+      const bestCand = meta.recruitCandidates
+        .filter((id) => !meta.staff.some((s) => s.staffId === id))
+        .map((id) => getStaffById(id)!)
+        .filter(Boolean)
+        .sort((a, b) => b.tier - a.tier)[0];
+      if (bestCand && meta.gold >= bestCand.hireCostGold + 250) {
+        meta = applyHireStaff(meta, bestCand.id, ++tick, prepEvents);
+      }
+    }
+    // Train active staff along the quadratic late-game gold sink curve (Lv.4+ unlocks Hall Auto-Wasabi!)
+    if (state.day >= 5 && meta.gold >= 400) {
+      const targetMaxLv = state.day >= 8 ? 8 : state.day >= 6 ? 6 : 4;
+      for (const member of [...meta.staff]) {
+        if (member.assignment === "unassigned" || member.level >= targetMaxLv) continue;
+        if (meta.gold >= 500) {
+          meta = applyTrainStaff(meta, member.staffId, ++tick, prepEvents);
+        }
       }
     }
 
-    // Dish Enhancement: invest surplus fillets into top-value recipes (Day 2+, leaving >= 3 servings to serve)
+    // Variety Chef & Night Diver research Signature Platters using Gold + Artisan Flames + Ores/Seasonings
+    if (archetype !== "1-Dish Cheeser") {
+      for (let si = 0; si < SIGNATURE_RECIPES.length; si++) {
+        const sig = SIGNATURE_RECIPES[si]!;
+        if (!isRecipeUnlocked(meta, sig) && canResearchRecipe(meta, sig) && meta.gold >= (sig.researchCostGold ?? 0) + 120) {
+          const oreSpent = (sig.researchMaterials ?? [])
+            .filter((m) => m.itemId.includes("ore") || m.itemId.includes("crystal") || m.itemId.includes("salvage"))
+            .reduce((acc, m) => acc + m.quantity, 0);
+          const res = applyResearchRecipe(meta, sushi, sig.id, state.day, ++tick, prepEvents);
+          if (res.meta !== meta) {
+            meta = res.meta;
+            if (res.sushi) sushi = res.sushi;
+            counters.oreConsumed += oreSpent;
+            break;
+          }
+        }
+      }
+    }
+
+    // Dish Enhancement: invest surplus fillets into top-value unlocked recipes (Day 2+, leaving >= 3 servings to serve)
     if (state.day >= 2) {
       const activeEvent = getSpecialEventNight(state.day, meta.reputation.rank);
       const enhanceCandidates = [...SUSHI_RECIPES]
-        .filter((r) => (meta.pantry[r.speciesId] ?? 0) > 0)
+        .filter((r) => isRecipeUnlocked(meta, r) && (meta.pantry[r.speciesId] ?? 0) > 0)
         .sort(
           (a, b) =>
             getEffectiveMenuRecipePrice(b, getRecipeLevel(meta, b.id), activeEvent) -
@@ -1625,27 +1771,42 @@ function runSingleEconomyCampaign(campaignIdx: number): {
       }
     }
 
-    // Re-check Cooksta Rank-Up after Dish Enhancement raised highestDishTaste!
+    // Re-check Cooksta Rank-Up after Research / Enhancement raised highestDishTaste!
     const rankUpPostEnh = applyClaimRankUp(meta, sushi, state.day, ++tick, prepEvents);
     meta = rankUpPostEnh.meta;
     if (rankUpPostEnh.sushi) sushi = rankUpPostEnh.sushi;
 
-    // Stock top 4 recipes by effective price with autoSupply enabled
+    // Menu curation strategy:
+    // - Variety Chef & Night Diver: stock 4–5 distinct highest-value unlocked recipes (triggers +25% Variety Bonus!)
+    // - 1-Dish Cheeser: stock strictly 1 single Auto-Supply dish (triggers 1-dish Auto-Supply fatigue!)
     const finalEvent = getSpecialEventNight(state.day, meta.reputation.rank);
+    const maxMenuDishes = archetype === "1-Dish Cheeser" ? 1 : 5;
     const menuCandidates = [...SUSHI_RECIPES]
-      .filter((r) => (meta.pantry[r.speciesId] ?? 0) >= r.filletsPerServing)
-      .sort(
-        (a, b) =>
+      .filter((r) => isRecipeUnlocked(meta, r) && getMaxServingsFromPantry(r, meta.pantry) >= 1)
+      .sort((a, b) => {
+        if (archetype === "1-Dish Cheeser") {
+          // Cheeser picks highest total stock × price single dish so it doesn't run out mid-night
+          const sa = getMaxServingsFromPantry(a, meta.pantry);
+          const sb = getMaxServingsFromPantry(b, meta.pantry);
+          const pa = getEffectiveMenuRecipePrice(a, getRecipeLevel(meta, a.id), finalEvent);
+          const pb = getEffectiveMenuRecipePrice(b, getRecipeLevel(meta, b.id), finalEvent);
+          return Math.min(10, sb) * pb - Math.min(10, sa) * pa;
+        }
+        return (
           getEffectiveMenuRecipePrice(b, getRecipeLevel(meta, b.id), finalEvent) -
-          getEffectiveMenuRecipePrice(a, getRecipeLevel(meta, a.id), finalEvent),
-      );
-    for (let slotIdx = 0; slotIdx < Math.min(4, menuCandidates.length); slotIdx++) {
-      const rec = menuCandidates[slotIdx]!;
-      const availServings = Math.floor((meta.pantry[rec.speciesId] ?? 0) / rec.filletsPerServing);
+          getEffectiveMenuRecipePrice(a, getRecipeLevel(meta, a.id), finalEvent)
+        );
+      });
+
+    let slottedCount = 0;
+    for (let i = 0; i < menuCandidates.length && slottedCount < maxMenuDishes; i++) {
+      const rec = menuCandidates[i]!;
+      const availServings = getMaxServingsFromPantry(rec, meta.pantry);
+      if (availServings <= 0) continue;
       const res = applySetMenuSlot(
         meta,
         sushi,
-        slotIdx,
+        slottedCount,
         rec.id,
         1,
         availServings > 1,
@@ -1655,6 +1816,7 @@ function runSingleEconomyCampaign(campaignIdx: number): {
       );
       meta = res.meta;
       sushi = res.sushi;
+      slottedCount += 1;
     }
 
     // Open and step REAL Night Sushi Service!
@@ -1683,6 +1845,7 @@ function runSingleEconomyCampaign(campaignIdx: number): {
       }
       state = svcState;
       nightProfit = state.meta.lastNightSummary?.netProfitGold ?? 0;
+      counters.totalWaste += state.meta.lastNightSummary?.dishesWasted ?? 0;
     }
 
     // Advance to next morning on Boat and invest earned gold + mined ores into gear/workshop upgrades
@@ -1709,11 +1872,72 @@ function runSingleEconomyCampaign(campaignIdx: number): {
       oreConsumed: counters.oreConsumed,
       maxDishLevel: getMaxEnhancedDishLevel(state.meta),
       dockSalesGold: counters.dockSalesGold,
+      totalWaste: counters.totalWaste,
+      researchedCount: state.meta.reputation.researchedRecipeCount,
       cashSoftlock,
     });
   }
 
   return { snapshots, sushiTicksExecuted };
+}
+
+function summarizeEconomyArchetype(
+  archetype: EconomyArchetype,
+  allCampaigns: readonly (readonly DaySnapshot[])[],
+): EconomyArchetypeSummary {
+  const n = allCampaigns.length;
+  const rankCounts = new Map<ReputationRank, number>();
+  let sumBank = 0;
+  let sumCumGold = 0;
+  let sumNightProfit = 0;
+  let sumHighestTaste = 0;
+  let sumRankIdx = 0;
+  let sumLikes = 0;
+  let sumWaste = 0;
+  let sumResearched = 0;
+  let sumGearPct = 0;
+
+  for (let i = 0; i < n; i++) {
+    const camp = allCampaigns[i]!;
+    const d10 = camp[ECONOMY_DAYS - 1]!;
+    sumBank += d10.gold;
+    sumCumGold += d10.cumulativeGold;
+    sumHighestTaste += d10.highestTaste;
+    sumRankIdx += d10.rankIndex;
+    sumLikes += d10.likes;
+    sumWaste += d10.totalWaste;
+    sumResearched += d10.researchedCount;
+    sumGearPct += d10.gearProgPct;
+    rankCounts.set(d10.rank, (rankCounts.get(d10.rank) ?? 0) + 1);
+    let campNightSum = 0;
+    for (let d = 0; d < camp.length; d++) campNightSum += camp[d]!.nightProfit;
+    sumNightProfit += campNightSum / camp.length;
+  }
+
+  let modalRank: ReputationRank = "coal";
+  let modalCount = -1;
+  for (const r of RANK_ORDER) {
+    const cnt = rankCounts.get(r) ?? 0;
+    if (cnt > modalCount) {
+      modalCount = cnt;
+      modalRank = r;
+    }
+  }
+
+  return {
+    archetype,
+    campaigns: n,
+    day10AvgBankGold: Math.round(sumBank / n),
+    day10AvgCumGold: Math.round(sumCumGold / n),
+    avgNightProfit: Math.round(sumNightProfit / n),
+    avgHighestTaste: Math.round(sumHighestTaste / n),
+    modalRank,
+    avgRankIndex: Number((sumRankIdx / n).toFixed(2)),
+    avgLikes: Number((sumLikes / n).toFixed(1)),
+    avgTotalWaste: Number((sumWaste / n).toFixed(2)),
+    avgResearched: Number((sumResearched / n).toFixed(2)),
+    avgGearProgPct: Number((sumGearPct / n).toFixed(1)),
+  };
 }
 
 function summarizeEconomyDay(allCampaigns: readonly (readonly DaySnapshot[])[], day: number): EconomyDaySummary {
@@ -1807,16 +2031,33 @@ function main(): void {
   }
   const diveElapsedMs = Math.round(performance.now() - t0);
 
-  // 2. 30-Campaign 10-Day Meta + Sushi Economy Swarm
+  // 2. 3-Archetype 10-Day Meta + Sushi Economy Swarm (Variety Chef vs. 1-Dish Cheeser vs. Night Diver)
   const tEcon0 = performance.now();
-  const campaigns: (readonly DaySnapshot[])[] = [];
+  const campaignsByArchetype = new Map<EconomyArchetype, (readonly DaySnapshot[])[]>();
   let totalSushiTicks = 0;
-  for (let c = 0; c < ECONOMY_CAMPAIGNS; c++) {
-    const res = runSingleEconomyCampaign(c);
-    campaigns.push(res.snapshots);
-    totalSushiTicks += res.sushiTicksExecuted;
+  for (const econArch of ECONOMY_ARCHETYPES) {
+    const list: (readonly DaySnapshot[])[] = [];
+    for (let c = 0; c < ECONOMY_CAMPAIGNS_PER_ARCHETYPE; c++) {
+      const res = runSingleEconomyCampaign(econArch, c);
+      list.push(res.snapshots);
+      totalSushiTicks += res.sushiTicksExecuted;
+    }
+    campaignsByArchetype.set(econArch, list);
   }
   const econElapsedMs = Math.round(performance.now() - tEcon0);
+  const varietyCampaigns = campaignsByArchetype.get("Variety Chef")!;
+  const allEconCampaigns = ECONOMY_ARCHETYPES.flatMap((a) => campaignsByArchetype.get(a)!);
+  const archetypeComparisons = ECONOMY_ARCHETYPES.map((a) =>
+    summarizeEconomyArchetype(a, campaignsByArchetype.get(a)!),
+  );
+  const varietySummary = archetypeComparisons.find((s) => s.archetype === "Variety Chef")!;
+  const cheeserSummary = archetypeComparisons.find((s) => s.archetype === "1-Dish Cheeser")!;
+  const nightDiverSummary = archetypeComparisons.find((s) => s.archetype === "Night Diver")!;
+  const varietyBeatsCheeser =
+    varietySummary.day10AvgCumGold > cheeserSummary.day10AvgCumGold &&
+    varietySummary.avgLikes > cheeserSummary.avgLikes;
+  const nightDivePositiveEv =
+    nightDiverSummary.day10AvgCumGold > varietySummary.day10AvgCumGold;
 
   const determinismOk = verifyTwinReplayDeterminism();
   const elapsedMs = Math.round(performance.now() - t0);
@@ -1869,11 +2110,11 @@ function main(): void {
 
   // Economy Scorecard Aggregation (Day 1 / Day 3 / Day 5 / Day 10 + Day 2 collapse check)
   const econReportDays = [1, 3, 5, 10] as const;
-  const economyMilestones = econReportDays.map((d) => summarizeEconomyDay(campaigns, d));
-  const day2Summary = summarizeEconomyDay(campaigns, 2);
-  const day2MaxOutCollapses = campaigns.filter((c) => c[1]!.gearProgPct >= 75).length;
-  const night1OverRankCount = campaigns.filter((c) => c[0]!.rankIndex > 1).length;
-  const cashSoftlocks = campaigns.reduce(
+  const economyMilestones = econReportDays.map((d) => summarizeEconomyDay(varietyCampaigns, d));
+  const day2Summary = summarizeEconomyDay(varietyCampaigns, 2);
+  const day2MaxOutCollapses = allEconCampaigns.filter((c) => c[1]!.gearProgPct >= 75).length;
+  const night1OverRankCount = allEconCampaigns.filter((c) => c[0]!.rankIndex > 1).length;
+  const cashSoftlocks = allEconCampaigns.reduce(
     (sum, c) => sum + c.filter((snap) => snap.cashSoftlock).length,
     0,
   );
@@ -1905,14 +2146,18 @@ function main(): void {
     },
     archetypes: perArchetype,
     economy: {
-      campaigns: ECONOMY_CAMPAIGNS,
+      campaignsPerArchetype: ECONOMY_CAMPAIGNS_PER_ARCHETYPE,
+      totalCampaigns: allEconCampaigns.length,
       daysPerCampaign: ECONOMY_DAYS,
       day2AvgGearProgPct: day2Summary.avgGearProgPct,
       day2MaxGearProgPct: day2Summary.maxGearProgPct,
       day2MaxOutCollapses,
       night1OverRankCount,
       cashSoftlocks,
+      varietyBeatsCheeser,
+      nightDivePositiveEv,
       milestones: economyMilestones,
+      archetypeComparison: archetypeComparisons,
     },
   };
 
@@ -1932,7 +2177,7 @@ function main(): void {
     `**Dive Overall:** ${totalRuns} runs (${totalDiveTicks} ticks) in **${diveElapsedMs}ms** · Survival ${scorecard.overall.survivalRatePct}% · Blackout ${scorecard.overall.blackoutRatePct}% · Lv.1 Shallows Mortality ${lv1MortalityPct}% · Predator Hits ${totalPredatorHits} · 1★/2★/3★ ${scorecard.overall.starSplitPct.star1}%/${scorecard.overall.starSplitPct.star2}%/${scorecard.overall.starSplitPct.star3}% · Softlocks ${totalSoftlocks} · NaN ${totalNan} · OOB ${totalOob}`,
   );
   console.log("");
-  console.log("### 10-Day Meta + Sushi Economy Swarm (30 Seeded Campaigns · 300 Nights)");
+  console.log(`### 10-Day Meta + Sushi Economy Swarm — Variety Chef Milestones (${ECONOMY_CAMPAIGNS_PER_ARCHETYPE} Campaigns · ${ECONOMY_CAMPAIGNS_PER_ARCHETYPE * ECONOMY_DAYS} Nights)`);
   console.log("");
   console.log(
     "| Day | Avg Gold (Bank) | Avg Cum. Gold | Avg Night Profit | Cooksta Rank (Avg) | Gear Prog % | Ore Utilization | Avg Max Dish Lv |",
@@ -1945,8 +2190,21 @@ function main(): void {
     );
   }
   console.log("");
+  console.log(`### 10-Day Economy Archetype Comparison (${allEconCampaigns.length} Campaigns · ${allEconCampaigns.length * ECONOMY_DAYS} Nights)`);
+  console.log("");
   console.log(
-    `**Economy Overall:** ${ECONOMY_CAMPAIGNS} campaigns (${totalSushiTicks} sushi ticks) in **${econElapsedMs}ms** · Day-2 Gear Prog ${day2Summary.avgGearProgPct.toFixed(1)}% (max ${day2Summary.maxGearProgPct.toFixed(1)}%) · Day-2 Max-Out Collapses **${day2MaxOutCollapses}** · Night-1 Over-Rank **${night1OverRankCount}** · Cash Softlocks **${cashSoftlocks}** · Total Runtime **${elapsedMs}ms** · Determinism ${determinismOk ? "PASS" : "FAIL"}`,
+    "| Archetype | Campaigns | Day-10 Bank | Avg Cum. Gold | Avg Night Profit | Avg Best Taste | Cooksta Rank (Likes) | Avg Total Waste | Researched Platters | Gear Prog % |",
+  );
+  console.log("| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |");
+  for (const s of archetypeComparisons) {
+    const rankLabel = s.modalRank.charAt(0).toUpperCase() + s.modalRank.slice(1);
+    console.log(
+      `| ${s.archetype} | ${s.campaigns} | ${s.day10AvgBankGold}g | ${s.day10AvgCumGold}g | +${s.avgNightProfit}g | ${s.avgHighestTaste} | ${rankLabel} (${s.avgRankIndex.toFixed(2)} · ${s.avgLikes.toFixed(1)}♥) | ${s.avgTotalWaste.toFixed(2)} | ${s.avgResearched.toFixed(2)} | ${s.avgGearProgPct.toFixed(1)}% |`,
+    );
+  }
+  console.log("");
+  console.log(
+    `**Economy Overall:** ${allEconCampaigns.length} campaigns (${totalSushiTicks} sushi ticks) in **${econElapsedMs}ms** · Variety > 1-Dish Cheese **${varietyBeatsCheeser ? "PASS" : "FAIL"}** · Night Dive Positive EV **${nightDivePositiveEv ? "PASS" : "FAIL"}** · Day-2 Gear Prog ${day2Summary.avgGearProgPct.toFixed(1)}% (max ${day2Summary.maxGearProgPct.toFixed(1)}%) · Day-2 Max-Out Collapses **${day2MaxOutCollapses}** · Night-1 Over-Rank **${night1OverRankCount}** · Cash Softlocks **${cashSoftlocks}** · Total Runtime **${elapsedMs}ms** · Determinism ${determinismOk ? "PASS" : "FAIL"}`,
   );
   console.log("");
   console.log("```json");
@@ -1960,7 +2218,9 @@ function main(): void {
     totalOob > 0 ||
     day2MaxOutCollapses > 0 ||
     night1OverRankCount > 0 ||
-    cashSoftlocks > 0
+    cashSoftlocks > 0 ||
+    !varietyBeatsCheeser ||
+    !nightDivePositiveEv
   ) {
     process.exitCode = 1;
   }

@@ -13,7 +13,7 @@ import {
   type SimState,
   type StepResult,
 } from "../contracts/index.js";
-import { getSpecialEventNight } from "../data/index.js";
+import { STARTER_RECRUIT_CANDIDATES, getSpecialEventNight } from "../data/index.js";
 import { dropDiveBagItem, stepDive } from "./dive.js";
 import {
   advanceToNextDay,
@@ -30,6 +30,7 @@ import { DeterministicRng, finalizeSimState } from "./prng.js";
 import {
   applyClaimRankUp,
   applyEnhanceRecipe,
+  applyResearchRecipe,
   applySetMenuSlot,
   closeSushiService,
   createSushiPrepState,
@@ -58,6 +59,10 @@ function handleMenuCommand(
         previousPhase: "title",
         dive: null,
         sushi: null,
+        meta: {
+          ...rest.meta,
+          recruitCandidates: [...STARTER_RECRUIT_CANDIDATES],
+        },
       };
     }
 
@@ -91,7 +96,7 @@ function handleMenuCommand(
         const rng = new DeterministicRng(state.rngState);
         const layoutSeed = rng.nextUint32();
         const dive = applyWorkshopLoadoutToDive(
-          createDiveState(refundedMeta, layoutSeed, state.day, true),
+          createDiveState(refundedMeta, layoutSeed, state.day, true, state.weather),
           refundedMeta.gear,
         );
         events.push({ type: "phase_changed", tick: nextTick, from: "sushi_prep", to: "dive" });
@@ -146,7 +151,10 @@ function handleMenuCommand(
       }
       const rng = new DeterministicRng(state.rngState);
       const layoutSeed = rng.nextUint32();
-      const dive = applyWorkshopLoadoutToDive(createDiveState(state.meta, layoutSeed, state.day), state.meta.gear);
+      const dive = applyWorkshopLoadoutToDive(
+        createDiveState(state.meta, layoutSeed, state.day, false, state.weather),
+        state.meta.gear,
+      );
       events.push({ type: "phase_changed", tick: nextTick, from: "boat", to: "dive" });
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_splash_enter" });
       return {
@@ -550,8 +558,28 @@ function handleMenuCommand(
       };
     }
 
-    case "research_recipe":
-      return null;
+    case "research_recipe": {
+      if (state.phase !== "sushi_prep" && state.phase !== "boat") return null;
+      const updated = applyResearchRecipe(state.meta, state.sushi, command.recipeId, state.day, nextTick, events);
+      return {
+        schemaVersion: state.schemaVersion,
+        tick: nextTick,
+        seed: state.seed,
+        rngState: state.rngState,
+        phase: state.phase,
+        previousPhase: state.previousPhase,
+        day: state.day,
+        timeOfDay: state.timeOfDay,
+        weather: state.weather,
+        forecast: state.forecast,
+        nightDiveUsedToday: state.nightDiveUsedToday,
+        paused: state.paused,
+        hitstopTicks: state.hitstopTicks,
+        dive: null,
+        sushi: updated.sushi,
+        meta: updated.meta,
+      };
+    }
   }
 }
 

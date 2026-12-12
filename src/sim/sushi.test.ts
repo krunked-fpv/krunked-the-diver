@@ -222,8 +222,14 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
     // Dash-serve all the way toward seat 3; stamina drains but plate never spills and chef does not duplicate-cook
     const startStamina = s.sushi!.server.stamina;
     for (let i = 0; i < 65; i++) {
-      if (Math.abs(s.sushi!.server.x - seat3.x) <= 0.8) break;
+      if (s.sushi!.server.x >= seat3.x - 0.55) break;
       s = stepWith(s, { moveX: 1, dashHeld: true }).state;
+    }
+    // Let momentum settle cleanly within tightened 0.85 seatInteractRadius
+    for (let i = 0; i < 40; i++) {
+      const dx = seat3.x - s.sushi!.server.x;
+      if (Math.abs(dx) <= 0.35 && Math.abs(s.sushi!.server.vx) < 0.25) break;
+      s = stepWith(s, { moveX: Math.abs(dx) > 0.25 ? Math.sign(dx) : 0 }).state;
     }
     expect(s.sushi!.server.stamina).toBeLessThan(startStamina);
     expect(s.sushi!.server.tray.length).toBe(1);
@@ -275,7 +281,7 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
       sushi: {
         ...s.sushi!,
         spawnCooldownSec: 99,
-        server: { ...s.sushi!.server, x: seat0.x },
+        server: { ...s.sushi!.server, x: s.sushi!.drinkStationX },
         seats: s.sushi!.seats.map((st, idx) => (idx === 0 ? { ...st, occupantId: 21 } : st)),
         customers: [
           {
@@ -300,7 +306,7 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
       },
     });
 
-    // Open pour QTE; a brief 5-tick release tail from the opening Space tap must not prematurely fail the pour
+    // Open pour QTE at the Tea Kettle; a brief 5-tick release tail must not prematurely fail the pour
     s = stepWith(s, { interactPressed: true }).state;
     expect(s.sushi!.activeQte?.kind).toBe("pour_drink");
     for (let i = 0; i < 5; i++) {
@@ -325,19 +331,30 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
       expect(qMid.fillRatio).toBeLessThanOrEqual(TUNING.sushi.pourSweetMax);
     }
 
-    // Release and settle
-    const evs: SimEvent[] = [];
+    // Release and settle -> poured Green Tea lands on server.tray (no teleport!)
     for (let i = 0; i < 20; i++) {
-      const res = stepWith(s, { pourHeld: false });
-      s = res.state;
-      evs.push(...res.events);
+      s = stepWith(s, { pourHeld: false }).state;
     }
-    const pourEv = evs.find((e) => e.type === "drink_poured");
+    expect(s.sushi!.activeQte).toBeNull();
+    expect(s.sushi!.drinksServed).toBe(0);
+    expect(s.sushi!.server.tray.length).toBe(1);
+    expect(s.sushi!.server.tray[0]!.kind).toBe("drink");
+    expect(s.sushi!.server.tray[0]!.recipeOrDrinkId).toBe("green_tea");
+    expect(s.sushi!.server.tray[0]!.pourGrade).toBe("perfect");
+
+    // Walk to seat 0 and deliver tray-carried Green Tea
+    for (let i = 0; i < 45; i++) {
+      if (Math.abs(s.sushi!.server.x - seat0.x) <= 0.45) break;
+      s = stepWith(s, { moveX: s.sushi!.server.x < seat0.x ? 1 : -1 }).state;
+    }
+    const deliverRes = stepWith(s, { interactPressed: true });
+    s = deliverRes.state;
+    const pourEv = deliverRes.events.find((e) => e.type === "drink_poured");
     expect(pourEv).toBeDefined();
     if (pourEv?.type === "drink_poured") {
       expect(pourEv.grade).toBe("perfect");
     }
-    expect(s.sushi!.activeQte).toBeNull();
+    expect(s.sushi!.server.tray.length).toBe(0);
     expect(s.sushi!.drinksServed).toBe(1);
     expect(s.sushi!.perfectPours).toBe(1);
     expect(s.sushi!.tipsGold).toBeGreaterThan(0);
@@ -825,10 +842,15 @@ describe("Sprint 2A: capped sushi tips, +35%/lv Dish Enhancement ROI, no tea-lik
         },
       },
     });
-    const res = stepWith(s, {});
+    // Settle places poured cup onto server tray; then serve at seat 1 -> completes drink without Like spam
+    const settled = stepWith(s, {});
+    expect(settled.state.sushi!.activeQte).toBeNull();
+    expect(settled.state.sushi!.server.tray[0]?.kind).toBe("drink");
+    const res = stepWith(settled.state, { interactPressed: true });
     expect(res.events.some((e) => e.type === "drink_poured" && e.grade === "perfect")).toBe(true);
     expect(res.state.sushi!.perfectPours).toBe(1);
     expect(res.state.sushi!.tipsGold).toBeGreaterThan(0);
+    expect(res.state.sushi!.tipsGold).toBeLessThanOrEqual(Math.floor(14 * 0.35));
     expect(res.state.sushi!.customers[0]!.satisfaction).toBe(1);
     // Perfect pour must NOT spam Cooksta Likes
     expect(res.state.sushi!.likesEarned).toBe(0);

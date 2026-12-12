@@ -18,6 +18,7 @@ import type {
   DivePickup,
   DiveState,
   MetaState,
+  WeatherKind,
 } from "../contracts/index.js";
 import {
   ALL_SPECIES,
@@ -26,6 +27,7 @@ import {
   deriveDiveStats,
   getDepthZoneIdForMeters,
   getFirearmById,
+  getSpeciesById,
 } from "../data/index.js";
 import { BOSS_BY_ID, encodeBossMeta } from "./boss.js";
 import { DeterministicRng, clamp, quantize } from "./prng.js";
@@ -510,6 +512,7 @@ export function createDiveState(
   layoutSeed: number,
   _day: number,
   isNightDive = false,
+  weather: WeatherKind = "sunny",
 ): DiveState {
   const normalizedSeed = layoutSeed >>> 0 || 0x4b524e4b;
   const rng = new DeterministicRng(normalizedSeed);
@@ -521,7 +524,78 @@ export function createDiveState(
   let nextEntityId = 1;
   const creatures: DiveCreature[] = [];
 
+  const spawnSpeciesGroup = (
+    spec: (typeof ALL_SPECIES)[number],
+    count: number,
+    minDepthOverride?: number,
+    maxDepthOverride?: number,
+  ): void => {
+    const minDepth = minDepthOverride ?? spec.minDepthMeters;
+    const maxDepth = maxDepthOverride ?? spec.maxDepthMeters;
+    let remaining = count;
+    while (remaining > 0) {
+      const groupCount = Math.min(remaining, spec.schoolSize);
+      const midY = (minDepth + maxDepth) * 0.5;
+      const shaftX = getShaftCenterX(midY, normalizedSeed);
+      const anchorMinX = spec.isApexPredator ? clamp(shaftX - 9, -halfW + 5, halfW - 5) : -halfW + 4.2;
+      const anchorMaxX = spec.isApexPredator ? clamp(shaftX + 9, -halfW + 5, halfW - 5) : halfW - 4.2;
+      const anchor = findClearPoint(
+        rng,
+        anchorMinX,
+        anchorMaxX,
+        minDepth,
+        maxDepth,
+        spec.radius + 0.9,
+        obstacles,
+        shaftX,
+        midY,
+      );
+      const facing = rng.nextSign();
+
+      for (let i = 0; i < groupCount; i++) {
+        const offsetX = groupCount === 1 ? 0 : rng.nextRange(-2.6, 2.6);
+        const offsetY = groupCount === 1 ? 0 : rng.nextRange(-1.5, 1.5);
+        const rawX = clamp(quantize(anchor.x + offsetX), -halfW + spec.radius + 1, halfW - spec.radius - 1);
+        const rawY = clamp(quantize(anchor.y + offsetY), 2.2, maxD - spec.radius - 1.4);
+        const pos = pointHitsObstacle(rawX, rawY, spec.radius + 0.4, obstacles) ? anchor : { x: rawX, y: rawY };
+        const weightVariance = rng.nextRange(0.88, 1.18);
+
+        creatures.push({
+          id: nextEntityId++,
+          speciesId: spec.id,
+          x: pos.x,
+          y: pos.y,
+          vx: quantize(facing * spec.patrolSpeed * 0.6),
+          vy: 0,
+          facing,
+          radius: spec.radius,
+          hp: spec.maxHp,
+          maxHp: spec.maxHp,
+          behavior: spec.behavior,
+          aiState: "patrol",
+          stateTicks: rng.nextInt(0, 120),
+          aggroTargetActive: false,
+          sleepGauge: 0,
+          sleepMaxGauge: spec.sleepMaxGauge,
+          stunTicks: 0,
+          shockTicks: 0,
+          poisonTicks: 0,
+          burnTicks: 0,
+          carvesRemaining: spec.carvableCount,
+          potentialStar: 3,
+          patrolOriginX: pos.x,
+          patrolOriginY: pos.y,
+          weightKg: quantize(spec.weightKg * weightVariance),
+        });
+      }
+      remaining -= groupCount;
+    }
+  };
+
   for (const spec of ALL_SPECIES) {
+    // Nocturnal reef species appear exclusively on Night Dives
+    if (spec.isNocturnal && !isNightDive) continue;
+
     if (spec.isBoss) {
       const bossDef = BOSS_BY_ID.get(spec.id);
       const anchorX = bossDef?.lairAnchorX ?? 0;
@@ -568,64 +642,29 @@ export function createDiveState(
       continue;
     }
 
-    let remaining = spec.spawnCount;
-    while (remaining > 0) {
-      const groupCount = Math.min(remaining, spec.schoolSize);
-      const midY = (spec.minDepthMeters + spec.maxDepthMeters) * 0.5;
-      const shaftX = getShaftCenterX(midY, normalizedSeed);
-      const anchorMinX = spec.isApexPredator ? clamp(shaftX - 9, -halfW + 5, halfW - 5) : -halfW + 4.2;
-      const anchorMaxX = spec.isApexPredator ? clamp(shaftX + 9, -halfW + 5, halfW - 5) : halfW - 4.2;
-      const anchor = findClearPoint(
-        rng,
-        anchorMinX,
-        anchorMaxX,
-        spec.minDepthMeters,
-        spec.maxDepthMeters,
-        spec.radius + 0.9,
-        obstacles,
-        shaftX,
-        midY,
-      );
-      const facing = rng.nextSign();
-
-      for (let i = 0; i < groupCount; i++) {
-        const offsetX = groupCount === 1 ? 0 : rng.nextRange(-2.6, 2.6);
-        const offsetY = groupCount === 1 ? 0 : rng.nextRange(-1.5, 1.5);
-        const rawX = clamp(quantize(anchor.x + offsetX), -halfW + spec.radius + 1, halfW - spec.radius - 1);
-        const rawY = clamp(quantize(anchor.y + offsetY), 2.2, maxD - spec.radius - 1.4);
-        const pos = pointHitsObstacle(rawX, rawY, spec.radius + 0.4, obstacles) ? anchor : { x: rawX, y: rawY };
-        const weightVariance = rng.nextRange(0.88, 1.18);
-
-        creatures.push({
-          id: nextEntityId++,
-          speciesId: spec.id,
-          x: pos.x,
-          y: pos.y,
-          vx: quantize(facing * spec.patrolSpeed * 0.6),
-          vy: 0,
-          facing,
-          radius: spec.radius,
-          hp: spec.maxHp,
-          maxHp: spec.maxHp,
-          behavior: spec.behavior,
-          aiState: "patrol",
-          stateTicks: rng.nextInt(0, 120),
-          aggroTargetActive: false,
-          sleepGauge: 0,
-          sleepMaxGauge: spec.sleepMaxGauge,
-          stunTicks: 0,
-          shockTicks: 0,
-          poisonTicks: 0,
-          burnTicks: 0,
-          carvesRemaining: spec.carvableCount,
-          potentialStar: 3,
-          patrolOriginX: pos.x,
-          patrolOriginY: pos.y,
-          weightKg: quantize(spec.weightKg * weightVariance),
-        });
+    let spawnCount = spec.spawnCount;
+    if (isNightDive) {
+      // +50% rare encounter rate on Night Dives; trim daytime baitfish schools so nocturnal fauna shine
+      if (spec.isRare) {
+        spawnCount = Math.max(spec.spawnCount + 1, Math.ceil(spec.spawnCount * 1.5));
+      } else if (spec.id === "cobalt_sardine" || spec.id === "coral_clown") {
+        spawnCount = Math.max(2, spec.spawnCount - 2);
       }
-      remaining -= groupCount;
     }
+    spawnSpeciesGroup(spec, spawnCount);
+  }
+
+  // Weather-driven surface crossovers: storms pull open-water tuna & predators up into the Shallows
+  if (weather === "heavy_rain") {
+    const stormBluefin = getSpeciesById("bluefin_tuna");
+    const stormBarracuda = getSpeciesById("great_barracuda");
+    const stormSkipjack = getSpeciesById("skipjack_tuna");
+    if (stormBluefin) spawnSpeciesGroup(stormBluefin, 1, 15, 38);
+    if (stormBarracuda) spawnSpeciesGroup(stormBarracuda, 1, 19, 43);
+    if (stormSkipjack) spawnSpeciesGroup(stormSkipjack, 1, 11, 32);
+  } else if (weather === "rain") {
+    const rainSkipjack = getSpeciesById("skipjack_tuna");
+    if (rainSkipjack) spawnSpeciesGroup(rainSkipjack, 1, 12, 34);
   }
 
   // Oxygen refill clams, shell tanks, and abyssal bubble vents across all 3 depth zones
@@ -699,21 +738,25 @@ export function createDiveState(
     };
   });
 
-  // Supplies, cave-pocket treasures, and sea-floor ore/salvage nodes
-  const pickupSpecs: ReadonlyArray<
+  // Supplies, cave-pocket treasures, culinary seaweeds/seasonings, and sea-floor ore/salvage nodes
+  const pickupSpecs: Array<
     readonly [DivePickup["kind"], string, number, number, number, number, number]
   > = [
-    // Shallows supplies, temporary scooter chest & limestone ore
+    // Shallows supplies, temporary scooter chest, culinary seaweeds & limestone ore
     ["ammo_box", "ammo_pack", 10, -11, 11, 15, 19],
+    ["material", "sea_kelp", 12, -11, 9, 10, 15],
     ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -9, 9, 20, 24],
     ["harpoon_tip", "shock", 1, -26, -15, 22, 27],
+    ["material", "sea_kelp", 14, -8, 10, 25, 30],
     ["weapon_crate", "coral_carbine", 35, -10, 10, 27, 32],
     ["o2_tank", "o2_reserve", 42, -11, 11, 31, 36],
     ["gold_cache", "sunken_coins", 25, -25, -14, 24, 28],
+    ["material", "brine_sea_salt", 18, -9, 9, 36, 42],
     ["material", "copper_ore", 28, 12, 24, 41, 44.5],
     ["gold_cache", "reef_relic_coins", 45, -7, 7, 45.5, 48.5],
-    // Medium Depth side-cave ore veins, salvage, elemental tips, scooter & restock crates
+    // Medium Depth side-cave ore veins, seasoning, salvage, elemental tips, scooter & restock crates
     ["material", "iron_ore", 42, -26, -16, 68, 76],
+    ["material", "brine_sea_salt", 24, -10, 10, 62, 72],
     ["ammo_box", "ammo_pack", 14, -12, 12, 74, 82],
     ["harpoon_tip", "poison", 1, -24, -14, 70, 78],
     ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -11, 11, 80, 88],
@@ -721,19 +764,32 @@ export function createDiveState(
     ["material", "silver_ore", 56, 16, 26, 98, 106],
     ["o2_tank", "o2_reserve", 65, -16, 16, 114, 122],
     ["material", "sunken_hull_salvage", 72, 12, 24, 115, 123],
-    // Blue Hole Depths ore vaults, flame tip, scooter, pre-boss restocks & abyssal sea-floor salvage nodes
+    // Blue Hole Depths ore vaults, abyssal kombu, flame tip, scooter, pre-boss restocks & sea-floor salvage
     ["material", "silver_ore", 64, 16, 26, 137, 143],
+    ["material", "abyssal_kombu", 36, -9, 9, 136, 143],
     ["harpoon_tip", "flame", 1, -12, 12, 144, 150],
     ["ammo_box", "ammo_pack", 18, 2, 12, 153, 163],
     ["weapon_crate", TUNING.scooter.itemId, TUNING.scooter.defaultFuelTicks, -12, 12, 166, 174],
     ["o2_tank", "o2_reserve", 80, -10, 16, 177, 185],
     ["ammo_box", "ammo_pack", 18, -12, -2, 196, 206],
+    ["material", "abyssal_kombu", 44, -10, 10, 212, 218],
     ["material", "amethyst_crystal", 95, -26, -16, 220, 227],
     ["material", "titanium_ore", 110, -21, -8, 252.5, 257.2],
     ["material", "abyssal_relic_salvage", 145, -6, 6, 253.0, 257.4],
     ["material", "amethyst_crystal", 120, 8, 21, 252.5, 257.2],
     ["gold_cache", "abyssal_coins", 130, -18, 18, 249, 255.5],
   ];
+
+  // Fog banks expose sunken salvage and extra mineral/seasoning pockets across the sinkhole
+  if (weather === "fog") {
+    pickupSpecs.push(
+      ["material", "copper_ore", 34, -8, 8, 24, 34],
+      ["material", "brine_sea_salt", 24, -8, 8, 35, 44],
+      ["gold_cache", "fog_drift_salvage", 58, -7, 7, 38, 46],
+      ["material", "silver_ore", 68, -10, 10, 74, 92],
+      ["material", "sunken_hull_salvage", 86, -10, 10, 114, 122],
+    );
+  }
 
   const pickups: DivePickup[] = pickupSpecs.map(([kind, itemId, amount, minX, maxX, minY, maxY]) => {
     const midY = (minY + maxY) * 0.5;
@@ -773,14 +829,22 @@ export function createDiveState(
   const currentZones: DiveCurrentZone[] = currentSpecs.map(([y, width, height, mag], idx) => {
     const cx = getShaftCenterX(y + height * 0.5, normalizedSeed);
     const dir = (idx % 2 === 0 ? 1 : -1) * rng.nextSign();
+    const weatherCurrentScale =
+      weather === "heavy_rain"
+        ? 1.4
+        : weather === "rain" && y < 50
+          ? 1.18
+          : 1.0;
+    const baseForceY = idx === 4 || idx === 6 ? -0.95 : idx % 3 === 1 ? -0.35 : 0.2;
+    const scaledForceY = clamp(quantize(baseForceY * (weather === "heavy_rain" ? 1.25 : 1)), -1.25, 0.45);
     return {
       id: nextEntityId++,
       x: clamp(quantize(cx - width * 0.5), -halfW + 3, halfW - 3 - width),
       y,
       width,
       height,
-      forceX: quantize(dir * mag),
-      forceY: idx === 4 || idx === 6 ? -0.95 : idx % 3 === 1 ? -0.35 : 0.2,
+      forceX: quantize(dir * mag * weatherCurrentScale),
+      forceY: scaledForceY,
     };
   });
 

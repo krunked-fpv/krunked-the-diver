@@ -17,7 +17,9 @@ import {
   BOSS_SPECIES,
   DEPTHS_SPECIES,
   MEDIUM_DEPTH_SPECIES,
+  NIGHT_REEF_SPECIES,
   SHALLOWS_SPECIES,
+  SIGNATURE_RECIPES,
   SUSHI_RECIPES,
   TUNING,
   getRecipeBySpeciesId,
@@ -117,10 +119,12 @@ function isolateBoss(
 }
 
 describe("Wave 4 parity: 31-species sushi catalog", () => {
-  it("covers all 31 Blue Hole species (11 Shallows, 9 Medium, 8 Depths, 3 Boss cuts) for enhance and Night Sushi service", () => {
+  it("covers all 35 Blue Hole species (11 Shallows, 9 Medium, 8 Depths, 3 Boss cuts, 4 Nocturnal) plus 6 Signature Platters", () => {
     expect(SHALLOWS_SPECIES.length + MEDIUM_DEPTH_SPECIES.length + DEPTHS_SPECIES.length + BOSS_SPECIES.length).toBe(31);
-    expect(ALL_SPECIES.length).toBe(31);
-    expect(SUSHI_RECIPES.length).toBe(31);
+    expect(NIGHT_REEF_SPECIES.length).toBe(4);
+    expect(ALL_SPECIES.length).toBe(35);
+    expect(SIGNATURE_RECIPES.length).toBe(6);
+    expect(SUSHI_RECIPES.length).toBe(41);
 
     const recipeIds = new Set<string>();
     const speciesIds = new Set<string>();

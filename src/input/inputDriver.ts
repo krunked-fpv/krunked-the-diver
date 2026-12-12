@@ -68,6 +68,8 @@ export class InputDriver {
   private prevPadPause = false;
   private prevPadLeft = false;
   private prevPadRight = false;
+  private prevPadUp = false;
+  private prevPadDown = false;
   private prevAimX = 1;
   private prevAimY = 0;
 
@@ -121,6 +123,7 @@ export class InputDriver {
   private touchDronePressed = false;
   private touchQteLeftPressed = false;
   private touchQteRightPressed = false;
+  private touchGrateDelta: -1 | 0 | 1 = 0;
 
   constructor(
     targetEl: HTMLElement,
@@ -241,6 +244,10 @@ export class InputDriver {
   triggerQteDirection(side: -1 | 1): void {
     if (side === -1) this.touchQteLeftPressed = true;
     else this.touchQteRightPressed = true;
+  }
+
+  triggerGrateStroke(dir: -1 | 1): void {
+    this.touchGrateDelta = dir;
   }
 
   private applyTouchOverlayStyle(): void {
@@ -491,6 +498,7 @@ export class InputDriver {
     this.touchDronePressed = false;
     this.touchQteLeftPressed = false;
     this.touchQteRightPressed = false;
+    this.touchGrateDelta = 0;
     this.desiredWeaponSlot = null;
     this.desiredWeaponTicksLeft = 0;
   }
@@ -746,12 +754,12 @@ export class InputDriver {
     let interactHeld = isDown(kb["interact"]) || isDown("KeyE") || this.touchInteractHeld || this.touchPromptInteractHeld;
     let interactPressed = wasPressed(kb["interact"]) || wasPressed("KeyE") || this.touchInteractPressed;
     const discardHeld = isDown(kb["discard"]) || isDown("KeyX");
-    const grateDelta =
+    let grateDelta =
       wasPressed(kb["moveUp"]) || wasPressed("ArrowUp")
         ? 1
         : wasPressed(kb["moveDown"]) || wasPressed("ArrowDown")
           ? -1
-          : 0;
+          : this.touchGrateDelta;
     let reloadPressed = wasPressed(kb["reload"]) || this.touchReloadPressed;
     const droneExtractPressed = wasPressed(kb["droneExtract"]) || this.touchDronePressed;
     let weaponSwapPressed =
@@ -864,6 +872,8 @@ export class InputDriver {
       const padPause = Boolean(activePad.buttons[9]?.pressed);
       const padLeft = lx < -0.55 || Boolean(activePad.buttons[14]?.pressed);
       const padRight = lx > 0.55 || Boolean(activePad.buttons[15]?.pressed);
+      const padUp = ly < -0.55 || Boolean(activePad.buttons[12]?.pressed);
+      const padDown = ly > 0.55 || Boolean(activePad.buttons[13]?.pressed);
 
       if (padDash) dashHeld = true;
       if (padPrimary) primaryHeld = true;
@@ -876,6 +886,8 @@ export class InputDriver {
       if (padPause && !this.prevPadPause) pausePressed = true;
       if (padLeft && !this.prevPadLeft) qteLeftPressed = true;
       if (padRight && !this.prevPadRight) qteRightPressed = true;
+      if (padUp && !this.prevPadUp && grateDelta === 0) grateDelta = 1;
+      if (padDown && !this.prevPadDown && grateDelta === 0) grateDelta = -1;
 
       this.prevPadPrimary = padPrimary;
       this.prevPadSecondary = padSecondary;
@@ -885,6 +897,8 @@ export class InputDriver {
       this.prevPadPause = padPause;
       this.prevPadLeft = padLeft;
       this.prevPadRight = padRight;
+      this.prevPadUp = padUp;
+      this.prevPadDown = padDown;
     }
 
     this.prevAimX = aimX;
@@ -905,6 +919,7 @@ export class InputDriver {
     this.touchDronePressed = false;
     this.touchQteLeftPressed = false;
     this.touchQteRightPressed = false;
+    this.touchGrateDelta = 0;
 
     return {
       ...base,

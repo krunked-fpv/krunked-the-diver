@@ -110,6 +110,9 @@ export const ORE_SALVAGE_CATALOG: Readonly<Record<string, { readonly label: stri
     amethyst_crystal: { label: "Abyssal Amethyst", weightKg: 0.9 },
     titanium_ore: { label: "Basalt Titanium Ore", weightKg: 1.3 },
     abyssal_relic_salvage: { label: "Deep Trench Salvage", weightKg: 1.5 },
+    sea_kelp: { label: "Sunlit Sea Kelp", weightKg: 0.4 },
+    brine_sea_salt: { label: "Brine Sea Salt", weightKg: 0.5 },
+    abyssal_kombu: { label: "Abyssal Kombu", weightKg: 0.6 },
   });
 
 export interface DepthPressureAssessment {

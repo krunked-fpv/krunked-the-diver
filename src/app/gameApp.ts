@@ -179,6 +179,10 @@ export class GameApp {
           this.unlockAudio();
           this.input.triggerQteDirection(side);
         },
+        onTriggerGrateStroke: (dir) => {
+          this.unlockAudio();
+          this.input.triggerGrateStroke(dir);
+        },
         onUpdateSettings: (partial) => this.updateRenderSettings(partial),
         onSelectAssetPack: (mode) => {
           this.audio.unlock();
@@ -508,7 +512,13 @@ export class GameApp {
     const dive =
       phase === "dive"
         ? applyWorkshopLoadoutToDive(
-            createDiveState(nextMeta, (this.state.rngState ^ 0x2468ace1) >>> 0, this.state.day),
+            createDiveState(
+              nextMeta,
+              (this.state.rngState ^ 0x2468ace1) >>> 0,
+              this.state.day,
+              false,
+              this.state.weather,
+            ),
             nextMeta.gear,
           )
         : null;
@@ -775,7 +785,7 @@ export class GameApp {
       this.state.phase === "dive" && prevDive
         ? (() => {
             const rebuilt = applyWorkshopLoadoutToDive(
-              createDiveState(nextMeta, prevDive.layoutSeed, this.state.day, prevDive.isNightDive),
+              createDiveState(nextMeta, prevDive.layoutSeed, this.state.day, prevDive.isNightDive, this.state.weather),
               nextGear,
             );
             return {

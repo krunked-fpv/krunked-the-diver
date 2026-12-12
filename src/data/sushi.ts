@@ -23,6 +23,12 @@ export const MAX_STAFF_LEVEL = 10 as const;
 export const MAX_HALL_STAFF = 2 as const;
 export const MAX_KITCHEN_STAFF = 2 as const;
 
+/** Two Tier-0 starter applicants seeded on Day 1; higher tiers require running Recruitment Ads. */
+export const STARTER_RECRUIT_CANDIDATES: readonly string[] = Object.freeze([
+  "staff_maki",
+  "staff_hana",
+]);
+
 /** Front-loaded surplus-fillet cost multipliers to enhance a dish from level `L` -> `L + 1`. */
 export const ENHANCE_FILLET_STEPS: readonly number[] = Object.freeze([2, 3, 4, 6, 8, 11, 15, 20, 26]);
 
@@ -71,10 +77,10 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     title: "Prep Apprentice",
     preferredRole: "kitchen",
     tier: 0,
-    hireCostGold: 80,
-    baseWageGold: 14,
-    wagePerLevelGold: 2,
-    baseTrainCostGold: 45,
+    hireCostGold: 110,
+    baseWageGold: 16,
+    wagePerLevelGold: 3,
+    baseTrainCostGold: 55,
     cookSpeedBonusBase: 0.28,
     cookSpeedBonusPerLevel: 0.1,
     moveSpeedBase: 3.4,
@@ -90,10 +96,10 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     title: "Knife Sous-Chef",
     preferredRole: "kitchen",
     tier: 1,
-    hireCostGold: 175,
-    baseWageGold: 26,
-    wagePerLevelGold: 4,
-    baseTrainCostGold: 70,
+    hireCostGold: 260,
+    baseWageGold: 30,
+    wagePerLevelGold: 5,
+    baseTrainCostGold: 90,
     cookSpeedBonusBase: 0.48,
     cookSpeedBonusPerLevel: 0.14,
     moveSpeedBase: 3.6,
@@ -109,10 +115,10 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     title: "Master Expediter",
     preferredRole: "kitchen",
     tier: 2,
-    hireCostGold: 290,
-    baseWageGold: 40,
-    wagePerLevelGold: 5,
-    baseTrainCostGold: 95,
+    hireCostGold: 480,
+    baseWageGold: 48,
+    wagePerLevelGold: 7,
+    baseTrainCostGold: 125,
     cookSpeedBonusBase: 0.68,
     cookSpeedBonusPerLevel: 0.16,
     moveSpeedBase: 3.8,
@@ -128,10 +134,10 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     title: "Floor Runner",
     preferredRole: "hall",
     tier: 0,
-    hireCostGold: 95,
-    baseWageGold: 16,
-    wagePerLevelGold: 2,
-    baseTrainCostGold: 50,
+    hireCostGold: 125,
+    baseWageGold: 18,
+    wagePerLevelGold: 3,
+    baseTrainCostGold: 60,
     cookSpeedBonusBase: 0.12,
     cookSpeedBonusPerLevel: 0.04,
     moveSpeedBase: 4.5,
@@ -139,7 +145,7 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     actionSpeedBase: 1.0,
     actionSpeedPerLevel: 0.16,
     perfectPourMinLevel: 4,
-    summary: "Auto-serves plates, pours tea, and busses dirty tables.",
+    summary: "Auto-serves plates, pours drinks, busses tables & grates wasabi at Lv.4+.",
   },
   {
     id: "staff_ren",
@@ -147,10 +153,10 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     title: "Tea Sommelier",
     preferredRole: "hall",
     tier: 1,
-    hireCostGold: 190,
-    baseWageGold: 28,
-    wagePerLevelGold: 4,
-    baseTrainCostGold: 75,
+    hireCostGold: 285,
+    baseWageGold: 34,
+    wagePerLevelGold: 5,
+    baseTrainCostGold: 95,
     cookSpeedBonusBase: 0.15,
     cookSpeedBonusPerLevel: 0.05,
     moveSpeedBase: 5.1,
@@ -158,7 +164,7 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     actionSpeedBase: 1.25,
     actionSpeedPerLevel: 0.18,
     perfectPourMinLevel: 2,
-    summary: "Brisk hall server earning perfect tea pours early.",
+    summary: "Brisk hall server earning perfect pours early & auto-wasabi at Lv.4+.",
   },
   {
     id: "staff_sora",
@@ -166,10 +172,10 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     title: "Head Maitre D'",
     preferredRole: "hall",
     tier: 2,
-    hireCostGold: 320,
-    baseWageGold: 44,
-    wagePerLevelGold: 6,
-    baseTrainCostGold: 105,
+    hireCostGold: 540,
+    baseWageGold: 54,
+    wagePerLevelGold: 8,
+    baseTrainCostGold: 130,
     cookSpeedBonusBase: 0.18,
     cookSpeedBonusPerLevel: 0.05,
     moveSpeedBase: 5.9,
@@ -177,7 +183,7 @@ export const SUSHI_STAFF_CATALOG: readonly StaffDefinition[] = Object.freeze([
     actionSpeedBase: 1.5,
     actionSpeedPerLevel: 0.2,
     perfectPourMinLevel: 1,
-    summary: "Sprint-tier host delivering perfect pours from Lv.1.",
+    summary: "Sprint-tier host delivering perfect pours from Lv.1 & auto-wasabi at Lv.4+.",
   },
 ]);
 
@@ -187,9 +193,9 @@ export const RECRUIT_AD_TIERS: readonly {
   readonly costGold: number;
   readonly maxStaffTier: 0 | 1 | 2;
 }[] = Object.freeze([
-  { tier: 0, label: "Harbor Flyer", costGold: 20, maxStaffTier: 0 },
-  { tier: 1, label: "Radio Spot", costGold: 55, maxStaffTier: 1 },
-  { tier: 2, label: "Gourmet Scout", costGold: 100, maxStaffTier: 2 },
+  { tier: 0, label: "Harbor Flyer", costGold: 45, maxStaffTier: 0 },
+  { tier: 1, label: "Radio Spot", costGold: 160, maxStaffTier: 1 },
+  { tier: 2, label: "Gourmet Scout", costGold: 380, maxStaffTier: 2 },
 ]);
 
 const STAFF_BY_ID: ReadonlyMap<string, StaffDefinition> = new Map(
@@ -203,7 +209,8 @@ export function getStaffById(staffId: string): StaffDefinition | undefined {
 export function getStaffTrainCostGold(def: StaffDefinition, currentLevel: number): number | null {
   const lv = Math.max(1, Math.floor(currentLevel));
   if (lv >= MAX_STAFF_LEVEL) return null;
-  return Math.round(def.baseTrainCostGold * (1 + (lv - 1) * 0.55));
+  const step = lv - 1;
+  return Math.round(def.baseTrainCostGold * (1 + step * 0.65 + step * step * 0.28));
 }
 
 export function getStaffDailyWage(def: StaffDefinition, level: number): number {
@@ -300,7 +307,7 @@ const PERK_COPY_BY_RANK: Readonly<Record<ReputationRank, { label: string; summar
   Object.freeze({
     coal: { label: "Coal", summary: "6 counter seats · Starter parlor", accent: "#94a3b8" },
     bronze: { label: "Bronze", summary: "7 seats · Unlocks Tuna Party nights", accent: "#f59e0b" },
-    silver: { label: "Silver", summary: "8 seats · Unlocks Shark Party nights", accent: "#e2e8f0" },
+    silver: { label: "Silver", summary: "8 seats · Draft Beer & Shark Party", accent: "#e2e8f0" },
     gold: { label: "Gold", summary: "10 seats · Unlocks Lantern Jelly Gala", accent: "#facc15" },
     platinum: { label: "Platinum", summary: "12 seats · VIP dining rush", accent: "#67e8f9" },
     diamond: { label: "Diamond", summary: "14 seats · Legendary harbor table", accent: "#c084fc" },

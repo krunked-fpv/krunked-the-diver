@@ -698,9 +698,12 @@ export function stepDive(
     }
   };
 
-  // Helper to complete capture of a creature (3★ strictly preserved only for live subdued captures)
+  // Helper to complete capture of a creature (daytime harpoon capped at 2★; Night Dive grants +50% 3★ preservation)
   const captureCreature = (c: (typeof creatures)[number], starRank: CatchQualityStar): void => {
-    const finalStar: CatchQualityStar = starRank;
+    let finalStar: CatchQualityStar = starRank;
+    if (dive.isNightDive && finalStar === 2 && rng.nextFloat() < 0.5) {
+      finalStar = 3;
+    }
     c.aiState = "dead";
     c.hp = 0;
     catchesCount += 1;
@@ -728,6 +731,8 @@ export function stepDive(
     const spec = getSpeciesById(c.speciesId);
     const bossDef = c.behavior === "boss" ? getBossDefinition(c.speciesId) : undefined;
     const carvable = (spec?.carvableCount ?? 0) > 0;
+    const effectiveStarCap: CatchQualityStar =
+      dive.isNightDive && starCap === 2 && rng.nextFloat() < 0.5 ? 3 : starCap;
     c.hp = 0;
     killsCount += 1;
     if (bossDef) {
@@ -760,7 +765,11 @@ export function stepDive(
       c.aiState = "carvable";
       c.vx = 0;
       c.vy = 0;
-      c.potentialStar = bossDef ? 3 : degradeStar(c.potentialStar, starCap);
+      c.potentialStar = bossDef
+        ? 3
+        : effectiveStarCap === 3 && c.potentialStar >= 2
+          ? 3
+          : degradeStar(c.potentialStar, effectiveStarCap);
       c.carvesRemaining = spec!.carvableCount;
       events.push({
         type: "creature_defeated",
@@ -771,7 +780,8 @@ export function stepDive(
       });
     } else {
       c.aiState = "dead";
-      const awardedStar = degradeStar(c.potentialStar, starCap);
+      const awardedStar: CatchQualityStar =
+        effectiveStarCap === 3 && c.potentialStar >= 2 ? 3 : degradeStar(c.potentialStar, effectiveStarCap);
       addLootToBag({
         kind: "fish_whole",
         itemId: c.speciesId,
@@ -1689,9 +1699,15 @@ export function stepDive(
     const dyToDiver = diver.y - c.y;
     const absDx = dxToDiver < 0 ? -dxToDiver : dxToDiver;
     const absDy = dyToDiver < 0 ? -dyToDiver : dyToDiver;
+    const cullSpan = dive.isNightDive ? 30 : 22;
     const distToDiver =
-      c.aiState === "patrol" && (absDx > 22 || absDy > 22) ? 999 : Math.hypot(dxToDiver, dyToDiver);
+      c.aiState === "patrol" && (absDx > cullSpan || absDy > cullSpan) ? 999 : Math.hypot(dxToDiver, dyToDiver);
     const speedScale = c.shockTicks > 0 ? 0.45 : 1;
+    const weatherAggroMult = state.weather === "fog" && c.y <= 50 ? TUNING.combat.fogAggroMult : 1;
+    const nightAggroMult = dive.isNightDive ? TUNING.combat.nightDiveAggroMult : 1;
+    const effectiveAggroMult = nightAggroMult * weatherAggroMult;
+    const nightPredSpeedMult = dive.isNightDive ? TUNING.combat.nightDiveSpeedMult : 1;
+    const nightCooldownScale = dive.isNightDive ? TUNING.combat.nightDiveCooldownScale : 1;
 
     if (c.aiState === "patrol") {
       c.stateTicks += 1;
@@ -1710,28 +1726,31 @@ export function stepDive(
       c.vy += (desiredVy - c.vy) * 0.08;
 
       if (c.behavior === "skittish") {
-        const spookDist = diver.dashActive ? 7.8 : 4.6;
+        const spookDist = (diver.dashActive ? 7.8 : 4.6) * weatherAggroMult;
         if (distToDiver < spookDist) {
           c.aiState = "flee";
           c.stateTicks = TUNING.combat.creatureFleeDurationTicks;
         }
       } else if (c.behavior === "aggressive_pursuit") {
-        if (distToDiver < TUNING.combat.sharkAggroRadius || c.aggroTargetActive) {
+        const sharkAggroR = TUNING.combat.sharkAggroRadius * effectiveAggroMult;
+        const sharkDeaggroR = TUNING.combat.sharkDeaggroRadius * nightAggroMult;
+        const sharkLungeR = 9.2 * nightAggroMult;
+        if (distToDiver < sharkAggroR || c.aggroTargetActive) {
           c.aggroTargetActive = true;
-          if (distToDiver > TUNING.combat.sharkDeaggroRadius) {
+          if (distToDiver > sharkDeaggroR) {
             c.aggroTargetActive = false;
-          } else if (distToDiver <= 9.2) {
+          } else if (distToDiver <= sharkLungeR) {
             // Unmistakable telegraph wind-up before lunging (including close-range bite)
             const tnx = distToDiver > 0.001 ? dxToDiver / distToDiver : c.facing;
             const tny = distToDiver > 0.001 ? dyToDiver / distToDiver : 0;
             c.aiState = "telegraph";
-            c.stateTicks = TUNING.combat.sharkTelegraphTicks;
+            c.stateTicks = Math.max(28, Math.round(TUNING.combat.sharkTelegraphTicks * nightCooldownScale));
             c.vx = tnx * 0.01;
             c.vy = tny * 0.01;
             c.facing = tnx >= 0 ? 1 : -1;
             events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_warning", gain: 0.55 });
           } else if (distToDiver > 0.1) {
-            const stalkSpeed = patrolSpeed * 1.48 * speedScale;
+            const stalkSpeed = patrolSpeed * 1.48 * nightPredSpeedMult * speedScale;
             c.vx += ((dxToDiver / distToDiver) * stalkSpeed - c.vx) * 0.09;
             c.vy += ((dyToDiver / distToDiver) * stalkSpeed - c.vy) * 0.09;
             c.facing = dxToDiver >= 0 ? 1 : -1;
@@ -1739,16 +1758,17 @@ export function stepDive(
         }
       } else if (c.behavior === "territorial" || c.behavior === "ambush") {
         const aggroR =
-          c.behavior === "territorial"
+          (c.behavior === "territorial"
             ? TUNING.combat.territorialAggroRadius
-            : TUNING.combat.ambushAggroRadius;
+            : TUNING.combat.ambushAggroRadius) * effectiveAggroMult;
         if ((distToDiver < aggroR || (c.aggroTargetActive && distToDiver < aggroR * 1.45)) && distToDiver > 0.1) {
           c.aggroTargetActive = true;
           c.aiState = "telegraph";
-          c.stateTicks =
+          const baseTele =
             c.behavior === "territorial"
               ? TUNING.combat.territorialTelegraphTicks
               : TUNING.combat.ambushTelegraphTicks;
+          c.stateTicks = Math.max(24, Math.round(baseTele * nightCooldownScale));
           c.vx = (dxToDiver / distToDiver) * 0.01;
           c.vy = (dyToDiver / distToDiver) * 0.01;
           c.facing = dxToDiver >= 0 ? 1 : -1;
@@ -1771,12 +1791,13 @@ export function stepDive(
       }
     } else if (c.aiState === "telegraph") {
       // Track aim for the first 40% of telegraph elapsed, then lock lane cleanly (>=0.45s dodge read)
-      const totalTicks =
+      const baseTotal =
         c.behavior === "aggressive_pursuit"
           ? TUNING.combat.sharkTelegraphTicks
           : c.behavior === "territorial"
             ? TUNING.combat.territorialTelegraphTicks
             : TUNING.combat.ambushTelegraphTicks;
+      const totalTicks = Math.max(24, Math.round(baseTotal * nightCooldownScale));
       if (c.stateTicks > totalTicks * 0.6 && distToDiver > 0.1) {
         c.vx = (dxToDiver / distToDiver) * 0.01;
         c.vy = (dyToDiver / distToDiver) * 0.01;
@@ -1792,7 +1813,9 @@ export function stepDive(
             ? TUNING.combat.sharkChargeSpeed
             : c.behavior === "territorial"
               ? TUNING.combat.territorialChargeSpeed
-              : TUNING.combat.ambushChargeSpeed) * speedScale;
+              : TUNING.combat.ambushChargeSpeed) *
+          nightPredSpeedMult *
+          speedScale;
         c.vx = lx * chargeSpeed;
         c.vy = ly * chargeSpeed;
         c.aiState = "charge";
@@ -1808,10 +1831,11 @@ export function stepDive(
       c.stateTicks -= 1;
       if (c.stateTicks <= 0) {
         c.aiState = "bite_cooldown";
-        c.stateTicks =
+        const baseCd =
           c.behavior === "aggressive_pursuit"
             ? TUNING.combat.sharkBiteCooldownTicks
             : TUNING.combat.biteCooldownTicks;
+        c.stateTicks = Math.max(24, Math.round(baseCd * nightCooldownScale));
       }
     } else if (c.aiState === "bite_cooldown") {
       c.stateTicks -= 1;

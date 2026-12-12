@@ -5,7 +5,13 @@
  *
  * ZERO DOM, ZERO browser/Node globals, ZERO Math.random().
  */
-import type { DrinkKind, ReputationRank } from "../contracts/index.js";
+import type { DrinkKind, MetaState, ReputationRank } from "../contracts/index.js";
+import { hasRequiredMaterials, type MaterialRequirement } from "./gear.js";
+
+export interface RecipeIngredientSpec {
+  readonly itemId: string;
+  readonly quantity: number;
+}
 
 export interface SushiRecipeDefinition {
   readonly id: string;
@@ -20,6 +26,13 @@ export interface SushiRecipeDefinition {
   readonly plateFrame: 0 | 1 | 2 | 3;
   readonly accentHex: string;
   readonly isSpecial: boolean;
+  readonly isSignature?: boolean;
+  readonly isNocturnal?: boolean;
+  readonly extraIngredients?: readonly RecipeIngredientSpec[];
+  readonly researchCostGold?: number;
+  readonly researchMinLikes?: number;
+  readonly researchMaterials?: readonly MaterialRequirement[];
+  readonly description?: string;
 }
 
 export interface DrinkDefinition {
@@ -33,7 +46,7 @@ export interface DrinkDefinition {
 
 export const MAX_MENU_SLOTS = 5 as const;
 
-export const SUSHI_RECIPES: readonly SushiRecipeDefinition[] = Object.freeze([
+export const BASE_SPECIES_RECIPES: readonly SushiRecipeDefinition[] = Object.freeze([
   {
     id: "sushi_cobalt_sardine",
     name: "Cobalt Sardine Nigiri",
@@ -473,13 +486,291 @@ export const SUSHI_RECIPES: readonly SushiRecipeDefinition[] = Object.freeze([
   },
 ]);
 
+export const NOCTURNAL_SUSHI_RECIPES: readonly SushiRecipeDefinition[] = Object.freeze([
+  {
+    id: "sushi_biolum_reef_squid",
+    name: "Luminous Reef Squid Ika",
+    shortName: "Night Squid",
+    speciesId: "biolum_reef_squid",
+    filletsPerServing: 1,
+    basePriceGold: 98,
+    baseTaste: 96,
+    cookDurationSec: 3.1,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 2,
+    accentHex: "#38bdf8",
+    isSpecial: true,
+    isNocturnal: true,
+  },
+  {
+    id: "sushi_nocturnal_moray",
+    name: "Midnight Moray Teriyaki",
+    shortName: "Night Moray",
+    speciesId: "nocturnal_moray",
+    filletsPerServing: 1,
+    basePriceGold: 132,
+    baseTaste: 126,
+    cookDurationSec: 3.6,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 1,
+    accentHex: "#a78bfa",
+    isSpecial: true,
+    isNocturnal: true,
+  },
+  {
+    id: "sushi_night_reef_tuna",
+    name: "Moonlit Chutoro Don",
+    shortName: "Night Tuna",
+    speciesId: "night_reef_tuna",
+    filletsPerServing: 1,
+    basePriceGold: 154,
+    baseTaste: 144,
+    cookDurationSec: 3.7,
+    spriteKey: "sushi_plate_nigiri",
+    plateFrame: 3,
+    accentHex: "#fb7185",
+    isSpecial: true,
+    isNocturnal: true,
+  },
+  {
+    id: "sushi_phantom_night_shark",
+    name: "Dusk Hammerhead Tataki",
+    shortName: "Night Shark",
+    speciesId: "phantom_night_shark",
+    filletsPerServing: 2,
+    basePriceGold: 228,
+    baseTaste: 178,
+    cookDurationSec: 4.3,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 3,
+    accentHex: "#c084fc",
+    isSpecial: true,
+    isNocturnal: true,
+  },
+]);
+
+export const SIGNATURE_RECIPES: readonly SushiRecipeDefinition[] = Object.freeze([
+  {
+    id: "sig_kelp_reef_moriawase",
+    name: "Sunlit Reef Moriawase",
+    shortName: "Moriawase",
+    speciesId: "amber_snapper",
+    filletsPerServing: 2,
+    extraIngredients: [
+      { itemId: "sunburst_tang", quantity: 1 },
+      { itemId: "sea_kelp", quantity: 1 },
+    ],
+    basePriceGold: 115,
+    baseTaste: 108,
+    cookDurationSec: 3.6,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 0,
+    accentHex: "#fbbf24",
+    isSpecial: true,
+    isSignature: true,
+    researchCostGold: 180,
+    researchMinLikes: 10,
+    researchMaterials: [{ itemId: "sea_kelp", quantity: 1 }],
+    description: "Snapper & Tang sashimi dressed with crisp Sunlit Sea Kelp.",
+  },
+  {
+    id: "sig_salted_tuna_tataki",
+    name: "Brine-Seared Tuna Tataki",
+    shortName: "Tuna Tataki",
+    speciesId: "skipjack_tuna",
+    filletsPerServing: 2,
+    extraIngredients: [{ itemId: "brine_sea_salt", quantity: 1 }],
+    basePriceGold: 165,
+    baseTaste: 146,
+    cookDurationSec: 3.8,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 3,
+    accentHex: "#f43f5e",
+    isSpecial: true,
+    isSignature: true,
+    researchCostGold: 320,
+    researchMinLikes: 28,
+    researchMaterials: [
+      { itemId: "copper_ore", quantity: 1 },
+      { itemId: "brine_sea_salt", quantity: 1 },
+    ],
+    description: "Copper-skillet seared Skipjack finished in coarse Brine Sea Salt.",
+  },
+  {
+    id: "sig_copper_torched_unaju",
+    name: "Copper-Seared Moray Unaju",
+    shortName: "Moray Unaju",
+    speciesId: "ember_moray",
+    filletsPerServing: 2,
+    extraIngredients: [
+      { itemId: "sea_kelp", quantity: 1 },
+      { itemId: "brine_sea_salt", quantity: 1 },
+    ],
+    basePriceGold: 195,
+    baseTaste: 164,
+    cookDurationSec: 4.0,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 1,
+    accentHex: "#f59e0b",
+    isSpecial: true,
+    isSignature: true,
+    researchCostGold: 480,
+    researchMinLikes: 45,
+    researchMaterials: [{ itemId: "copper_ore", quantity: 2 }],
+    description: "Charcoal-glazed Ribbon Moray over kelp-steamed rice.",
+  },
+  {
+    id: "sig_crimson_shark_hotpot",
+    name: "Crimson Shark & Kombu Nabe",
+    shortName: "Shark Nabe",
+    speciesId: "crimson_saw_shark",
+    filletsPerServing: 2,
+    extraIngredients: [
+      { itemId: "sea_kelp", quantity: 1 },
+      { itemId: "brine_sea_salt", quantity: 1 },
+    ],
+    basePriceGold: 255,
+    baseTaste: 192,
+    cookDurationSec: 4.4,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 3,
+    accentHex: "#fb7185",
+    isSpecial: true,
+    isSignature: true,
+    researchCostGold: 680,
+    researchMinLikes: 60,
+    researchMaterials: [
+      { itemId: "iron_ore", quantity: 1 },
+      { itemId: "silver_ore", quantity: 1 },
+    ],
+    description: "Iron-kettle shark broth infused with reef kelp & brine salt.",
+  },
+  {
+    id: "sig_silver_moonfish_carpaccio",
+    name: "Silver-Leaf Bluefin Platter",
+    shortName: "Bluefin Platter",
+    speciesId: "bluefin_tuna",
+    filletsPerServing: 2,
+    extraIngredients: [
+      { itemId: "kelp_parrotfish", quantity: 1 },
+      { itemId: "brine_sea_salt", quantity: 1 },
+    ],
+    basePriceGold: 305,
+    baseTaste: 215,
+    cookDurationSec: 4.2,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 0,
+    accentHex: "#fde047",
+    isSpecial: true,
+    isSignature: true,
+    researchCostGold: 920,
+    researchMinLikes: 75,
+    researchMaterials: [{ itemId: "silver_ore", quantity: 2 }],
+    description: "Chilled silver-tray Bluefin & Parrotfish crudo prized by VIP diners.",
+  },
+  {
+    id: "sig_abyssal_imperial_boat",
+    name: "Abyssal Imperial Omakase",
+    shortName: "Imperial Boat",
+    speciesId: "lantern_angler",
+    filletsPerServing: 2,
+    extraIngredients: [
+      { itemId: "abyssal_kombu", quantity: 1 },
+      { itemId: "amethyst_crystal", quantity: 1 },
+    ],
+    basePriceGold: 420,
+    baseTaste: 295,
+    cookDurationSec: 4.8,
+    spriteKey: "sushi_plate_special",
+    plateFrame: 2,
+    accentHex: "#c084fc",
+    isSpecial: true,
+    isSignature: true,
+    researchCostGold: 1400,
+    researchMinLikes: 130,
+    researchMaterials: [
+      { itemId: "amethyst_crystal", quantity: 1 },
+      { itemId: "titanium_ore", quantity: 1 },
+    ],
+    description: "Crystal-chilled Abyssal Angler & deep kombu flagship platter.",
+  },
+]);
+
+export const SUSHI_RECIPES: readonly SushiRecipeDefinition[] = Object.freeze([
+  ...BASE_SPECIES_RECIPES,
+  ...NOCTURNAL_SUSHI_RECIPES,
+  ...SIGNATURE_RECIPES,
+]);
+
 export const RECIPE_BY_ID: ReadonlyMap<string, SushiRecipeDefinition> = new Map(
   SUSHI_RECIPES.map((r) => [r.id, r]),
 );
 
 export const RECIPE_BY_SPECIES_ID: ReadonlyMap<string, SushiRecipeDefinition> = new Map(
-  SUSHI_RECIPES.map((r) => [r.speciesId, r]),
+  [...BASE_SPECIES_RECIPES, ...NOCTURNAL_SUSHI_RECIPES].map((r) => [r.speciesId, r]),
 );
+
+export const ARTISAN_FLAME_LIKES_STEP = 10 as const;
+
+export function getAvailableArtisanFlames(meta: Pick<MetaState, "reputation">): number {
+  const earned = Math.floor(Math.max(0, meta.reputation.likes) / ARTISAN_FLAME_LIKES_STEP);
+  return Math.max(0, earned - Math.max(0, meta.reputation.researchedRecipeCount));
+}
+
+export function isRecipeUnlocked(
+  meta: Pick<MetaState, "recipes">,
+  recipe: SushiRecipeDefinition,
+): boolean {
+  if (!recipe.isSignature) return true;
+  for (let i = 0; i < meta.recipes.length; i++) {
+    const entry = meta.recipes[i]!;
+    if (entry.recipeId === recipe.id && entry.unlocked) return true;
+  }
+  return false;
+}
+
+export function canResearchRecipe(
+  meta: Pick<MetaState, "gold" | "pantry" | "recipes" | "reputation">,
+  recipe: SushiRecipeDefinition,
+): boolean {
+  if (!recipe.isSignature) return false;
+  if (isRecipeUnlocked(meta, recipe)) return false;
+  const goldCost = recipe.researchCostGold ?? 0;
+  const minLikes = recipe.researchMinLikes ?? 0;
+  if (meta.gold < goldCost) return false;
+  if (meta.reputation.likes < minLikes) return false;
+  if (getAvailableArtisanFlames(meta) < 1) return false;
+  if (!hasRequiredMaterials(meta.pantry, recipe.researchMaterials)) return false;
+  return true;
+}
+
+export function getRecipeServingIngredients(
+  recipe: SushiRecipeDefinition,
+): readonly RecipeIngredientSpec[] {
+  const base: RecipeIngredientSpec = {
+    itemId: recipe.speciesId,
+    quantity: Math.max(1, recipe.filletsPerServing),
+  };
+  if (!recipe.extraIngredients || recipe.extraIngredients.length === 0) {
+    return [base];
+  }
+  return [base, ...recipe.extraIngredients];
+}
+
+export function getMaxServingsFromPantry(
+  recipe: SushiRecipeDefinition,
+  pantry: Readonly<Record<string, number>>,
+): number {
+  const ingredients = getRecipeServingIngredients(recipe);
+  let maxServings = Infinity;
+  for (let i = 0; i < ingredients.length; i++) {
+    const ing = ingredients[i]!;
+    const avail = Math.max(0, Math.floor(pantry[ing.itemId] ?? 0));
+    const possible = Math.floor(avail / Math.max(1, ing.quantity));
+    if (possible < maxServings) maxServings = possible;
+  }
+  return Number.isFinite(maxServings) ? maxServings : 0;
+}
 
 export function getRecipeById(recipeId: string | null | undefined): SushiRecipeDefinition | undefined {
   if (!recipeId) return undefined;
@@ -515,16 +806,16 @@ export const DRINK_CATALOG: Readonly<Record<DrinkKind, DrinkDefinition>> = Objec
     name: "Green Tea",
     baseGold: 14,
     badGold: 6,
-    goodTipGold: 5,
-    perfectTipGold: 12,
+    goodTipGold: 2,
+    perfectTipGold: 4,
   },
   draft_beer: {
     kind: "draft_beer",
     name: "Draft Beer",
     baseGold: 22,
     badGold: 8,
-    goodTipGold: 7,
-    perfectTipGold: 16,
+    goodTipGold: 4,
+    perfectTipGold: 7,
   },
 });
 

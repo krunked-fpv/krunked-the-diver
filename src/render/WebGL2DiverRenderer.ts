@@ -204,6 +204,11 @@ const SPECIES_RENDER_MAP: Readonly<Record<string, SpeciesRenderDesc>> = {
   boss_giant_squid: { key: "fish_glass_jelly", w: 6.8, h: 8.1, r: 0.98, g: 0.46, b: 0.72 },
   boss_wolf_eel: { key: "fish_ember_eel", w: 8.6, h: 3.6, r: 0.64, g: 0.94, b: 0.80 },
   boss_mantis_shrimp: { key: "fish_lantern_angler", w: 7.4, h: 5.5, r: 0.44, g: 0.98, b: 0.94 },
+  // Nocturnal Night-Dive Fauna (bioluminescent nocturnal tints)
+  biolum_reef_squid: { key: "fish_glass_jelly", w: 1.95, h: 2.38, r: 0.36, g: 0.94, b: 1.0 },
+  nocturnal_moray: { key: "fish_ember_eel", w: 3.45, h: 1.20, r: 0.78, g: 0.48, b: 1.0 },
+  night_reef_tuna: { key: "fish_kelp_tuna", w: 3.65, h: 1.82, r: 0.46, g: 0.82, b: 1.0 },
+  phantom_night_shark: { key: "fish_crimson_shark", w: 5.8, h: 2.66, r: 0.56, g: 0.44, b: 0.98 },
 };
 
 const DEFAULT_PLATE_DESC = { key: "sushi_plate_nigiri", frame: 0, w: 1.05, h: 0.72 } as const;
@@ -240,6 +245,18 @@ const RECIPE_PLATE_MAP: Readonly<Record<string, { readonly key: string; readonly
   sushi_boss_giant_squid: { key: "sushi_plate_special", frame: 2, w: 1.38, h: 0.92 },
   sushi_boss_wolf_eel: { key: "sushi_plate_special", frame: 1, w: 1.38, h: 0.92 },
   sushi_boss_mantis_shrimp: { key: "sushi_plate_special", frame: 0, w: 1.40, h: 0.94 },
+  // Nocturnal Night-Dive Sushi
+  sushi_biolum_reef_squid: { key: "sushi_plate_special", frame: 2, w: 1.24, h: 0.82 },
+  sushi_nocturnal_moray: { key: "sushi_plate_special", frame: 1, w: 1.26, h: 0.84 },
+  sushi_night_reef_tuna: { key: "sushi_plate_nigiri", frame: 3, w: 1.22, h: 0.82 },
+  sushi_phantom_night_shark: { key: "sushi_plate_special", frame: 3, w: 1.34, h: 0.88 },
+  // Researched Signature Platters
+  sig_kelp_reef_moriawase: { key: "sushi_plate_special", frame: 0, w: 1.30, h: 0.86 },
+  sig_salted_tuna_tataki: { key: "sushi_plate_special", frame: 3, w: 1.32, h: 0.88 },
+  sig_copper_torched_unaju: { key: "sushi_plate_special", frame: 1, w: 1.32, h: 0.88 },
+  sig_crimson_shark_hotpot: { key: "sushi_plate_special", frame: 3, w: 1.36, h: 0.90 },
+  sig_silver_moonfish_carpaccio: { key: "sushi_plate_special", frame: 2, w: 1.38, h: 0.92 },
+  sig_abyssal_imperial_boat: { key: "sushi_plate_special", frame: 0, w: 1.44, h: 0.96 },
 };
 
 const WOLF_ANCHOR_XS: readonly number[] = [3.5, 23.5];
@@ -3829,23 +3846,38 @@ export class WebGL2DiverRenderer {
       this.primBack.pushQuad(wasabiX, 0.22, 0.10, 2.7, 2.4, 0, empty ? 1.0 : 0.34, empty ? 0.24 : 0.96, empty ? 0.24 : 0.42, 0.24 + pulse * 0.22, PARTICLE_ORB);
     }
     let teaWanted = false;
+    let beerWanted = false;
     if (sushi) {
       for (let i = 0; i < sushi.customers.length; i++) {
-        if (sushi.customers[i]!.state === "waiting_drink") {
-          teaWanted = true;
-          break;
+        const cust = sushi.customers[i]!;
+        if (cust.state === "waiting_drink") {
+          if (cust.wantsDrink === "draft_beer") beerWanted = true;
+          else teaWanted = true;
         }
       }
     }
-    const pouringNow = sushi !== null && sushi.activeQte?.kind === "pour_drink" && sushi.activeQte.pouring;
-    if (teaWanted || pouringNow) {
+    const pouringTea =
+      sushi !== null &&
+      sushi.activeQte?.kind === "pour_drink" &&
+      sushi.activeQte.drink === "green_tea" &&
+      sushi.activeQte.pouring;
+    const pouringBeer =
+      sushi !== null &&
+      sushi.activeQte?.kind === "pour_drink" &&
+      sushi.activeQte.drink === "draft_beer" &&
+      sushi.activeQte.pouring;
+    if (teaWanted || pouringTea) {
       const pulse = 0.55 + 0.45 * Math.sin(t * 6.5 * animScale);
       this.primBack.pushQuad(drinkX, 0.35, 0.10, 2.6, 2.6, 0, 0.28, 0.94, 0.58, 0.22 + pulse * 0.18, PARTICLE_ORB);
     }
+    if (beerWanted || pouringBeer) {
+      const pulse = 0.55 + 0.45 * Math.sin(t * 7.2 * animScale);
+      this.primBack.pushQuad(drinkX + 1.44, 0.35, 0.10, 2.5, 2.5, 0, 1.0, 0.78, 0.24, 0.24 + pulse * 0.20, PARTICLE_ORB);
+    }
 
     this.spriteMain.push(wasabiX, 0.18, 0.22, 1.88, 1.70, this.getFrame("sushi_wasabi_station", grindingNow ? Math.floor(t * 14) % 2 : 0), false, 0, 1, 1, 1, 1, wasabiBlocked ? -0.3 : 0, 0);
-    this.spriteMain.push(drinkX, 0.36, 0.22, 1.66, 2.04, this.getFrame("sushi_tea_dispenser", teaWanted || pouringNow ? 1 : 0), false, 0, 1, 1, 1, 1, 0, 0);
-    this.spriteMain.push(drinkX + 1.44, 0.30, 0.22, 1.38, 1.68, this.getFrame("sushi_beer_tap", 0), false, 0, 0.95, 0.93, 0.90, 1, 0, 0);
+    this.spriteMain.push(drinkX, 0.36, 0.22, 1.66, 2.04, this.getFrame("sushi_tea_dispenser", teaWanted || pouringTea ? 1 : 0), false, 0, 1, 1, 1, 1, 0, 0);
+    this.spriteMain.push(drinkX + 1.44, 0.30, 0.22, 1.38, 1.68, this.getFrame("sushi_beer_tap", beerWanted || pouringBeer ? 1 : 0), false, 0, 0.98, 0.95, 0.90, 1, 0, 0);
 
     if (sushi) {
       if (sushi.server.tray.length > 0) {
@@ -3895,6 +3927,15 @@ export class WebGL2DiverRenderer {
           0,
           0,
         );
+        if (hs.carrying) {
+          const desc =
+            hs.carrying.kind === "drink"
+              ? hs.carrying.recipeOrDrinkId === "draft_beer"
+                ? { key: "sushi_mug_beer", frame: 0, w: 0.64, h: 0.74 }
+                : { key: "sushi_cup_tea", frame: 0, w: 0.62, h: 0.72 }
+              : (RECIPE_PLATE_MAP[hs.carrying.recipeOrDrinkId] ?? DEFAULT_PLATE_DESC);
+          this.spriteMain.push(hs.x + 0.62, -1.62, 1.38, desc.w, desc.h, this.getFrame(desc.key, desc.frame), false, 0, 1, 1, 1, 1, 0, 0);
+        }
       }
 
       const sx = prevSushi ? lerp(prevSushi.server.x, sushi.server.x, alpha) : sushi.server.x;
@@ -4002,7 +4043,8 @@ export class WebGL2DiverRenderer {
           const pb = waitFrac > 0.55 ? 0.50 : waitFrac > 0.28 ? 0.18 : 0.28;
           this.primFore.pushBar(cx, by + 0.78, 0.68, 1.42, 0.19, waitFrac, pr, pg, pb);
           if (c.state === "waiting_drink") {
-            this.spriteFront.push(cx, by + 0.03, 0.76, 0.80, 0.88, this.getFrame("sushi_cup_tea", 0), false, 0, 1, 1, 1, 1, 0, 0);
+            const drinkKey = c.wantsDrink === "draft_beer" ? "sushi_mug_beer" : "sushi_cup_tea";
+            this.spriteFront.push(cx, by + 0.03, 0.76, 0.80, 0.88, this.getFrame(drinkKey, 0), false, 0, 1, 1, 1, 1, 0, 0);
           } else {
             const pDesc = (c.orderedRecipeId ? RECIPE_PLATE_MAP[c.orderedRecipeId] : undefined) ?? DEFAULT_PLATE_DESC;
             this.spriteFront.push(cx, by + 0.02, 0.76, pDesc.w * 1.04, pDesc.h * 1.04, this.getFrame(pDesc.key, pDesc.frame), false, 0, 1, 1, 1, 1, 0, 0);
@@ -4750,8 +4792,9 @@ export class WebGL2DiverRenderer {
 
     const refCamZ = curr.phase === "dive" ? DIVE_CAMERA_Z : SURFACE_CAMERA_Z;
     const pullbackFogScale = this.camZ > refCamZ ? lerp(1, refCamZ / this.camZ, 0.78) : 1;
+    const weatherFogAdd = curr.weather === "fog" ? 0.0055 : curr.weather === "heavy_rain" ? 0.0018 : 0;
     const fogDensity =
-      (lerp(lerp(0.0155, 0.020, tMed), 0.0215, tDeep) + (isNightDive ? 0.0035 : 0)) * pullbackFogScale;
+      (lerp(lerp(0.0155, 0.020, tMed), 0.0215, tDeep) + (isNightDive ? 0.0035 : 0) + weatherFogAdd) * pullbackFogScale;
     this.oceanFog.color.copy(this.tmpFogCol);
     this.oceanFog.density = fogDensity;
     if (this.oceanScene.background instanceof THREE.Color) {

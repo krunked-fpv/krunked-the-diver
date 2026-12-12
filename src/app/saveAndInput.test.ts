@@ -10,6 +10,7 @@ import {
   fnv1a32Hex,
 } from "../contracts/index.js";
 import { ASSET_MANIFEST } from "../assets/manifest.js";
+import { STARTER_RECRUIT_CANDIDATES } from "../data/index.js";
 import { buildProceduralAtlas } from "../assets/proceduralPack.js";
 import { AxisBaselineCalibrator } from "../input/axisBaseline.js";
 import { InputDriver } from "../input/inputDriver.js";
@@ -160,23 +161,23 @@ describe("iDiver upgrade persistence and corruption recovery", () => {
     let boat = createInitialSimState(4242);
     boat = stepSim(boat, { ...createNeutralInputFrame(1), command: { type: "start_new_game", seed: 4242 } }).state;
 
-    // Insufficient gold leaves gold and candidates unchanged -> no autosave
+    // Insufficient gold leaves gold and starter candidates unchanged -> no autosave
     const rejected = stepSim(boat, { ...createNeutralInputFrame(2), command: { type: "recruit_staff", tier: 0 } });
     expect(rejected.state.meta.gold).toBe(boat.meta.gold);
-    expect(rejected.state.meta.recruitCandidates).toEqual([]);
+    expect(rejected.state.meta.recruitCandidates).toEqual([...STARTER_RECRUIT_CANDIDATES]);
     expect(shouldAutoSave(boat, rejected.state, rejected.events)).toBe(false);
 
-    // Successful recruitment in boat deducts gold, populates candidates, and triggers autosave
+    // Successful recruitment in boat deducts gold, expands candidates, and triggers autosave
     const fundedBoat = finalizeSimState({
       ...boat,
       meta: { ...boat.meta, gold: 500, pantry: { cobalt_sardine: 4 } },
     });
     const boatRecruit = stepSim(fundedBoat, {
       ...createNeutralInputFrame(3),
-      command: { type: "recruit_staff", tier: 0 },
+      command: { type: "recruit_staff", tier: 1 },
     });
     expect(boatRecruit.state.meta.gold).toBeLessThan(500);
-    expect(boatRecruit.state.meta.recruitCandidates.length).toBeGreaterThan(0);
+    expect(boatRecruit.state.meta.recruitCandidates.length).toBeGreaterThan(STARTER_RECRUIT_CANDIDATES.length);
     expect(shouldAutoSave(fundedBoat, boatRecruit.state, boatRecruit.events)).toBe(true);
 
     // Successful recruitment in sushi_prep triggers autosave while refunding stocked menu servings on disk

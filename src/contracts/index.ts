@@ -357,6 +357,9 @@ export type ActiveServiceQte =
       readonly chargesAdded: number;
       readonly completed: boolean;
       readonly exitDelaySec: number;
+      readonly expectedDir?: 1 | -1;
+      readonly rhythmStreak?: number;
+      readonly cadenceSec?: number;
     };
 
 export interface MenuSlotEntry {
