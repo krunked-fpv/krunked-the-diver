@@ -14,6 +14,7 @@
     "verify:assets": "tsx scripts/verify/verify-assets.ts",
     "verify:sim": "tsx scripts/verify/verify-sim.ts",
     "verify": "npm run typecheck && npm run test && npm run verify:assets && npm run verify:sim",
+    "playtest:swarm": "tsx scripts/playtest-swarm.ts",
     "build": "vite build",
     "export:dna": "tsx export-dna.ts"
   },

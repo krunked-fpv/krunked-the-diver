@@ -13,6 +13,7 @@ import {
   type ColorblindPalette,
   type GamePhase,
   type MenuCommand,
+  type QaLoadoutPreset,
   type RenderSettings,
   type SimEvent,
   type SimState,
@@ -22,6 +23,7 @@ import {
 import type { PackLoadReport } from "../assets/packLoader.js";
 import {
   ALL_SPECIES,
+  ALL_WEAPONS,
   COOKSTA_RANK_PERKS,
   GEAR_UPGRADE_TRACKS,
   HARPOON_TIP_DEFS,
@@ -33,7 +35,6 @@ import {
   SUSHI_STAFF_CATALOG,
   TUNING,
   WORKSHOP_CMD,
-  WORKSHOP_WEAPONS,
   computeKitchenCookSpeedMultiplier,
   computeLootGoldValue,
   computeReputationRank,
@@ -85,6 +86,7 @@ import {
   getStoredMaterials,
   getTotalMenuServings,
   pickQuickReleaseBagItem,
+  type BossId,
 } from "../sim/index.js";
 
 export interface HudCallbacks {
@@ -100,6 +102,10 @@ export interface HudCallbacks {
   onTogglePause(): void;
   onReturnToTitle(): void;
   onDebugWarp(phase: GamePhase): void;
+  onDebugWarpDepth(depthMeters: number): void;
+  onDebugWarpBoss(bossId: BossId): void;
+  onDebugLoadout(preset: QaLoadoutPreset): void;
+  onDebugOpenChange(open: boolean): void;
   onDebugToggleGodO2(enabled: boolean): void;
   onDebugAddGold(amount: number): void;
   onDebugAddFish(): void;
@@ -256,6 +262,25 @@ export class HudOverlay {
           <button type="button" data-warp="sushi_service">SushiService</button>
           <button type="button" data-warp="night_summary">NightLedger</button>
         </div>
+        <div>Depth Warp</div>
+        <div class="kd-debug-grid">
+          <button type="button" data-warp-depth="15">Shallows 15m</button>
+          <button type="button" data-warp-depth="38">Shark 38m</button>
+          <button type="button" data-warp-depth="85">Medium 85m</button>
+          <button type="button" data-warp-depth="145">Depths 145m</button>
+        </div>
+        <div>Boss Warp</div>
+        <div class="kd-debug-grid">
+          <button type="button" data-warp-boss="boss_giant_squid">Giant Squid</button>
+          <button type="button" data-warp-boss="boss_wolf_eel">Wolf Eel</button>
+          <button type="button" data-warp-boss="boss_mantis_shrimp">Mantis</button>
+        </div>
+        <div>Loadout Warp</div>
+        <div class="kd-debug-grid">
+          <button type="button" data-loadout="starter">Starter</button>
+          <button type="button" data-loadout="shallows_plus">Tranq+Drone</button>
+          <button type="button" data-loadout="boss_ready">Boss Kit</button>
+        </div>
         <label style="display:flex;align-items:center;gap:6px;margin:6px 0;">
           <input type="checkbox" data-dbg="god-o2" /> God-Mode O2
         </label>
@@ -277,6 +302,21 @@ export class HudOverlay {
         const warp = target.dataset["warp"] as GamePhase | undefined;
         if (warp) {
           this.callbacks.onDebugWarp(warp);
+          return;
+        }
+        const warpDepthStr = target.dataset["warpDepth"];
+        if (warpDepthStr) {
+          this.callbacks.onDebugWarpDepth(Number(warpDepthStr));
+          return;
+        }
+        const warpBoss = target.dataset["warpBoss"] as BossId | undefined;
+        if (warpBoss) {
+          this.callbacks.onDebugWarpBoss(warpBoss);
+          return;
+        }
+        const loadout = target.dataset["loadout"] as QaLoadoutPreset | undefined;
+        if (loadout) {
+          this.callbacks.onDebugLoadout(loadout);
           return;
         }
         const stepStr = target.dataset["step"];
@@ -315,6 +355,10 @@ export class HudOverlay {
     this.lastSignature = "";
   }
 
+  isDebugOpen(): boolean {
+    return this.debugOpen;
+  }
+
   toggleDebug(): void {
     if (!this.devMode) return;
     this.setDebugOpen(!this.debugOpen);
@@ -322,9 +366,13 @@ export class HudOverlay {
 
   setDebugOpen(open: boolean): void {
     if (!this.devMode) return;
+    const changed = this.debugOpen !== open;
     this.debugOpen = open;
     this.debugEl.hidden = !open;
     this.lastDebugText = "";
+    if (changed) {
+      this.callbacks.onDebugOpenChange(open);
+    }
   }
 
   pushToast(text: string, durationMs = 2600): void {
@@ -348,6 +396,13 @@ export class HudOverlay {
       } else if (ev.type === "diver_damaged") {
         this.damageFlashUntilMs = performance.now() + (ev.cause === "creature" ? 380 : 240);
         this.lastSignature = "";
+      } else if (ev.type === "drone_extracted") {
+        const name =
+          getSpeciesById(ev.speciesId)?.name ??
+          getBossTrophyDefinition(ev.speciesId)?.trophyName ??
+          getOreSalvageLabel(ev.speciesId) ??
+          capitalize(ev.speciesId);
+        this.pushToast(`Salvage Drone lifted ${formatStars(ev.starRank)} ${name} safely to boat!`, 3000);
       } else if (ev.type === "pickup_collected") {
         const trophy = getBossTrophyDefinition(ev.itemId);
         const oreLabel = getOreSalvageLabel(ev.itemId);
@@ -355,7 +410,7 @@ export class HudOverlay {
         else if (ev.kind === "ammo_box") this.pushToast(`Ammo Crate +${ev.amount} darts`);
         else if (ev.kind === "weapon_crate" && ev.itemId === TUNING.scooter.itemId) {
           this.pushToast("Sea Scooter equipped! Dive-only speed boost", 2800);
-        } else if (ev.kind === "weapon_crate") this.pushToast(`Salvage Chest! ${getFirearmById(ev.itemId).name} +${ev.amount}g`);
+        } else if (ev.kind === "weapon_crate") this.pushToast(`Salvage Chest! ${getFirearmById(ev.itemId).name} (dive-only) +${ev.amount}g`);
         else if (ev.kind === "harpoon_tip") {
           this.pushToast(`Harpoon Tip: ${ev.itemId.toUpperCase()} (dive-only)!`, 2600);
         } else if (ev.kind === "o2_tank") this.pushToast(`Spare Tank +${ev.amount} O2`);
@@ -690,7 +745,9 @@ export class HudOverlay {
           key === "o2TankLevel" ||
           key === "cargoBoxLevel" ||
           key === "divingSuitLevel" ||
-          key === "harpoonLevel"
+          key === "harpoonLevel" ||
+          key === "knifeLevel" ||
+          key === "salvageDroneLevel"
         ) {
           this.callbacks.onCommand({ type: "buy_gear_upgrade", key });
         }
@@ -705,7 +762,7 @@ export class HudOverlay {
       }
       case "cycle_fps": {
         const cur = Number(btn.dataset["fps"] ?? "120");
-        const next: TargetFps = cur === 30 ? 60 : cur === 60 ? 120 : 30;
+        const next: TargetFps = cur === 30 ? 60 : cur === 60 ? 90 : cur === 90 ? 120 : 30;
         this.callbacks.onUpdateSettings({ targetFps: next });
         break;
       }
@@ -721,7 +778,7 @@ export class HudOverlay {
     if (!setting) return;
     if (setting === "targetFps") {
       const v = Number(el.value);
-      if (v === 30 || v === 60 || v === 120) this.callbacks.onUpdateSettings({ targetFps: v });
+      if (v === 30 || v === 60 || v === 90 || v === 120) this.callbacks.onUpdateSettings({ targetFps: v });
     } else if (setting === "classicTickSnap" && el instanceof HTMLInputElement) {
       this.callbacks.onUpdateSettings({ classicTickSnap: el.checked });
     } else if (setting === "reducedMotion" && el instanceof HTMLInputElement) {
@@ -753,6 +810,7 @@ export class HudOverlay {
               <select data-setting="targetFps">
                 <option value="30" ${settings.targetFps === 30 ? "selected" : ""}>30 FPS</option>
                 <option value="60" ${settings.targetFps === 60 ? "selected" : ""}>60 FPS</option>
+                <option value="90" ${settings.targetFps === 90 ? "selected" : ""}>90 FPS</option>
                 <option value="120" ${settings.targetFps === 120 ? "selected" : ""}>120 FPS</option>
               </select>
             </label>
@@ -1030,8 +1088,8 @@ export class HudOverlay {
             <div class="kd-keys-strip">
               ${
                 touchActive
-                  ? "Left Stick: Swim · Drag Screen or Fire: Aim &amp; Harpoon · Dash: Boost · Knife: Slash · Tap Top Slots: Switch Gear"
-                  : "WASD / Stick: Swim · Shift: Dash · Mouse / RT: Aim &amp; Hold Harpoon · RMB / K: Knife · Q: Swap · R: Reload · Space: Reel / Extract"
+                  ? "Left Stick: Swim · Drag Screen or Fire: Aim &amp; Harpoon · Dash: Boost · Knife: Slash · Tap Top Slots: Switch Gear &amp; Drone"
+                  : "WASD: Swim · Shift: Dash/Dodge · Mouse: Aim · LMB: Fire/Reel · RMB: Aim/Cancel QTE · K/V: Knife · 1/2/3/Q: Gear · F: Drone · R: Reload"
               }
             </div>
           </div>
@@ -1078,15 +1136,15 @@ export class HudOverlay {
             ? (() => {
                 const equippedGun = state.meta.gear.equippedFirearmId ?? "reef_dart_rifle";
                 const equippedTip = getEquippedHarpoonTip(state.meta.gear);
-                const weaponCards = WORKSHOP_WEAPONS.map((w) => {
+                const weaponCards = ALL_WEAPONS.map((w) => {
                   const tier = getOwnedWeaponTier(state.meta.gear, w.id);
                   const owned = tier > 0;
                   const bp = getBlueprintCount(state.meta.gear, w.id);
                   const curSpec = getWeaponTierSpec(w.id, Math.max(1, tier));
                   const nextSpec = getNextWeaponTierSpec(state.meta.gear, w.id);
                   const isEquipped = owned && equippedGun === w.id;
-                  const canBuyBp = state.meta.gold >= w.blueprintCostGold && (owned ? nextSpec !== null : bp < w.blueprintsRequired);
-                  const canCraft = !owned && bp >= w.blueprintsRequired && state.meta.gold >= w.craftCostGold;
+                  const canBuyBp = w.blueprintCostGold > 0 && state.meta.gold >= w.blueprintCostGold && (owned ? nextSpec !== null && bp < nextSpec.upgradeBlueprints : bp < w.blueprintsRequired);
+                  const canCraft = !owned && w.craftable && bp >= w.blueprintsRequired && state.meta.gold >= w.craftCostGold;
                   const canUpgrade =
                     owned &&
                     nextSpec !== null &&
@@ -1097,7 +1155,7 @@ export class HudOverlay {
                       <div>
                         <div class="kd-row">
                           <span class="kd-upgrade-title">${escapeHtml(owned ? curSpec.label : w.name)}</span>
-                          <span class="kd-upgrade-lv">${owned ? `Lv.${tier}/3` : `${bp}/${w.blueprintsRequired} BP`}</span>
+                          <span class="kd-upgrade-lv">${owned ? `Lv.${tier}/3` : w.blueprintsRequired > 0 ? `${bp}/${w.blueprintsRequired} BP` : "Shop"}</span>
                         </div>
                         <div class="kd-workshop-tag">${escapeHtml(w.roleTag)}</div>
                         <div class="kd-upgrade-stat">${escapeHtml(curSpec.summary)}</div>
@@ -1106,8 +1164,8 @@ export class HudOverlay {
                       <div class="kd-row" style="gap:6px;margin-top:4px;">
                         ${
                           !owned
-                            ? `<button type="button" class="kd-btn kd-btn-sm" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.buyBlueprint(w.id)}" ${!canBuyBp ? "disabled" : ""}>+1 BP · ${w.blueprintCostGold}g</button>
-                               <button type="button" class="kd-btn kd-btn-sm ${canCraft ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.craftWeapon(w.id)}" ${!canCraft ? "disabled" : ""}>Craft · ${w.craftCostGold}g</button>`
+                            ? `${w.blueprintsRequired > 0 ? `<button type="button" class="kd-btn kd-btn-sm" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.buyBlueprint(w.id)}" ${!canBuyBp ? "disabled" : ""}>+1 BP · ${w.blueprintCostGold}g</button>` : ""}
+                               <button type="button" class="kd-btn kd-btn-sm ${canCraft ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.craftWeapon(w.id)}" ${!canCraft ? "disabled" : ""}>${w.blueprintsRequired > 0 ? "Craft" : "Buy"} · ${w.craftCostGold}g</button>`
                             : `<button type="button" class="kd-btn kd-btn-sm ${isEquipped ? "kd-tab-active" : ""}" data-action="workshop_cmd" data-cmd="${w.id}" ${isEquipped ? "disabled" : ""}>${isEquipped ? "Equipped" : "Equip"}</button>
                                ${nextSpec && bp < nextSpec.upgradeBlueprints ? `<button type="button" class="kd-btn kd-btn-sm" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.buyBlueprint(w.id)}" ${!canBuyBp ? "disabled" : ""}>+BP ${w.blueprintCostGold}g</button>` : ""}
                                ${nextSpec ? `<button type="button" class="kd-btn kd-btn-sm ${canUpgrade ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.upgradeWeapon(w.id)}" ${!canUpgrade ? "disabled" : ""}>Up · ${nextSpec.upgradeCostGold}g</button>` : ""}`
@@ -1405,7 +1463,7 @@ export class HudOverlay {
         if (nearCarve) {
           const carveName = escapeHtml(getSpeciesById(nearCarve.speciesId)?.name ?? "Apex");
           bottomHtml += renderInteractivePrompt(
-            `PRESS SPACE OR RMB — Carve ${carveName} Cut (${nearCarve.carvesRemaining})`,
+            `PRESS SPACE OR K/V — Carve ${carveName} Cut (${nearCarve.carvesRemaining})`,
             `TAP — Carve ${carveName} (${nearCarve.carvesRemaining})`,
           );
         } else if (nearPodObj) {
@@ -1426,8 +1484,11 @@ export class HudOverlay {
       const rescueModalHtml =
         d.exitReason === "oxygen_depleted"
           ? (() => {
+              const droneSafeCount = d.bag.filter(
+                (item) => item.droneExtracted && !(item.kind === "material" && item.itemId === "gold_coins"),
+              ).length;
               const rescueChoices = d.bag.filter(
-                (item) => !(item.kind === "material" && item.itemId === "gold_coins"),
+                (item) => !item.droneExtracted && !(item.kind === "material" && item.itemId === "gold_coins"),
               );
               const rows = rescueChoices
                 .map((item) => {
@@ -1458,7 +1519,7 @@ export class HudOverlay {
                   <div class="kd-panel kd-summary-card" style="border-color:rgba(251,113,133,0.8);">
                     <div class="kd-kicker" style="color:#fda4af;">Emergency Rescue · O₂ Depleted</div>
                     <h2 style="margin:0 0 6px;color:#ffe4e6;">Choose 1 Item to Salvage</h2>
-                    <div class="kd-notice" style="margin-bottom:8px;">You can only cling to a single catch during emergency extraction. Remaining items will be lost.</div>
+                    <div class="kd-notice" style="margin-bottom:8px;">You can only cling to a single catch during emergency extraction. Remaining carried items will be lost.${droneSafeCount > 0 ? ` (${droneSafeCount} drone-lifted item${droneSafeCount === 1 ? " is" : "s are"} already safe on the boat!)` : ""}</div>
                     <div class="kd-catch-rows">${rows}</div>
                     <div class="kd-row">
                       <span style="font-size:12px;color:#cbd5e1;">${touchActive ? "Tap any item above to keep it" : "Click any item above to keep it"}</span>
@@ -1484,7 +1545,7 @@ export class HudOverlay {
           ? `<button type="button" class="kd-btn kd-btn-sm kd-drop-btn kd-drop-btn-mobile" data-action="drop_bag_item" data-uid="${releaseItem.uid}">${quickReleaseLabel}</button>`
           : "";
       const keyBadge = (label: string): string => (touchActive ? "" : `<span class="kd-dc-key">${label}</span>`);
-      const itemSlotHtml = scooterInfo?.active
+      const scooterSlotHtml = scooterInfo?.active
         ? `
           <button type="button" class="kd-dc-slot utility-active" data-slot-select="scooter" aria-label="Sea Scooter ${Math.ceil(scooterInfo.ratio * 100)} percent">
             ${keyBadge("SHIFT")}
@@ -1495,7 +1556,8 @@ export class HudOverlay {
             <span class="kd-dc-slot-meta kd-num">${Math.ceil(scooterInfo.ratio * 100)}%</span>
           </button>
         `
-        : `
+        : "";
+      const droneSlotHtml = `
           <button type="button" class="kd-dc-slot ${d.droneExtractionsRemaining <= 0 ? "depleted" : ""}" data-slot-select="drone" aria-label="Salvage Drone ${d.droneExtractionsRemaining} remaining">
             ${keyBadge("F")}
             <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -1506,6 +1568,7 @@ export class HudOverlay {
             <span class="kd-dc-slot-meta kd-num">×${d.droneExtractionsRemaining}</span>
           </button>
         `;
+      const itemSlotHtml = `${scooterSlotHtml}${droneSlotHtml}`;
 
       const firearmKeyLabel = d.primaryFirearm && d.primaryFirearm.ammoInMag === 0 && d.primaryFirearm.reserveAmmo > 0 ? "R" : "2";
       const diveToastHtml = this.toasts.length
@@ -1566,7 +1629,7 @@ export class HudOverlay {
         <div class="kd-dive-br">
           <div class="kd-dc-slots">
             <button type="button" class="kd-dc-slot ${d.activeSlot === "harpoon" ? "active" : ""}" data-slot-select="harpoon" aria-pressed="${d.activeSlot === "harpoon"}">
-              ${keyBadge("Q")}
+              ${keyBadge("1")}
               <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M3 19L19 5M19 5l-5.5.8M19 5l-.8 5.5M14.5 9.5l-2-2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
               </svg>
@@ -1582,7 +1645,7 @@ export class HudOverlay {
               <span class="kd-dc-slot-meta kd-num">${firearmLabel}</span>
             </button>
             <button type="button" class="kd-dc-slot ${d.activeSlot === "knife" ? "active" : ""}" data-slot-select="knife" aria-pressed="${d.activeSlot === "knife"}">
-              ${keyBadge("RMB")}
+              ${keyBadge("3/K")}
               <svg class="kd-dc-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M4 20l5-5m0 0l9-10c1 3.2.2 6.8-2.4 9.2L11 16.8 9 15z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="currentColor" fill-opacity="0.28" />
               </svg>

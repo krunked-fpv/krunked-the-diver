@@ -16,6 +16,8 @@ import {
   type SimEvent,
 } from "../contracts/index.js";
 import {
+  BURN_DOT_INTERVAL_TICKS,
+  FLAME_BURN_DAMAGE_PER_PULSE,
   POISON_DOT_INTERVAL_TICKS,
   getEquippedHarpoonTip,
   getFirearmById,
@@ -50,6 +52,8 @@ export interface MutableCreature {
   sleepMaxGauge: number;
   stunTicks: number;
   shockTicks: number;
+  poisonTicks: number;
+  burnTicks: number;
   carvesRemaining: number;
   potentialStar: CatchQualityStar;
   patrolOriginX: number;
@@ -102,7 +106,8 @@ export function getHarpoonTipBonusDamage(tip: HarpoonTipKind, gear: GearLevels):
 export function getHarpoonQteDrainScale(
   tip: HarpoonTipKind,
   shockTicks: number,
-  stunTicks: number,
+  poisonTicks: number,
+  burnTicks: number,
   gear: GearLevels,
 ): number {
   if (tip === "tranq") return 0.55;
@@ -110,9 +115,12 @@ export function getHarpoonQteDrainScale(
     const level = Math.max(1, getHarpoonTipLevel(gear, "shock"));
     return getHarpoonTipTierSpec("shock", level).qteDrainScale;
   }
-  if ((tip === "poison" || tip === "flame") && stunTicks > 0) {
+  if (poisonTicks > 0) {
     const level = Math.max(1, getHarpoonTipLevel(gear, "poison"));
     return getHarpoonTipTierSpec("poison", level).qteDrainScale;
+  }
+  if (burnTicks > 0) {
+    return 0.85;
   }
   return 1;
 }
@@ -131,8 +139,8 @@ export function applyHarpoonTipOnHit(
     const spec = getHarpoonTipTierSpec("shock", level);
     target.shockTicks = Math.max(target.shockTicks, spec.statusTicks);
 
-    // Chain lightning arc onto nearby active creatures deterministically
-    if (getHarpoonTipLevel(gear, "shock") > 0 && spec.chainDamage > 0 && spec.chainMaxTargets > 0) {
+    // Chain lightning arc onto nearby active creatures deterministically (including dive-found Tier-1 Shock tip when tipLevel === 0)
+    if (spec.chainDamage > 0 && spec.chainMaxTargets > 0) {
       const candidates: Array<{ creature: MutableCreature; dist: number }> = [];
       for (let i = 0; i < creatures.length; i++) {
         const other = creatures[i]!;
@@ -160,10 +168,10 @@ export function applyHarpoonTipOnHit(
   } else if (tip === "poison") {
     const level = Math.max(1, getHarpoonTipLevel(gear, "poison"));
     const spec = getHarpoonTipTierSpec("poison", level);
-    target.stunTicks = Math.max(target.stunTicks, spec.statusTicks);
+    target.poisonTicks = Math.max(target.poisonTicks ?? 0, spec.statusTicks);
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_poison_tick", gain: 0.72 });
   } else if (tip === "flame") {
-    target.stunTicks = Math.max(target.stunTicks, 150);
+    target.burnTicks = Math.max(target.burnTicks ?? 0, 150);
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dash_burst", gain: 0.65 });
   } else if (tip === "tranq" && target.behavior !== "boss") {
     target.sleepGauge = Math.min(target.sleepMaxGauge, target.sleepGauge + 55);
@@ -186,25 +194,37 @@ export function stepCreatureVenomDot(
   events: SimEvent[],
   onDefeat: (c: MutableCreature, starCap: CatchQualityStar) => void,
 ): boolean {
-  if (c.stunTicks <= 0) return false;
   if (
     c.aiState === "dead" ||
     c.aiState === "carvable" ||
     c.aiState === "sleeping" ||
-    c.aiState === "netted" ||
-    c.aiState === "stunned"
+    c.aiState === "netted"
   ) {
     return false;
   }
-  if (c.stunTicks % POISON_DOT_INTERVAL_TICKS !== 0) return false;
-  const level = Math.max(1, getHarpoonTipLevel(gear, "poison"));
-  const dot = Math.max(4, getHarpoonTipTierSpec("poison", level).dotDamagePerPulse);
-  c.hp = Math.max(0, c.hp - dot);
-  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_poison_tick", gain: 0.45 });
-  if (c.hp <= 0 && c.aiState !== "hooked") {
-    onDefeat(c, 2);
-    return true;
+
+  const poisonTicks = c.poisonTicks ?? 0;
+  if (poisonTicks > 0 && poisonTicks % POISON_DOT_INTERVAL_TICKS === 0) {
+    const level = Math.max(1, getHarpoonTipLevel(gear, "poison"));
+    const dot = Math.max(4, getHarpoonTipTierSpec("poison", level).dotDamagePerPulse);
+    c.hp = Math.max(0, c.hp - dot);
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_poison_tick", gain: 0.45 });
+    if (c.hp <= 0 && c.aiState !== "hooked") {
+      onDefeat(c, c.behavior === "boss" ? 3 : 2);
+      return true;
+    }
   }
+
+  const burnTicks = c.burnTicks ?? 0;
+  if (burnTicks > 0 && burnTicks % BURN_DOT_INTERVAL_TICKS === 0) {
+    c.hp = Math.max(0, c.hp - FLAME_BURN_DAMAGE_PER_PULSE);
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dash_burst", gain: 0.35 });
+    if (c.hp <= 0 && c.aiState !== "hooked") {
+      onDefeat(c, c.behavior === "boss" ? 3 : 2);
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -324,11 +344,13 @@ export function resolveSpecialProjectileHit(
     const mult = p.kind === "bullet" && isBossOrApex ? SNIPER_BOSS_MULTIPLIER : 1;
     const damage = Math.round(p.damage * mult);
     c.hp = Math.max(0, c.hp - damage);
-    if (c.potentialStar > 2) c.potentialStar = 2;
+    if (c.potentialStar > 1) c.potentialStar = 1;
     if (p.statusKind === "shock") {
       c.shockTicks = Math.max(c.shockTicks, Math.round(p.statusValue));
-    } else if (p.statusKind === "flame" || p.statusKind === "poison") {
-      c.stunTicks = Math.max(c.stunTicks, Math.round(p.statusValue));
+    } else if (p.statusKind === "flame") {
+      c.burnTicks = Math.max(c.burnTicks ?? 0, Math.round(p.statusValue));
+    } else if (p.statusKind === "poison") {
+      c.poisonTicks = Math.max(c.poisonTicks ?? 0, Math.round(p.statusValue));
     }
     if (c.behavior === "aggressive_pursuit" || c.behavior === "territorial" || c.behavior === "ambush" || c.behavior === "boss") {
       c.aggroTargetActive = true;
@@ -337,7 +359,7 @@ export function resolveSpecialProjectileHit(
       c.stateTicks = fleeDurationTicks;
     }
     if (c.hp <= 0) {
-      onDefeat(c, 2);
+      onDefeat(c, 1);
     } else {
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_hit", gain: 0.8 });
     }

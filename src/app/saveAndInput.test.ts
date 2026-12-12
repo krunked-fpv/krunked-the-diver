@@ -552,3 +552,153 @@ describe("Adaptive camera framing and mobile touch helpers", () => {
     }
   });
 });
+
+describe("Sprint 1: 90 FPS save compatibility, clean bindings, F9/Esc aim hygiene & unshaken raycast", () => {
+  it("persists and reloads 90 FPS alongside backward-compatible 30/60/120 FPS saves", () => {
+    const mem = createMemoryStorage();
+    const mgr = new SaveManager(mem);
+    const s = createInitialSimState(9090);
+    mgr.save(s, { ...DEFAULT_RENDER_SETTINGS, targetFps: 90 }, DEFAULT_CONTROLS_PROFILE);
+    const loaded = mgr.load();
+    expect(loaded.ok).toBe(true);
+    expect(loaded.data.renderSettings.targetFps).toBe(90);
+  });
+
+  it("binds RMB to dedicated aim/QTE-cancel (never knife), K/V to knife, Digit1-3 to direct slots, and restores live aim after overlay close", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const winHub = createEventHub();
+    (globalThis as { window: unknown }).window = {
+      addEventListener: winHub.addEventListener,
+      removeEventListener: winHub.removeEventListener,
+      devicePixelRatio: 1,
+    };
+
+    // Simulate a slightly drifted resting gamepad right stick that should be suppressed after overlay close
+    let padRx = 0.14;
+    vi.stubGlobal("navigator", {
+      getGamepads: () => [
+        {
+          index: 0,
+          id: "DriftyPad",
+          connected: true,
+          axes: [0.09, -0.08, padRx, 0.05, -1.0, -1.0],
+          buttons: Array.from({ length: 16 }, () => ({ pressed: false, value: 0 })),
+        },
+      ],
+    });
+
+    try {
+      const targetEl = {
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 1000 }),
+      } as unknown as HTMLElement;
+      const driver = new InputDriver(targetEl, {
+        getDiverNormalizedScreenX: () => 0.5,
+        getDiverNormalizedScreenY: () => 0.5,
+      });
+      driver.syncGameState("dive", false, false, "harpoon");
+
+      // RMB sets aimActive + cancelPressed during dive, NEVER fires secondaryPressed (knife)
+      winHub.dispatch("pointerdown", {
+        pointerType: "mouse",
+        target: targetEl,
+        button: 2,
+        clientX: 800,
+        clientY: 200,
+      });
+      const rmbFrame = driver.sample(1);
+      expect(rmbFrame.aimActive).toBe(true);
+      expect(rmbFrame.cancelPressed).toBe(true);
+      expect(rmbFrame.secondaryPressed).toBe(false);
+      winHub.dispatch("pointerup", { pointerType: "mouse", button: 2 });
+
+      // KeyK and KeyV fire secondaryPressed (knife)
+      winHub.dispatch("keydown", { code: "KeyK", repeat: false, preventDefault: () => {} });
+      expect(driver.sample(2).secondaryPressed).toBe(true);
+      winHub.dispatch("keyup", { code: "KeyK" });
+
+      winHub.dispatch("keydown", { code: "KeyV", repeat: false, preventDefault: () => {} });
+      expect(driver.sample(3).secondaryPressed).toBe(true);
+      winHub.dispatch("keyup", { code: "KeyV" });
+
+      // Digit1 when already on harpoon does NOT swap away; Digit2/Digit3 route directly via requestWeaponSlot
+      winHub.dispatch("keydown", { code: "Digit1", repeat: false, preventDefault: () => {} });
+      expect(driver.sample(4).weaponSwapPressed).toBe(false);
+      winHub.dispatch("keyup", { code: "Digit1" });
+
+      winHub.dispatch("keydown", { code: "Digit3", repeat: false, preventDefault: () => {} });
+      expect(driver.sample(5).weaponSwapPressed).toBe(true);
+      driver.syncGameState("dive", false, false, "firearm");
+      expect(driver.sample(6).weaponSwapPressed).toBe(true);
+      driver.syncGameState("dive", false, false, "knife");
+      expect(driver.sample(7).weaponSwapPressed).toBe(false);
+      winHub.dispatch("keyup", { code: "Digit3" });
+
+      // Closing F9/Pause restores live passive cursor aim on frame 1 and suppresses resting gamepad drift
+      driver.restoreLiveMouseTracking();
+      padRx = 0.19; // tiny drift around resting baseline -> suppressed
+      winHub.dispatch("pointermove", { pointerType: "mouse", clientX: 250, clientY: 750 });
+      const postOverlayFrame = driver.sample(8);
+      expect(postOverlayFrame.aimActive).toBe(false);
+      expect(driver.hasPassiveCursorAim()).toBe(true);
+      expect(postOverlayFrame.aimX).toBeLessThan(-0.6);
+      expect(postOverlayFrame.aimY).toBeGreaterThan(0.6);
+      expect(postOverlayFrame.moveX).toBe(0);
+      expect(postOverlayFrame.moveY).toBe(0);
+
+      driver.dispose();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps screenToWorldOnAimPlane() unshaken despite heavy camera shake trauma", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = { devicePixelRatio: 1 };
+    const canvasHub = createEventHub();
+    const canvas = {
+      width: 1280,
+      height: 720,
+      getContext: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+      addEventListener: canvasHub.addEventListener,
+      removeEventListener: canvasHub.removeEventListener,
+    } as unknown as HTMLCanvasElement;
+
+    try {
+      const renderer = new WebGL2DiverRenderer(canvas, buildProceduralAtlas());
+      const titleState = createInitialSimState(42);
+      const diveState = createFakeDiveState();
+      // Transition from title -> dive snaps camera cleanly onto diver so camX/camY/camZ are settled
+      renderer.render(titleState, diveState, 1, 0.02, DEFAULT_RENDER_SETTINGS, [], false, true);
+      renderer.syncAimAnchor(diveState.dive!.diver.x, diveState.dive!.diver.y);
+      const cleanHit = renderer.screenToWorldOnAimPlane(0.75, 0.4);
+      expect(cleanHit).not.toBeNull();
+      const baseX = cleanHit!.x;
+      const baseY = cleanHit!.y;
+
+      // Inject heavy damage shake trauma and render a shaken frame
+      renderer.ingestEvents(
+        diveState,
+        [{ type: "diver_damaged", tick: 1, amount: 24, cause: "creature", remainingOxygen: 76 }],
+        false,
+      );
+      renderer.render(diveState, diveState, 1, 0.02, DEFAULT_RENDER_SETTINGS, [], false, true);
+      const shakenHit = renderer.screenToWorldOnAimPlane(0.75, 0.4);
+      expect(shakenHit).not.toBeNull();
+      expect(shakenHit!.x).toBeCloseTo(baseX, 3);
+      expect(shakenHit!.y).toBeCloseTo(baseY, 3);
+      renderer.dispose();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+});

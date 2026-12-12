@@ -9,7 +9,15 @@ import {
   stepSim,
   verifyShallowsReachability,
 } from "./index.js";
-import type { DiveState, InputFrame, SimEvent, SimState } from "../contracts/index.js";
+import {
+  DEFAULT_RENDER_SETTINGS,
+  type DiveState,
+  type InputFrame,
+  type SimEvent,
+  type SimState,
+} from "../contracts/index.js";
+import { ParticlesAndVfx } from "../render/ParticlesAndVfx.js";
+import { TUNING, evaluateDepthPressure, WORKSHOP_CMD } from "../data/index.js";
 
 function stepWith(state: SimState, partial: Partial<InputFrame>): { state: SimState; events: readonly SimEvent[] } {
   const input: InputFrame = { ...createNeutralInputFrame(state.tick + 1), ...partial };
@@ -174,7 +182,7 @@ describe("Slice 2A deterministic dive simulation", () => {
     expect(sawStruggle).toBe(true);
     expect(capturedEvent).toBeDefined();
     expect(capturedEvent!.speciesId).toBe("amber_snapper");
-    expect(capturedEvent!.starRank).toBe(3);
+    expect(capturedEvent!.starRank).toBe(2);
     expect(s.dive!.catchesCount).toBe(1);
     expect(s.dive!.diver.weightKg).toBe(2);
   });
@@ -285,5 +293,445 @@ describe("Slice 2A deterministic dive simulation", () => {
     };
 
     expect(runReplay()).toEqual(runReplay());
+  });
+});
+
+describe("Sprint 1: dive feel, capture triangle, Salvage Drone, weapon integrity & Shallows fairness", () => {
+  it("tracks passive cursor aim without blocking dash and cancels Harpoon QTE on Escape before opening Pause", () => {
+    const base = launchDayDive(3101);
+    const target = {
+      ...base.dive!.creatures[0]!,
+      id: 610,
+      speciesId: "amber_snapper",
+      x: 3.0,
+      y: 8.0,
+      vx: 0,
+      vy: 0,
+      hp: 26,
+      maxHp: 26,
+      aiState: "patrol" as const,
+      potentialStar: 3 as const,
+      weightKg: 2.0,
+    };
+    let s = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: { ...base.dive!.diver, x: 0, y: 8.0, aimAngleRad: 0, facing: 1 },
+        creatures: [target],
+      },
+    });
+
+    // Passive cursor aim updates aimAngleRad without engaging aimActive or blocking dash
+    const passiveRes = stepWith(s, { moveX: -1, moveY: 0, dashHeld: true, aimX: 0, aimY: 1, aimActive: false });
+    expect(passiveRes.state.dive!.diver.aimAngleRad).toBeCloseTo(Math.PI / 2, 2);
+    expect(passiveRes.state.dive!.diver.dashActive).toBe(true);
+    expect(passiveRes.state.dive!.diver.dodgeBurstTicks).toBeGreaterThan(0);
+    expect(passiveRes.state.dive!.diver.dodgeCooldownTicks).toBe(TUNING.diver.dodgeCooldownTicks);
+
+    // Hook fish into Harpoon QTE struggle
+    s = stepWith(s, { aimX: 1, aimY: 0, aimActive: true, primaryPressed: true }).state;
+    for (let i = 0; i < 40; i++) {
+      s = stepWith(s, {}).state;
+      if (s.dive!.harpoon.phase === "struggle") break;
+    }
+    expect(s.dive!.harpoon.phase).toBe("struggle");
+
+    // Pressing Escape during QTE cancels struggle WITHOUT pausing
+    s = stepWith(s, { pausePressed: true, cancelPressed: true }).state;
+    expect(s.paused).toBe(false);
+    expect(s.dive!.harpoon.phase).toBe("retracting");
+    expect(s.dive!.harpoon.struggle).toBeNull();
+
+    // Second Escape now opens Pause cleanly
+    s = stepWith(s, { pausePressed: true, cancelPressed: true }).state;
+    expect(s.paused).toBe(true);
+  });
+
+  it("enforces the 1★/2★/3★ capture triangle and requires c.hp <= harpoonDamage * 1.5 before hooking large fish", () => {
+    const base = launchDayDive(3102);
+
+    // 1. Medium/large fish (skipjack_tuna, 44 HP) resists Lv.1 uncharged 16-dmg harpoon hook on hit 1 (44-16 = 28 > 24)
+    const tuna = {
+      ...base.dive!.creatures[0]!,
+      id: 620,
+      speciesId: "skipjack_tuna",
+      x: 3.0,
+      y: 12.0,
+      vx: 0,
+      vy: 0,
+      hp: 44,
+      maxHp: 44,
+      aiState: "patrol" as const,
+      potentialStar: 3 as const,
+      weightKg: 4.8,
+    };
+    let s = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: { ...base.dive!.diver, x: 0, y: 12.0, aimAngleRad: 0, facing: 1 },
+        creatures: [tuna],
+      },
+    });
+    let firstHitEv: Extract<SimEvent, { type: "harpoon_hit" }> | undefined;
+    for (let i = 0; i < 15; i++) {
+      const res = stepWith(s, { primaryPressed: i === 0, aimActive: true, aimX: 1, aimY: 0 });
+      s = res.state;
+      const ev = res.events.find((e): e is Extract<SimEvent, { type: "harpoon_hit" }> => e.type === "harpoon_hit");
+      if (ev) {
+        firstHitEv = ev;
+        break;
+      }
+    }
+    expect(firstHitEv).toBeDefined();
+    expect(firstHitEv!.hooked).toBe(false);
+    expect(s.dive!.creatures[0]!.hp).toBe(28);
+    expect(s.dive!.harpoon.phase).toBe("retracting");
+
+    // 2. Lethal firearm kill is strictly capped at 1★
+    let rifle = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        activeSlot: "firearm",
+        diver: { ...base.dive!.diver, x: 0, y: 12.0, aimAngleRad: 0, facing: 1 },
+        creatures: [{ ...tuna, id: 621, speciesId: "sunburst_tang", hp: 10, maxHp: 14, weightKg: 1.1 }],
+      },
+    });
+    let rifleCap: Extract<SimEvent, { type: "creature_captured" }> | undefined;
+    for (let i = 0; i < 12; i++) {
+      const res = stepWith(rifle, { primaryPressed: i === 0, aimActive: true, aimX: 1, aimY: 0 });
+      rifle = res.state;
+      rifleCap = res.events.find((e): e is Extract<SimEvent, { type: "creature_captured" }> => e.type === "creature_captured");
+      if (rifleCap) break;
+    }
+    expect(rifleCap?.starRank).toBe(1);
+
+    // 3. Tranq harpoon tip sleeps and reels live fish at 3★
+    let tranq = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        activeSlot: "harpoon",
+        harpoon: { ...base.dive!.harpoon, tip: "tranq" },
+        diver: { ...base.dive!.diver, x: 0, y: 12.0, aimAngleRad: 0, facing: 1 },
+        creatures: [{ ...tuna, id: 622, speciesId: "sunburst_tang", hp: 14, maxHp: 14, sleepMaxGauge: 30, weightKg: 1.1 }],
+      },
+    });
+    let tranqCap: Extract<SimEvent, { type: "creature_captured" }> | undefined;
+    for (let i = 0; i < 40; i++) {
+      const res = stepWith(tranq, { primaryPressed: i === 0, aimActive: true, aimX: 1, aimY: 0 });
+      tranq = res.state;
+      tranqCap = res.events.find((e): e is Extract<SimEvent, { type: "creature_captured" }> => e.type === "creature_captured");
+      if (tranqCap) break;
+    }
+    expect(tranqCap?.starRank).toBe(3);
+  });
+
+  it("wires Salvage Drone extraction (weight relief, sleeping apex 3★, rescue survival, zero duplication, zero-charge/empty guards)", () => {
+    // Boat upgrade ladder supports salvageDroneLevel 1->3, knifeLevel 2-3, and coral_carbine buy/upgrade
+    let boat = createInitialSimState(3103);
+    boat = stepWith(boat, { command: { type: "start_new_game", seed: 3103 } }).state;
+    boat = finalizeSimState({ ...boat, meta: { ...boat.meta, gold: 2500 } });
+    for (let lv = 1; lv <= 3; lv++) {
+      boat = stepWith(boat, { command: { type: "buy_gear_upgrade", key: "salvageDroneLevel" } }).state;
+      expect(boat.meta.gear.salvageDroneLevel).toBe(lv);
+    }
+    expect(deriveDiveStats(boat.meta.gear).droneCalls).toBe(3);
+    boat = stepWith(boat, { command: { type: "buy_gear_upgrade", key: "knifeLevel" } }).state;
+    expect(boat.meta.gear.knifeLevel).toBe(2);
+    boat = stepWith(boat, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.craftWeapon("coral_carbine") } }).state;
+    expect(boat.meta.gear.ownedFirearmIds).toContain("coral_carbine");
+
+    // Empty bag guard -> no charge lost
+    let dive = stepWith(boat, { command: { type: "launch_dive" } }).state;
+    expect(dive.dive!.droneExtractionsRemaining).toBe(3);
+    const emptyTry = stepWith(dive, { droneExtractPressed: true });
+    expect(emptyTry.state.dive!.droneExtractionsRemaining).toBe(3);
+    expect(emptyTry.events.some((e) => e.type === "drone_extracted")).toBe(false);
+
+    // Zero charges guard -> no negative charges
+    const zeroState = finalizeSimState({
+      ...dive,
+      dive: {
+        ...dive.dive!,
+        droneExtractionsRemaining: 0,
+        bag: [
+          { uid: 701, kind: "fish_whole", itemId: "skipjack_tuna", speciesId: "skipjack_tuna", quantity: 1, unitWeightKg: 10, starRank: 2 },
+        ],
+      },
+    });
+    const zeroTry = stepWith(zeroState, { droneExtractPressed: true });
+    expect(zeroTry.state.dive!.droneExtractionsRemaining).toBe(0);
+    expect(zeroTry.events.some((e) => e.type === "drone_extracted")).toBe(false);
+
+    // Extract sleeping apex shark at 3★, then extract heaviest weighted bag item to relieve overburden
+    const shark = dive.dive!.creatures.find((c) => c.speciesId === "crimson_saw_shark")!;
+    let loaded = finalizeSimState({
+      ...dive,
+      dive: {
+        ...dive.dive!,
+        droneExtractionsRemaining: 2,
+        bag: [
+          { uid: 710, kind: "fish_whole", itemId: "amber_snapper", speciesId: "amber_snapper", quantity: 1, unitWeightKg: 2.0, starRank: 2 },
+          { uid: 711, kind: "fish_whole", itemId: "skipjack_tuna", speciesId: "skipjack_tuna", quantity: 1, unitWeightKg: 15.0, starRank: 3 },
+          { uid: 712, kind: "fish_whole", itemId: "cobalt_sardine", speciesId: "cobalt_sardine", quantity: 1, unitWeightKg: 0.6, starRank: 1 },
+        ],
+        diver: {
+          ...dive.dive!.diver,
+          x: 0,
+          y: 20,
+          weightKg: 17.6,
+          cargoCapacityKg: 14,
+          overweightLimitKg: 21,
+          overweightTier: 1,
+        },
+        creatures: [{ ...shark, x: 2.5, y: 20, aiState: "sleeping", potentialStar: 3 }],
+      },
+    });
+
+    // Call 1 lifts sleeping Crimson Saw Shark directly to safe boat cargo at 3★ (0 weight added)
+    const apexRes = stepWith(loaded, { droneExtractPressed: true });
+    loaded = apexRes.state;
+    expect(loaded.dive!.droneExtractionsRemaining).toBe(1);
+    expect(apexRes.events.some((e) => e.type === "drone_extracted" && e.speciesId === "crimson_saw_shark" && e.starRank === 3)).toBe(true);
+    expect(loaded.dive!.creatures[0]!.aiState).toBe("dead");
+
+    const vfx = new ParticlesAndVfx();
+    vfx.ingestEvents(loaded, apexRes.events, false);
+    expect(vfx.active.some((a) => a === 1)).toBe(true);
+
+    // Call 2 lifts heaviest carried cargo (skipjack_tuna 15 kg), dropping weightKg 17.6 -> 2.6 and overweightTier 1 -> 0
+    const bagRes = stepWith(loaded, { droneExtractPressed: true });
+    loaded = bagRes.state;
+    expect(loaded.dive!.droneExtractionsRemaining).toBe(0);
+    expect(loaded.dive!.diver.weightKg).toBe(2.6);
+    expect(loaded.dive!.diver.overweightTier).toBe(0);
+    expect(bagRes.events.some((e) => e.type === "overweight_changed" && e.tier === 0)).toBe(true);
+
+    // Branch A: O2 blackout 1-Item Emergency Rescue keeps BOTH drone-extracted items PLUS 1 rescued carried item
+    let blackout = finalizeSimState({
+      ...loaded,
+      dive: { ...loaded.dive!, diver: { ...loaded.dive!.diver, oxygen: 0.01 }, creatures: [] },
+    });
+    blackout = stepWith(blackout, {}).state;
+    expect(blackout.dive!.exitReason).toBe("oxygen_depleted");
+    const settledBlackout = stepWith(blackout, { command: { type: "select_rescue_item", uid: 710 } }).state;
+    expect(settledBlackout.phase).toBe("dive_summary");
+    const sum = settledBlackout.meta.lastDiveSummary!;
+    expect(sum.droneExtractedCount).toBe(2);
+    expect(sum.securedItems.map((i) => i.speciesId).sort()).toEqual([
+      "amber_snapper",
+      "crimson_saw_shark",
+      "skipjack_tuna",
+    ]);
+    expect(sum.lostItemCount).toBe(1); // Only cobalt_sardine lost
+
+    // Branch B: Normal surface return secures all 4 items with ZERO duplication
+    let normalRet = finalizeSimState({
+      ...loaded,
+      dive: {
+        ...loaded.dive!,
+        depthMeters: 0.4,
+        diver: { ...loaded.dive!.diver, x: 0, y: 0.4, surfaceHoldSec: 0.99 },
+        creatures: [],
+      },
+    });
+    normalRet = stepWith(normalRet, { interactHeld: true }).state;
+    expect(normalRet.phase).toBe("dive_summary");
+    expect(normalRet.meta.lastDiveSummary!.securedItems.length).toBe(4);
+    expect(normalRet.meta.lastDiveSummary!.droneExtractedCount).toBe(2);
+  });
+
+  it("keeps dive weapon chests temporary, fires Tier-1 Shock chain at tipLevel 0, separates Burn/Poison/Stun, and aggros ambush prey on knife", () => {
+    const base = launchDayDive(3104);
+
+    // 1. Coral carbine crate is dive-only (never mutates meta.gear.ownedFirearmIds)
+    const crateState = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: { ...base.dive!.diver, x: 0, y: 20 },
+        creatures: [],
+        pickups: [{ id: 880, kind: "weapon_crate", itemId: "coral_carbine", amount: 35, x: 0, y: 20, collected: false }],
+      },
+    });
+    const afterCrate = stepWith(crateState, {}).state;
+    expect(afterCrate.dive!.primaryFirearm?.weaponId).toBe("coral_carbine");
+    expect(afterCrate.meta.gear.ownedFirearmIds).not.toContain("coral_carbine");
+    expect(afterCrate.meta.gear.equippedFirearmId).toBeNull();
+
+    // 2. Dive-found Shock harpoon tip fires Tier-1 chain lightning even when tipLevel === 0
+    const shockBase = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        activeSlot: "harpoon",
+        harpoon: { ...base.dive!.harpoon, tip: "shock" },
+        diver: { ...base.dive!.diver, x: 0, y: 10, aimAngleRad: 0, facing: 1 },
+        creatures: [
+          { ...base.dive!.creatures[0]!, id: 901, speciesId: "amber_snapper", x: 2.0, y: 10, vx: 0, vy: 0, hp: 50, maxHp: 50, aiState: "patrol" },
+          { ...base.dive!.creatures[0]!, id: 902, speciesId: "amber_snapper", x: 4.0, y: 10, vx: 0, vy: 0, hp: 40, maxHp: 40, aiState: "patrol" },
+        ],
+      },
+    });
+    let sh = shockBase;
+    for (let i = 0; i < 10; i++) {
+      sh = stepWith(sh, { primaryPressed: i === 0, aimActive: true, aimX: 1, aimY: 0 }).state;
+    }
+    expect(sh.dive!.creatures.find((c) => c.id === 902)!.hp).toBe(32);
+
+    // 3. Flame burn, Poison, and Stun timers remain strictly separated
+    let dotState = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        activeSlot: "harpoon",
+        harpoon: { ...base.dive!.harpoon, tip: "flame" },
+        diver: { ...base.dive!.diver, x: 0, y: 20, aimAngleRad: 0, facing: 1 },
+        creatures: [
+          {
+            ...base.dive!.creatures.find((c) => c.speciesId === "crimson_saw_shark")!,
+            id: 903,
+            x: 2.6,
+            y: 20,
+            vx: 0,
+            vy: 0,
+            hp: 110,
+            maxHp: 110,
+            stunTicks: 0,
+            poisonTicks: 0,
+            burnTicks: 0,
+          },
+        ],
+      },
+    });
+    for (let i = 0; i < 6; i++) {
+      dotState = stepWith(dotState, { primaryPressed: i === 0, aimActive: true, aimX: 1, aimY: 0 }).state;
+    }
+    const burnedShark = dotState.dive!.creatures[0]!;
+    expect(burnedShark.burnTicks).toBeGreaterThan(0);
+    expect(burnedShark.poisonTicks).toBe(0);
+    expect(burnedShark.stunTicks).toBe(0);
+
+    // 4. Knife slash aggros "ambush" predators (ember_moray)
+    const moray = base.dive!.creatures.find((c) => c.speciesId === "ember_moray")!;
+    const knifeState = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: { ...base.dive!.diver, x: 0, y: 28, aimAngleRad: 0, facing: 1 },
+        creatures: [{ ...moray, id: 904, x: 1.8, y: 28, vx: 0, vy: 0, aiState: "patrol", aggroTargetActive: false }],
+      },
+    });
+    const afterKnife = stepWith(knifeState, { secondaryPressed: true, aimX: 1, aimY: 0, aimActive: true }).state;
+    expect(afterKnife.dive!.creatures[0]!.aggroTargetActive).toBe(true);
+    expect(afterKnife.dive!.creatures[0]!.aiState).not.toBe("flee");
+  });
+
+  it("enforces fair Lv.1 Shallows ecosystem pacing (50m suit, 34-48m shark, no patrol contact dmg, 40% telegraph lock, QTE break on hit)", () => {
+    const base = launchDayDive(3105);
+    expect(base.dive!.diver.safeDepthMeters).toBe(50);
+    expect(evaluateDepthPressure(49.5, base.dive!.diver.safeDepthMeters).tier).toBe("safe");
+
+    const sharkSpec = SHALLOWS_SPECIES.find((s) => s.id === "crimson_saw_shark")!;
+    expect(sharkSpec.minDepthMeters).toBe(34);
+    expect(sharkSpec.maxDepthMeters).toBe(48);
+
+    // 1. Crimson Saw Shark deals ZERO contact damage during patrol (transitions to telegraph first)
+    const shark = base.dive!.creatures.find((c) => c.speciesId === "crimson_saw_shark")!;
+    const patrolOverlap = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: { ...base.dive!.diver, x: 0, y: 38, oxygen: 100, invulnTicks: 0 },
+        creatures: [{ ...shark, x: 0.4, y: 38, vx: 0, vy: 0, aiState: "patrol", aggroTargetActive: false }],
+      },
+    });
+    const patrolRes = stepWith(patrolOverlap, {});
+    expect(patrolRes.events.some((e) => e.type === "diver_damaged" && e.cause === "creature")).toBe(false);
+    expect(patrolRes.state.dive!.creatures[0]!.aiState).toBe("telegraph");
+
+    // 2. Predator lunge vector locks at 40% of telegraph elapsed (>= 0.45s locked dodge read)
+    let tele = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: { ...base.dive!.diver, x: 6, y: 38, oxygen: 100, invulnTicks: 0 },
+        creatures: [
+          {
+            ...shark,
+            x: 0,
+            y: 38,
+            vx: 0.01,
+            vy: 0,
+            aiState: "telegraph",
+            stateTicks: TUNING.combat.sharkTelegraphTicks,
+            aggroTargetActive: true,
+          },
+        ],
+      },
+    });
+    // Advance past 40% elapsed (17 ticks of 42 -> 25 ticks = 0.50s remaining locked)
+    for (let i = 0; i < 18; i++) {
+      tele = stepWith(tele, {}).state;
+    }
+    const lockedVx = tele.dive!.creatures[0]!.vx;
+    const lockedVy = tele.dive!.creatures[0]!.vy;
+    expect(tele.dive!.creatures[0]!.stateTicks * 0.02).toBeGreaterThanOrEqual(0.45);
+    // Diver dodges far upward during the locked window -> shark lunge vector must NOT re-aim
+    tele = finalizeSimState({
+      ...tele,
+      dive: { ...tele.dive!, diver: { ...tele.dive!.diver, x: 0, y: 30 } },
+    });
+    tele = stepWith(tele, {}).state;
+    expect(tele.dive!.creatures[0]!.vx).toBeCloseTo(lockedVx, 4);
+    expect(tele.dive!.creatures[0]!.vy).toBeCloseTo(lockedVy, 4);
+
+    // 3. Taking damage mid-Harpoon-QTE immediately breaks/releases struggle and applies invulnTicks
+    const jelly = base.dive!.creatures.find((c) => c.speciesId === "glass_jelly")!;
+    const fish = {
+      ...base.dive!.creatures[0]!,
+      id: 950,
+      speciesId: "amber_snapper",
+      x: 3.0,
+      y: 12.0,
+      vx: 0,
+      vy: 0,
+      hp: 10,
+      maxHp: 22,
+      aiState: "hooked" as const,
+      potentialStar: 2 as const,
+    };
+    const midStruggle = finalizeSimState({
+      ...base,
+      dive: {
+        ...base.dive!,
+        diver: { ...base.dive!.diver, x: 0, y: 12, invulnTicks: 0, oxygen: 100 },
+        harpoon: {
+          ...base.dive!.harpoon,
+          phase: "struggle",
+          hookedCreatureId: 950,
+          struggle: {
+            kind: "tap",
+            targetCreatureId: 950,
+            gauge: 40,
+            maxGauge: 100,
+            drainPerSec: 20,
+            pointerPos: 0.5,
+            pointerDir: 1,
+            expectedSide: -1,
+            elapsedTicks: 5,
+          },
+        },
+        creatures: [fish, { ...jelly, id: 951, x: 0.3, y: 12, vx: 0, vy: 0, aiState: "patrol" }],
+      },
+    });
+    const hitDuringQte = stepWith(midStruggle, {});
+    expect(hitDuringQte.events.some((e) => e.type === "diver_damaged")).toBe(true);
+    expect(hitDuringQte.state.dive!.harpoon.phase).toBe("retracting");
+    expect(hitDuringQte.state.dive!.harpoon.struggle).toBeNull();
+    expect(hitDuringQte.state.dive!.diver.invulnTicks).toBe(TUNING.diver.invulnTicks);
   });
 });

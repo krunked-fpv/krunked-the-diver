@@ -48,7 +48,7 @@ export interface SaveLoadResult {
 
 const VALID_TIME_OF_DAY = new Set<TimeOfDay>(["morning", "afternoon", "evening"]);
 const VALID_WEATHER = new Set<WeatherKind>(["sunny", "rain", "heavy_rain", "fog"]);
-const VALID_FPS = new Set<TargetFps>([30, 60, 120]);
+const VALID_FPS = new Set<TargetFps>([30, 60, 90, 120]);
 const VALID_PALETTE = new Set<ColorblindPalette>(["none", "deuteranopia", "protanopia", "tritanopia"]);
 const VALID_PIXEL_SCALE = new Set<PixelScaleOption>(["auto", 1, 2, 3, 4]);
 const VALID_PACK = new Set<AssetPackMode>(["builtin", "custom"]);

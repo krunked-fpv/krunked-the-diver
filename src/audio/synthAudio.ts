@@ -783,6 +783,13 @@ export class SynthAudioEngine {
       case "sfx_pickup":
         this.tone("triangle", 640, 960, 0.11, 0.14 * v);
         break;
+      case "sfx_drone_launch":
+        this.noiseBurst("sfx", "bandpass", 620, 1950, 2.4, 0.24, 0.14 * v, 0);
+        this.tone("triangle", 340, 880, 0.22, 0.15 * v, 0.02);
+        this.tone("sine", 660, 1320, 0.26, 0.13 * v, 0.08);
+        this.playBubblePop(0.1 * v, 520, 0.05);
+        this.playBubblePop(0.09 * v, 740, 0.14);
+        break;
 
       // Night Sushi Bar procedural cues
       case "sfx_service_gong":

@@ -49,7 +49,7 @@ export class AxisBaselineCalibrator {
     const base = this.sampleBaseline(slotKey, safe);
     const delta = safe - base;
     if (!this.movedAway.has(slotKey)) {
-      if (Math.abs(delta) < Math.max(deadzone, 0.2)) return 0;
+      if (Math.abs(delta) < Math.max(deadzone, 0.22)) return 0;
       this.movedAway.add(slotKey);
     }
     // If resting axis started like a centered stick (|base| < 0.35), re-normalize smoothly

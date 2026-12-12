@@ -52,7 +52,7 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     shortLabel: "Suit",
     featuredInIntermission: true,
     tiers: [
-      { level: 1, costGold: 0, primaryValue: 40, summary: "40m safe depth" },
+      { level: 1, costGold: 0, primaryValue: 50, summary: "50m safe depth" },
       { level: 2, costGold: 60, primaryValue: 80, summary: "80m safe depth" },
       { level: 3, costGold: 150, primaryValue: 150, summary: "150m safe depth" },
       { level: 4, costGold: 300, primaryValue: 230, summary: "230m safe depth" },
@@ -76,7 +76,7 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     key: "knifeLevel",
     label: "Dive Knife",
     shortLabel: "Knife",
-    featuredInIntermission: false,
+    featuredInIntermission: true,
     tiers: [
       { level: 1, costGold: 0, primaryValue: 12, summary: "12 slash dmg" },
       { level: 2, costGold: 75, primaryValue: 17, summary: "17 slash dmg" },
@@ -87,11 +87,12 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     key: "salvageDroneLevel",
     label: "Salvage Drone",
     shortLabel: "Drone",
-    featuredInIntermission: false,
+    featuredInIntermission: true,
     tiers: [
       { level: 0, costGold: 0, primaryValue: 0, summary: "0 calls/dive" },
       { level: 1, costGold: 200, primaryValue: 1, summary: "1 call/dive" },
       { level: 2, costGold: 420, primaryValue: 2, summary: "2 calls/dive" },
+      { level: 3, costGold: 680, primaryValue: 3, summary: "3 calls/dive" },
     ],
   },
 ]);

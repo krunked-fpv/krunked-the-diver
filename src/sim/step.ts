@@ -375,7 +375,9 @@ function handleMenuCommand(
           meta: state.meta,
         };
       }
-      const hasChoice = state.dive.bag.some((item) => item.uid === command.uid && !isGoldLootItem(item));
+      const hasChoice = state.dive.bag.some(
+        (item) => item.uid === command.uid && !isGoldLootItem(item) && !item.droneExtracted,
+      );
       const nextBag = hasChoice
         ? state.dive.bag.map((item) => ({
             ...item,
@@ -563,8 +565,14 @@ export function stepSim(state: SimState, input: InputFrame): StepResult {
     }
   }
 
+  const harpoonStruggleActive =
+    state.phase === "dive" &&
+    !state.paused &&
+    state.dive?.harpoon.phase === "struggle" &&
+    state.dive.harpoon.struggle !== null;
   const canPause =
-    state.phase === "dive" || (state.phase === "sushi_service" && state.sushi?.activeQte === null);
+    (state.phase === "dive" && !harpoonStruggleActive) ||
+    (state.phase === "sushi_service" && state.sushi?.activeQte === null);
   if (input.pausePressed && canPause) {
     const nextPaused = !state.paused;
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.5 });

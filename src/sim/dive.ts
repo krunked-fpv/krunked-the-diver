@@ -116,7 +116,7 @@ export function computeOverweightSpeedMultiplier(
 
 /** Select the heaviest releasable non-gold cargo item (protecting boss trophy relics unless none else exist). */
 export function pickQuickReleaseBagItem(bag: readonly DiveLootItem[]): DiveLootItem | null {
-  const nonGold = bag.filter((item) => !isGoldLootItem(item) && item.unitWeightKg > 0);
+  const nonGold = bag.filter((item) => !isGoldLootItem(item) && !item.droneExtracted && item.unitWeightKg > 0);
   if (nonGold.length === 0) return null;
   const preferred = nonGold.filter((item) => item.kind !== "relic");
   const pool = preferred.length > 0 ? preferred : nonGold;
@@ -140,7 +140,7 @@ export function dropDiveBagItem(
   nextTick: number,
   events: SimEvent[],
 ): DiveState {
-  const idx = dive.bag.findIndex((item) => item.uid === uid && !isGoldLootItem(item));
+  const idx = dive.bag.findIndex((item) => item.uid === uid && !isGoldLootItem(item) && !item.droneExtracted);
   if (idx < 0) return dive;
   const nextBag = [...dive.bag.slice(0, idx), ...dive.bag.slice(idx + 1)];
   const nextWeightKg = sumBagWeightKg(nextBag);
@@ -199,6 +199,7 @@ function sumBagWeightKg(bag: readonly DiveLootItem[]): number {
   let total = 0;
   for (let i = 0; i < bag.length; i++) {
     const item = bag[i]!;
+    if (item.droneExtracted) continue;
     total += item.quantity * item.unitWeightKg;
   }
   return quantize(total);
@@ -342,11 +343,13 @@ export function stepDive(
   } | null = dive.reserveFirearm ? { ...dive.reserveFirearm } : null;
 
   const bag: DiveLootItem[] = [...dive.bag];
-  const creatures = dive.creatures.map((c) => ({ ...c }));
+  let droneExtractionsRemaining = dive.droneExtractionsRemaining;
+  const creatures = dive.creatures.map((c) => ({
+    ...c,
+    poisonTicks: c.poisonTicks ?? 0,
+    burnTicks: c.burnTicks ?? 0,
+  }));
   const projectiles = dive.projectiles.map((p) => ({ ...p }));
-  const pickups = dive.pickups.map((p) => ({ ...p }));
-  const oxygenNodes = dive.oxygenNodes.map((n) => ({ ...n }));
-  const escapePods = dive.escapePods.map((p) => ({ ...p }));
   const isStruggling = harpoon.phase === "struggle" && harpoon.struggle !== null;
 
   // 1. Weapon slot swap (disabled during active reel struggle)
@@ -357,14 +360,18 @@ export function stepDive(
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.5 });
   }
 
-  // 2. Aim orientation
+  // 2. Aim orientation (tracks passive cursor aim without slowing swim or blocking dash)
   const moveLenRaw = Math.hypot(input.moveX, input.moveY);
   const moveX = moveLenRaw > 1 ? input.moveX / moveLenRaw : moveLenRaw > 0.04 ? input.moveX : 0;
   const moveY = moveLenRaw > 1 ? input.moveY / moveLenRaw : moveLenRaw > 0.04 ? input.moveY : 0;
   const isMoving = Math.hypot(moveX, moveY) > 0.05;
 
   const aimLen = Math.hypot(input.aimX, input.aimY);
-  if (aimLen > 0.15 && (input.aimActive || input.primaryHeld || input.primaryPressed)) {
+  const isDefaultNeutralAim = input.aimX === 1 && input.aimY === 0;
+  if (
+    aimLen > 0.15 &&
+    (input.aimActive || input.primaryHeld || input.primaryPressed || input.secondaryPressed || !isDefaultNeutralAim)
+  ) {
     diver.aimAngleRad = Math.atan2(input.aimY / aimLen, input.aimX / aimLen);
     diver.facing = input.aimX >= 0 ? 1 : -1;
   } else if (isMoving && !isStruggling) {
@@ -374,9 +381,11 @@ export function stepDive(
     }
   }
 
-  // 3. Underwater swim kinematics (acceleration + smooth hydrodynamic drag + currents)
+  // 3. Underwater swim kinematics (crisp drag + snappy burst-dodge impulse + currents)
   if (diver.invulnTicks > 0) diver.invulnTicks = Math.max(0, diver.invulnTicks - 1);
   if (diver.hitFreezeTicks > 0) diver.hitFreezeTicks = Math.max(0, diver.hitFreezeTicks - 1);
+  let dodgeBurstTicks = Math.max(0, (dive.diver.dodgeBurstTicks ?? 0) - 1);
+  let dodgeCooldownTicks = Math.max(0, (dive.diver.dodgeCooldownTicks ?? 0) - 1);
   diver.actionTicks += 1;
 
   diver.overweightTier = computeOverweightTier(
@@ -394,13 +403,29 @@ export function stepDive(
     reserveFirearm.weaponId === TUNING.scooter.itemId &&
     reserveFirearm.ammoInMag > 0;
   const canDash = input.dashHeld && isMoving && !isStruggling && !input.aimActive && harpoon.phase === "ready";
-  diver.dashActive = canDash || (scooterActive && isMoving && !isStruggling && !input.aimActive);
+  const triggeredDodgeBurst =
+    canDash && !dive.diver.dashActive && dodgeCooldownTicks === 0 && diver.hitFreezeTicks === 0;
+  if (triggeredDodgeBurst) {
+    dodgeBurstTicks = TUNING.diver.dodgeBurstTicks;
+    dodgeCooldownTicks = TUNING.diver.dodgeCooldownTicks;
+    const burstSpeed = TUNING.diver.baseSwimSpeed * owMult * TUNING.diver.dodgeBurstSpeedMultiplier;
+    diver.vx = moveX * burstSpeed;
+    diver.vy = moveY * burstSpeed;
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dash_burst", gain: 0.72 });
+  }
+  diver.dashActive = canDash || dodgeBurstTicks > 0 || (scooterActive && isMoving && !isStruggling && !input.aimActive);
+  const burstRatio = dodgeBurstTicks / Math.max(1, TUNING.diver.dodgeBurstTicks);
+  const burstDashMult =
+    dodgeBurstTicks > 0
+      ? TUNING.diver.dashSpeedMultiplier +
+        (TUNING.diver.dodgeBurstSpeedMultiplier - TUNING.diver.dashSpeedMultiplier) * burstRatio
+      : TUNING.diver.dashSpeedMultiplier;
   const dashMult = scooterActive && isMoving && !isStruggling
-    ? canDash
-      ? TUNING.scooter.boostSpeedMultiplier
+    ? canDash || dodgeBurstTicks > 0
+      ? Math.max(TUNING.scooter.boostSpeedMultiplier, burstDashMult)
       : TUNING.scooter.cruiseSpeedMultiplier
-    : canDash
-      ? TUNING.diver.dashSpeedMultiplier
+    : canDash || dodgeBurstTicks > 0
+      ? burstDashMult
       : 1;
   if (scooterActive && isMoving && !isStruggling && reserveFirearm) {
     const fuelCost = canDash ? TUNING.scooter.boostFuelPerTick : 1;
@@ -416,7 +441,7 @@ export function stepDive(
   if (diver.hitFreezeTicks === 0 && isMoving && !isStruggling) {
     const targetVx = moveX * maxSpeed;
     const targetVy = moveY * maxSpeed;
-    const accelStep = TUNING.diver.swimAccel * (scooterActive ? 1.45 : canDash ? 1.35 : 1) * dt;
+    const accelStep = TUNING.diver.swimAccel * (dodgeBurstTicks > 0 ? 1.8 : scooterActive ? 1.45 : canDash ? 1.35 : 1) * dt;
     const dvx = targetVx - diver.vx;
     const dvy = targetVy - diver.vy;
     const dLen = Math.hypot(dvx, dvy);
@@ -496,6 +521,130 @@ export function stepDive(
     }
   }
 
+  // 3c. Salvage Drone extraction [F] — lifts sleeping/carvable apex or heaviest carried cargo item safely to boat
+  if (input.droneExtractPressed && !isStruggling && diver.hitFreezeTicks === 0) {
+    if (droneExtractionsRemaining <= 0) {
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+    } else {
+      // Priority 1: nearest nearby sleeping or carvable apex / large carvable creature
+      let apexTarget: (typeof creatures)[number] | null = null;
+      let apexDist = Infinity;
+      for (let i = 0; i < creatures.length; i++) {
+        const c = creatures[i]!;
+        if (c.aiState !== "sleeping" && c.aiState !== "carvable") continue;
+        const spec = getSpeciesById(c.speciesId);
+        if (!spec?.isApexPredator && (spec?.carvableCount ?? 0) <= 0) continue;
+        const dist = Math.hypot(diver.x - c.x, diver.y - c.y);
+        if (dist <= TUNING.world.droneExtractRadius + c.radius && dist < apexDist) {
+          apexDist = dist;
+          apexTarget = c;
+        }
+      }
+
+      if (apexTarget) {
+        const extractedStar: CatchQualityStar = apexTarget.aiState === "sleeping" ? 3 : apexTarget.potentialStar;
+        apexTarget.aiState = "dead";
+        apexTarget.hp = 0;
+        apexTarget.carvesRemaining = 0;
+        catchesCount += 1;
+        bag.push({
+          uid: nextEntityId++,
+          kind: "fish_whole",
+          itemId: apexTarget.speciesId,
+          speciesId: apexTarget.speciesId,
+          quantity: 1,
+          unitWeightKg: apexTarget.weightKg,
+          starRank: extractedStar,
+          droneExtracted: true,
+        });
+        droneExtractionsRemaining -= 1;
+        events.push({
+          type: "drone_extracted",
+          tick: nextTick,
+          speciesId: apexTarget.speciesId,
+          starRank: extractedStar,
+        });
+        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
+      } else {
+        // Priority 2: heaviest carried weighted non-gold cargo item in bag
+        let heaviestIdx = -1;
+        let heaviestKg = -1;
+        for (let i = 0; i < bag.length; i++) {
+          const item = bag[i]!;
+          if (item.droneExtracted || isGoldLootItem(item) || item.unitWeightKg <= 0) continue;
+          const totalKg = item.quantity * item.unitWeightKg;
+          if (
+            totalKg > heaviestKg ||
+            (totalKg === heaviestKg && heaviestIdx >= 0 && item.uid < bag[heaviestIdx]!.uid)
+          ) {
+            heaviestKg = totalKg;
+            heaviestIdx = i;
+          }
+        }
+
+        if (heaviestIdx >= 0) {
+          const picked = bag[heaviestIdx]!;
+          const prevTier = diver.overweightTier;
+          bag[heaviestIdx] = { ...picked, droneExtracted: true };
+          diver.weightKg = sumBagWeightKg(bag);
+          diver.overweightTier = computeOverweightTier(
+            diver.weightKg,
+            diver.cargoCapacityKg,
+            diver.overweightLimitKg,
+          );
+          if (diver.overweightTier !== prevTier) {
+            events.push({
+              type: "overweight_changed",
+              tick: nextTick,
+              tier: diver.overweightTier,
+              weightKg: diver.weightKg,
+            });
+          }
+          droneExtractionsRemaining -= 1;
+          events.push({
+            type: "drone_extracted",
+            tick: nextTick,
+            speciesId: picked.speciesId ?? picked.itemId,
+            starRank: picked.starRank,
+          });
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_drone_launch", gain: 0.9 });
+        } else {
+          // Empty bag (no weighted cargo or subdued apex) — no charge lost
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+        }
+      }
+    }
+  }
+
+  // Helper to break/release Harpoon QTE and apply i-frames when diver takes damage mid-struggle
+  const releaseHarpoonOnDamage = (grantInvuln: boolean): void => {
+    if (harpoon.phase === "struggle" || harpoon.phase === "hooked") {
+      const hookedId = harpoon.struggle?.targetCreatureId ?? harpoon.hookedCreatureId;
+      if (hookedId !== null) {
+        const target = creatures.find((cr) => cr.id === hookedId);
+        if (target && target.aiState === "hooked") {
+          const tSpec = getSpeciesById(target.speciesId);
+          const fleeSpd = tSpec?.fleeSpeed ?? 5.5;
+          const ddx = target.x - diver.x;
+          const ddy = target.y - diver.y;
+          const dLen = Math.max(0.01, Math.hypot(ddx, ddy));
+          target.aiState = "flee";
+          target.stateTicks = TUNING.combat.creatureFleeDurationTicks;
+          target.vx = (ddx / dLen) * fleeSpd;
+          target.vy = (ddy / dLen) * fleeSpd;
+          target.facing = target.vx >= 0 ? 1 : -1;
+        }
+      }
+      harpoon.phase = "retracting";
+      harpoon.hookedCreatureId = null;
+      harpoon.struggle = null;
+      events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_deflect", gain: 0.65 });
+      if (grantInvuln && diver.invulnTicks <= 0) {
+        diver.invulnTicks = TUNING.diver.invulnTicks;
+      }
+    }
+  };
+
   // Helper to deposit caught fish/fillet into diver's bag and update weight tier
   const addLootToBag = (item: Omit<DiveLootItem, "uid">): void => {
     const prevTier = diver.overweightTier;
@@ -516,11 +665,9 @@ export function stepDive(
     }
   };
 
-  // Helper to complete capture of a creature
+  // Helper to complete capture of a creature (3★ strictly preserved only for live subdued captures)
   const captureCreature = (c: (typeof creatures)[number], starRank: CatchQualityStar): void => {
-    const spec = getSpeciesById(c.speciesId);
-    const finalStar: CatchQualityStar =
-      spec?.minStarRank && starRank >= 2 && starRank < spec.minStarRank ? spec.minStarRank : starRank;
+    const finalStar: CatchQualityStar = starRank;
     c.aiState = "dead";
     c.hp = 0;
     catchesCount += 1;
@@ -732,7 +879,7 @@ export function stepDive(
             c.hp = Math.max(0, c.hp - bossHit.damage);
             if (harpoon.tip === "shock") {
               c.shockTicks = Math.max(c.shockTicks, Math.round(TUNING.harpoon.shockStunTicks * 0.75));
-            } else if ((harpoon.tip === "poison" || harpoon.tip === "flame") && c.aiState !== "stunned") {
+            } else if (harpoon.tip === "poison" || harpoon.tip === "flame") {
               applyHarpoonTipOnHit(harpoon.tip, state.meta.gear, c, creatures, nextTick, events, defeatCreatureByDamage);
             }
             hitstopTicks = Math.max(hitstopTicks, bossHit.hitWeakPoint ? 4 : 2);
@@ -767,12 +914,39 @@ export function stepDive(
             events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_reel" });
             break;
           }
+          if (harpoon.tip === "tranq") {
+            // Non-lethal tranquilizer harpoon tip preserves 3-star live capture on sleep
+            c.hp = Math.max(1, c.hp - Math.min(4, harpoon.damage));
+            applyHarpoonTipOnHit(harpoon.tip, state.meta.gear, c, creatures, nextTick, events, defeatCreatureByDamage);
+            alertNearbyPassiveFish(creatures, c.x, c.y, TUNING.combat.creatureAlertRadius * 0.65);
+            if (!spec?.isApexPredator && c.aiState === "sleeping") {
+              c.potentialStar = 3;
+              c.aiState = "hooked";
+              harpoon.hookedCreatureId = c.id;
+              harpoon.phase = "reeling";
+              harpoon.phaseTimerSec = 0;
+              hitstopTicks = Math.max(hitstopTicks, 2);
+              events.push({ type: "harpoon_hit", tick: nextTick, creatureId: c.id, damage: 4, hooked: true });
+              events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_reel" });
+            } else {
+              if (c.aiState !== "sleeping" && (c.behavior === "aggressive_pursuit" || c.behavior === "territorial" || c.behavior === "ambush")) {
+                c.aggroTargetActive = true;
+              }
+              events.push({ type: "harpoon_hit", tick: nextTick, creatureId: c.id, damage: 4, hooked: false });
+              events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_hit", gain: 0.6 });
+              harpoon.phase = "retracting";
+              harpoon.phaseTimerSec = 0;
+            }
+            break;
+          }
+
           c.hp = Math.max(0, c.hp - harpoon.damage);
+          c.potentialStar = degradeStar(c.potentialStar, 2);
           applyHarpoonTipOnHit(harpoon.tip, state.meta.gear, c, creatures, nextTick, events, defeatCreatureByDamage);
           alertNearbyPassiveFish(creatures, c.x, c.y, TUNING.combat.creatureAlertRadius);
 
           if (spec?.isApexPredator) {
-            // Large shark takes harpoon piercing damage without getting tether-reeled alive
+            // Large shark takes harpoon piercing damage without getting tether-reeled alive (capped at 2★)
             hitstopTicks = Math.max(hitstopTicks, 3);
             c.aggroTargetActive = true;
             events.push({
@@ -784,12 +958,12 @@ export function stepDive(
             });
             events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_hit" });
             if (c.hp <= 0) {
-              defeatCreatureByDamage(c, 3);
+              defeatCreatureByDamage(c, 2);
             }
             harpoon.phase = "retracting";
             harpoon.phaseTimerSec = 0;
-          } else if (c.hp <= 0 || c.aiState === "sleeping") {
-            // Clean one-shot takedown or instant tranq-tip sleep reels straight in at 3-star rank
+          } else if (c.hp <= 0) {
+            // Clean one-shot harpoon takedown reels straight in (capped at 2★)
             c.aiState = "hooked";
             harpoon.hookedCreatureId = c.id;
             harpoon.phase = "reeling";
@@ -803,8 +977,8 @@ export function stepDive(
               hooked: true,
             });
             events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_hit" });
-          } else {
-            // Hooked alive -> brief freeze then interactive tether-reel struggle QTE
+          } else if (c.hp <= harpoon.damage * 1.5) {
+            // Weakened enough to tether-hook -> brief freeze then interactive struggle QTE (capped at 2★)
             c.aiState = "hooked";
             c.vx = 0;
             c.vy = 0;
@@ -820,6 +994,32 @@ export function stepDive(
               hooked: true,
             });
             events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_hit" });
+          } else {
+            // Too healthy to hook yet -> deal damage, yank slightly toward diver, and aggro/flee
+            const pullDx = diver.x - c.x;
+            const pullDy = diver.y - c.y;
+            const pullDist = Math.hypot(pullDx, pullDy);
+            if (pullDist > 0.1) {
+              c.vx += (pullDx / pullDist) * 3.2;
+              c.vy += (pullDy / pullDist) * 3.2;
+            }
+            if (c.behavior === "aggressive_pursuit" || c.behavior === "territorial" || c.behavior === "ambush") {
+              c.aggroTargetActive = true;
+            } else {
+              c.aiState = "flee";
+              c.stateTicks = TUNING.combat.creatureFleeDurationTicks;
+            }
+            hitstopTicks = Math.max(hitstopTicks, 2);
+            events.push({
+              type: "harpoon_hit",
+              tick: nextTick,
+              creatureId: c.id,
+              damage: harpoon.damage,
+              hooked: false,
+            });
+            events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_hit" });
+            harpoon.phase = "retracting";
+            harpoon.phaseTimerSec = 0;
           }
           break;
         }
@@ -837,7 +1037,15 @@ export function stepDive(
       if (harpoon.phaseTimerSec <= 0) {
         const spec = getSpeciesById(target.speciesId);
         const baseDrain = spec?.qteDrainPerSec ?? 22;
-        const drain = baseDrain * getHarpoonQteDrainScale(harpoon.tip, target.shockTicks, target.stunTicks, state.meta.gear);
+        const drain =
+          baseDrain *
+          getHarpoonQteDrainScale(
+            harpoon.tip,
+            target.shockTicks,
+            target.poisonTicks ?? 0,
+            target.burnTicks ?? 0,
+            state.meta.gear,
+          );
         harpoon.phase = "struggle";
         harpoon.struggle = {
           kind: spec?.qteKind ?? "tap",
@@ -913,14 +1121,17 @@ export function stepDive(
       }
 
       if (qte.gauge >= qte.maxGauge) {
-        // Won reel struggle — fast clean struggle preserves 3★, prolonged fight settles at 2★
-        if (qte.elapsedTicks > 150) {
-          target.potentialStar = degradeStar(target.potentialStar, 2);
-        }
+        // Won reel struggle — harpoon catches are capped at 2★ (3★ reserved for live tranq/net capture)
+        target.potentialStar = degradeStar(target.potentialStar, 2);
         harpoon.phase = "reeling";
         harpoon.struggle = null;
         events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_reel" });
-      } else if (qte.gauge <= 0 || qte.elapsedTicks >= TUNING.harpoon.qteTimeoutTicks || input.cancelPressed) {
+      } else if (
+        qte.gauge <= 0 ||
+        qte.elapsedTicks >= TUNING.harpoon.qteTimeoutTicks ||
+        input.cancelPressed ||
+        input.pausePressed
+      ) {
         // Fish breaks loose and flees
         const spec = getSpeciesById(target.speciesId);
         const fleeSpeed = spec?.fleeSpeed ?? 5.5;
@@ -1062,7 +1273,7 @@ export function stepDive(
         c.vx += (dx / dist) * TUNING.knife.knockbackSpeed;
         c.vy += (dy / dist) * TUNING.knife.knockbackSpeed;
       }
-      if (c.behavior === "aggressive_pursuit" || c.behavior === "territorial") {
+      if (c.behavior === "aggressive_pursuit" || c.behavior === "territorial" || c.behavior === "ambush") {
         c.aggroTargetActive = true;
       } else {
         c.aiState = "flee";
@@ -1213,8 +1424,10 @@ export function stepDive(
             c.aggroTargetActive = true;
             if (p.statusKind === "shock") {
               c.shockTicks = Math.max(c.shockTicks, Math.round(p.statusValue));
-            } else if ((p.statusKind === "flame" || p.statusKind === "poison") && c.aiState !== "stunned") {
-              c.stunTicks = Math.max(c.stunTicks, Math.round(p.statusValue));
+            } else if (p.statusKind === "flame") {
+              c.burnTicks = Math.max(c.burnTicks ?? 0, Math.round(p.statusValue));
+            } else if (p.statusKind === "poison") {
+              c.poisonTicks = Math.max(c.poisonTicks ?? 0, Math.round(p.statusValue));
             }
             hitstopTicks = Math.max(hitstopTicks, bossHit.hitWeakPoint ? 3 : TUNING.firearm.hitstopTicks);
             if (c.hp <= 0) {
@@ -1258,7 +1471,7 @@ export function stepDive(
             continue;
           }
           c.hp = Math.max(0, c.hp - p.damage);
-          c.potentialStar = degradeStar(c.potentialStar, 2);
+          c.potentialStar = degradeStar(c.potentialStar, 1);
           hitstopTicks = Math.max(hitstopTicks, TUNING.firearm.hitstopTicks);
           if (c.behavior === "aggressive_pursuit" || c.behavior === "territorial" || c.behavior === "ambush") {
             c.aggroTargetActive = true;
@@ -1267,7 +1480,7 @@ export function stepDive(
             c.stateTicks = TUNING.combat.creatureFleeDurationTicks;
           }
           if (c.hp <= 0) {
-            defeatCreatureByDamage(c, 2);
+            defeatCreatureByDamage(c, 1);
           } else {
             events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_harpoon_hit", gain: 0.65 });
           }
@@ -1283,6 +1496,7 @@ export function stepDive(
         diver.hitFreezeTicks = isInkCloud ? 2 : TUNING.diver.hitFreezeTicks;
         diver.action = "hitstun";
         diver.actionTicks = 0;
+        releaseHarpoonOnDamage(true);
         hitstopTicks = Math.max(hitstopTicks, isInkCloud ? 2 : 4);
         if (isInkCloud) {
           diver.vx *= 0.35;
@@ -1341,6 +1555,8 @@ export function stepDive(
     if (c.aiState === "dead") continue;
     if (c.shockTicks > 0) c.shockTicks -= 1;
     if (c.stunTicks > 0) c.stunTicks -= 1;
+    if (c.poisonTicks > 0) c.poisonTicks -= 1;
+    if (c.burnTicks > 0) c.burnTicks -= 1;
     if (stepCreatureVenomDot(c, state.meta.gear, nextTick, events, defeatCreatureByDamage)) continue;
     if (c.aiState === "sleeping" || c.aiState === "netted") {
       c.vx = approachZero(c.vx, 9.0, dt);
@@ -1415,6 +1631,7 @@ export function stepDive(
           diver.hitFreezeTicks = TUNING.diver.hitFreezeTicks;
           diver.action = "hitstun";
           diver.actionTicks = 0;
+          releaseHarpoonOnDamage(true);
           hitstopTicks = Math.max(hitstopTicks, 5);
           const nx = hitDist > 0.001 ? (diver.x - c.x) / hitDist : c.facing;
           const ny = hitDist > 0.001 ? (diver.y - c.y) / hitDist : -0.4;
@@ -1467,13 +1684,15 @@ export function stepDive(
           c.aggroTargetActive = true;
           if (distToDiver > TUNING.combat.sharkDeaggroRadius) {
             c.aggroTargetActive = false;
-          } else if (distToDiver <= 9.2 && distToDiver > 0.1) {
-            // Unmistakable telegraph wind-up before lunging
+          } else if (distToDiver <= 9.2) {
+            // Unmistakable telegraph wind-up before lunging (including close-range bite)
+            const tnx = distToDiver > 0.001 ? dxToDiver / distToDiver : c.facing;
+            const tny = distToDiver > 0.001 ? dyToDiver / distToDiver : 0;
             c.aiState = "telegraph";
             c.stateTicks = TUNING.combat.sharkTelegraphTicks;
-            c.vx = (dxToDiver / distToDiver) * 0.01;
-            c.vy = (dyToDiver / distToDiver) * 0.01;
-            c.facing = dxToDiver >= 0 ? 1 : -1;
+            c.vx = tnx * 0.01;
+            c.vy = tny * 0.01;
+            c.facing = tnx >= 0 ? 1 : -1;
             events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_warning", gain: 0.55 });
           } else if (distToDiver > 0.1) {
             const stalkSpeed = patrolSpeed * 1.48 * speedScale;
@@ -1515,14 +1734,14 @@ export function stepDive(
         c.stateTicks = 0;
       }
     } else if (c.aiState === "telegraph") {
-      // Track aim gently for the first 55% of telegraph, then lock lane cleanly so player can dodge!
+      // Track aim for the first 40% of telegraph elapsed, then lock lane cleanly (>=0.45s dodge read)
       const totalTicks =
         c.behavior === "aggressive_pursuit"
           ? TUNING.combat.sharkTelegraphTicks
           : c.behavior === "territorial"
             ? TUNING.combat.territorialTelegraphTicks
             : TUNING.combat.ambushTelegraphTicks;
-      if (c.stateTicks > totalTicks * 0.45 && distToDiver > 0.1) {
+      if (c.stateTicks > totalTicks * 0.6 && distToDiver > 0.1) {
         c.vx = (dxToDiver / distToDiver) * 0.01;
         c.vy = (dyToDiver / distToDiver) * 0.01;
         c.facing = dxToDiver >= 0 ? 1 : -1;
@@ -1585,11 +1804,13 @@ export function stepDive(
       }
     }
 
-    // Contact damage to diver (aggressive lunge / venomous jelly)
+    // Contact damage to diver (active charge lunge / venomous jelly; crimson_saw_shark never deals patrol contact damage)
     const contactDamage = spec?.contactDamage ?? 0;
     const canHurt =
       contactDamage > 0 &&
-      (isJelly || c.aiState === "charge" || (spec?.isApexPredator && c.aiState === "patrol"));
+      (isJelly ||
+        c.aiState === "charge" ||
+        (spec?.isApexPredator && c.speciesId !== "crimson_saw_shark" && c.aiState === "patrol"));
     if (canHurt && diver.invulnTicks <= 0) {
       const hitDist = Math.hypot(diver.x - c.x, diver.y - c.y);
       if (hitDist <= diver.radius + c.radius * 0.85) {
@@ -1598,6 +1819,7 @@ export function stepDive(
         diver.hitFreezeTicks = TUNING.diver.hitFreezeTicks;
         diver.action = "hitstun";
         diver.actionTicks = 0;
+        releaseHarpoonOnDamage(true);
         hitstopTicks = Math.max(hitstopTicks, 5);
         const nx = hitDist > 0.001 ? (diver.x - c.x) / hitDist : c.facing;
         const ny = hitDist > 0.001 ? (diver.y - c.y) / hitDist : -0.4;
@@ -1623,7 +1845,7 @@ export function stepDive(
   }
 
   // 9. Oxygen refill clams
-  const nextOxygenNodes: DiveOxygenNode[] = oxygenNodes.map((node) => {
+  const nextOxygenNodes: DiveOxygenNode[] = dive.oxygenNodes.map((node) => {
     let cooldownTicks = Math.max(0, node.cooldownTicks - 1);
     const dist = Math.hypot(diver.x - node.x, diver.y - node.y);
     if (cooldownTicks === 0 && dist <= TUNING.world.clamInteractRadius && diver.oxygen < diver.maxOxygen - 0.5) {
@@ -1642,9 +1864,8 @@ export function stepDive(
     return { ...node, cooldownTicks };
   });
 
-  // 10. Pickups (ammo crate, salvage/weapon crate, O2 canister, shock harpoon tip, sunken gold)
-  let nextGear = state.meta.gear;
-  const nextPickups: DivePickup[] = pickups.map((p) => {
+  // 10. Pickups (ammo crate, temporary dive-only weapon/scooter crates, O2 canister, harpoon tip, sunken gold)
+  const nextPickups: DivePickup[] = dive.pickups.map((p) => {
     if (p.collected) return p;
     if (Math.hypot(diver.x - p.x, diver.y - p.y) > TUNING.world.pickupCollectRadius) return p;
     if (p.kind === "o2_tank") {
@@ -1657,11 +1878,17 @@ export function stepDive(
         oxygen: quantize(diver.oxygen),
       });
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_refill" });
+      if (droneExtractionsRemaining < 5 && rng.nextFloat() < 0.25) {
+        droneExtractionsRemaining += 1;
+      }
     } else if (p.kind === "ammo_box" && firearm) {
       firearm.reserveAmmo += p.amount;
       firearm.ammoInMag = firearm.magCapacity;
       firearm.reloadTicks = 0;
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_pickup" });
+      if (droneExtractionsRemaining < 5 && rng.nextFloat() < 0.25) {
+        droneExtractionsRemaining += 1;
+      }
     } else if (p.kind === "harpoon_tip") {
       // Temporary dive-only elemental harpoon tip (never persists into meta.gear)
       harpoon.tip = VALID_HARPOON_TIPS.has(p.itemId) ? (p.itemId as HarpoonTipKind) : "shock";
@@ -1680,6 +1907,7 @@ export function stepDive(
       };
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_upgrade_buy", gain: 0.85 });
     } else if (p.kind === "weapon_crate") {
+      // Temporary dive-only weapon chest (never mutates permanent meta.gear.ownedFirearmIds)
       const crateDef = getFirearmById(p.itemId);
       const nextTier = firearm && firearm.weaponId === crateDef.id ? firearm.tier + 1 : 2;
       firearm = {
@@ -1691,13 +1919,6 @@ export function stepDive(
         cooldownTicks: 0,
         reloadTicks: 0,
       };
-      if (!nextGear.ownedFirearmIds.includes(crateDef.id)) {
-        nextGear = {
-          ...nextGear,
-          ownedFirearmIds: [...nextGear.ownedFirearmIds, crateDef.id],
-          equippedFirearmId: crateDef.id,
-        };
-      }
       addLootToBag({
         kind: "material",
         itemId: "gold_coins",
@@ -1706,6 +1927,9 @@ export function stepDive(
         unitWeightKg: 0,
         starRank: 1,
       });
+      if (droneExtractionsRemaining < 5 && rng.nextFloat() < 0.3) {
+        droneExtractionsRemaining += 1;
+      }
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_upgrade_buy" });
     } else if (p.kind === "material") {
       const oreInfo = ORE_SALVAGE_CATALOG[p.itemId];
@@ -1766,6 +1990,7 @@ export function stepDive(
       diver.pressureTickAccumSec -= TUNING.oxygen.pressureTickIntervalSec;
       const pDmg = pressure.damagePerTick;
       diver.oxygen = Math.max(0, diver.oxygen - pDmg);
+      releaseHarpoonOnDamage(true);
       events.push({
         type: "diver_damaged",
         tick: nextTick,
@@ -1805,7 +2030,7 @@ export function stepDive(
     diver.surfaceHoldSec = Math.max(0, diver.surfaceHoldSec - dt * 1.8);
   }
 
-  const nextEscapePods: DiveEscapePod[] = escapePods.map((pod) => {
+  const nextEscapePods: DiveEscapePod[] = dive.escapePods.map((pod) => {
     const nearPod =
       Math.hypot(diver.x - pod.x, diver.y - pod.y) <= TUNING.world.escapePodInteractRadius &&
       input.interactHeld &&
@@ -1848,6 +2073,13 @@ export function stepDive(
     }
   }
 
+  for (let i = 0; i < creatures.length; i++) {
+    const c = creatures[i]!;
+    c.x = quantize(c.x);
+    c.y = quantize(c.y);
+    c.vx = quantize(c.vx);
+    c.vy = quantize(c.vy);
+  }
   const nextFirearm: EquippedFirearmState | null = firearm ? { ...firearm } : null;
   const nextDive: DiveState = {
     ...dive,
@@ -1866,6 +2098,8 @@ export function stepDive(
       oxygen: quantize(diver.oxygen),
       pressureTickAccumSec: quantize(diver.pressureTickAccumSec),
       weightKg: quantize(diver.weightKg),
+      dodgeBurstTicks,
+      dodgeCooldownTicks,
     },
     activeSlot,
     harpoon: {
@@ -1889,13 +2123,8 @@ export function stepDive(
     primaryFirearm: nextFirearm,
     reserveFirearm: reserveFirearm ? { ...reserveFirearm } : null,
     bag,
-    creatures: creatures.map((c) => ({
-      ...c,
-      x: quantize(c.x),
-      y: quantize(c.y),
-      vx: quantize(c.vx),
-      vy: quantize(c.vy),
-    })),
+    droneExtractionsRemaining,
+    creatures,
     projectiles: liveProjectiles as DiveProjectile[],
     pickups: nextPickups,
     oxygenNodes: nextOxygenNodes,
@@ -1909,11 +2138,10 @@ export function stepDive(
   const stateWithRng: SimState = {
     ...state,
     rngState: rng.getState(),
-    meta: nextGear === state.meta.gear ? state.meta : { ...state.meta, gear: nextGear },
   };
 
   if (exitReason === "oxygen_depleted") {
-    const nonGoldCount = bag.filter((item) => !isGoldLootItem(item)).length;
+    const nonGoldCount = bag.filter((item) => !isGoldLootItem(item) && !item.droneExtracted).length;
     if (nonGoldCount > 1) {
       // Hold dive snapshot frozen in blackout so the diver chooses 1 item to rescue
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_warning", gain: 0.95 });

@@ -12,6 +12,7 @@ export const CONTRACT_VERSION = 1 as const;
 export const SAVE_SCHEMA_VERSION = 1 as const;
 export const SAVE_STORAGE_KEY = "krunked_the_diver_save_v1" as const;
 export const DEBUG_BRIDGE_GLOBAL_KEY = "__KRUNKED_DEBUG__" as const;
+export const QA_BRIDGE_GLOBAL_KEY = "__KRUNKED_QA__" as const;
 
 /** Fixed simulation cadence matching the 0.02 s nominal physics timestep. */
 export const SIM_TICK_HZ = 50 as const;
@@ -26,7 +27,7 @@ export const SERVICE_AFTER_NIGHT_DIVE_SEC =
 export const SERVICE_LAST_SPURT_RATIO = 0.142 as const;
 export const MAX_SERVICE_SEATS = 14 as const;
 
-export type TargetFps = 30 | 60 | 120;
+export type TargetFps = 30 | 60 | 90 | 120;
 export type AssetPackMode = "builtin" | "custom";
 export type ColorblindPalette = "none" | "deuteranopia" | "protanopia" | "tritanopia";
 export type PixelScaleOption = "auto" | 1 | 2 | 3 | 4;
@@ -143,6 +144,7 @@ export interface DiveLootItem {
   readonly unitWeightKg: number;
   readonly starRank: CatchQualityStar;
   readonly keptOnRescue?: boolean;
+  readonly droneExtracted?: boolean;
 }
 
 export type CreatureBehavior =
@@ -187,6 +189,8 @@ export interface DiveCreature {
   readonly sleepMaxGauge: number;
   readonly stunTicks: number;
   readonly shockTicks: number;
+  readonly poisonTicks?: number;
+  readonly burnTicks?: number;
   readonly carvesRemaining: number;
   readonly potentialStar: CatchQualityStar;
   readonly patrolOriginX: number;
@@ -271,6 +275,8 @@ export interface DiverEntityState {
   readonly cargoCapacityKg: number;
   readonly overweightLimitKg: number;
   readonly overweightTier: OverweightTier;
+  readonly dodgeBurstTicks?: number;
+  readonly dodgeCooldownTicks?: number;
 }
 
 export interface DiveState {
@@ -789,6 +795,50 @@ export interface DebugBridge {
 
 export interface DebugBridgeHost {
   [DEBUG_BRIDGE_GLOBAL_KEY]?: DebugBridge;
+  [QA_BRIDGE_GLOBAL_KEY]?: QaBridge;
+}
+
+export type QaLoadoutPreset = "starter" | "shallows_plus" | "mid_tier" | "boss_ready";
+
+export interface QaBossSnapshot {
+  readonly id: string;
+  readonly name: string;
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly phase: number;
+  readonly aiState: CreatureAiState;
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface QaTelemetrySnapshot {
+  readonly phase: GamePhase;
+  readonly day: number;
+  readonly depth: number;
+  readonly o2: number;
+  readonly maxO2: number;
+  readonly carriedWeightKg: number;
+  readonly maxWeightKg: number;
+  readonly activeWeapon: string | null;
+  readonly activeSlot: WeaponSlot | null;
+  readonly coords: { readonly x: number; readonly y: number } | null;
+  readonly aimAngleRad: number | null;
+  readonly aimActive: boolean;
+  readonly touchActive: boolean;
+  readonly bossState: QaBossSnapshot | null;
+  readonly renderFps: number;
+  readonly simHz: number;
+  readonly seed: number;
+  readonly consoleErrorCount: number;
+}
+
+/** Read-only QA telemetry and warp helper bridge exposed on globalThis.__KRUNKED_QA__. */
+export interface QaBridge extends QaTelemetrySnapshot {
+  getSnapshot(): QaTelemetrySnapshot;
+  warpPhase(phase: GamePhase): SimState;
+  warpDepth(depthMeters: number): SimState;
+  warpBoss(bossId: "boss_giant_squid" | "boss_wolf_eel" | "boss_mantis_shrimp"): SimState;
+  applyLoadoutPreset(preset: QaLoadoutPreset): SimState;
 }
 
 /** Deterministic 32-bit FNV-1a digest encoded as lowercase 8-character hex. */

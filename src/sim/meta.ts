@@ -119,7 +119,8 @@ export function settleDiveExtraction(
   nextTick: number,
   events: SimEvent[],
 ): Omit<SimState, "stateHash"> {
-  const nonGoldItems = dive.bag.filter((i) => !isGoldLootItem(i));
+  const droneSafeItems = dive.bag.filter((i) => i.droneExtracted === true && !isGoldLootItem(i));
+  const nonGoldItems = dive.bag.filter((i) => !i.droneExtracted && !isGoldLootItem(i));
   const pickupGold = dive.bag
     .filter((i) => isGoldLootItem(i))
     .reduce((sum, i) => sum + i.quantity, 0);
@@ -129,18 +130,19 @@ export function settleDiveExtraction(
   let goldFound = 0;
 
   if (reason === "oxygen_depleted") {
-    // Keep one highest-value catch (or explicitly pinned keptOnRescue item) on rescue blackout
+    // Keep all boat-safe Salvage Drone extractions plus 1 emergency-rescued carried catch
     let rescued: DiveLootItem | null = nonGoldItems.find((i) => i.keptOnRescue) ?? null;
     if (!rescued && nonGoldItems.length > 0) {
       rescued = nonGoldItems.reduce((best, cur) =>
         lootItemScore(cur) > lootItemScore(best) ? cur : best,
       );
     }
-    securedItems = rescued ? [{ ...rescued, keptOnRescue: true }] : [];
-    lostItemCount = Math.max(0, nonGoldItems.length - securedItems.length);
+    const rescuedList = rescued ? [{ ...rescued, keptOnRescue: true }] : [];
+    securedItems = [...droneSafeItems, ...rescuedList];
+    lostItemCount = Math.max(0, nonGoldItems.length - rescuedList.length);
     goldFound = Math.round(pickupGold * 0.25);
   } else {
-    securedItems = [...nonGoldItems];
+    securedItems = [...droneSafeItems, ...nonGoldItems];
     lostItemCount = 0;
     goldFound = pickupGold;
   }
@@ -205,7 +207,7 @@ export function settleDiveExtraction(
     killsCount: dive.killsCount,
     securedItems,
     lostItemCount,
-    droneExtractedCount: Math.max(0, state.meta.gear.salvageDroneLevel - dive.droneExtractionsRemaining),
+    droneExtractedCount: droneSafeItems.length,
     goldFound: totalGoldEarnedThisDive,
   };
 
@@ -347,7 +349,7 @@ export function applyBuyWeaponBlueprint(
   events: SimEvent[],
 ): MetaState | null {
   const def = getWeaponById(weaponId);
-  if (!def || !def.craftable || def.blueprintCostGold <= 0) return null;
+  if (!def || def.blueprintCostGold <= 0) return null;
   if (meta.gold < def.blueprintCostGold) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
     return meta;

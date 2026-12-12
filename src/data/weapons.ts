@@ -101,10 +101,10 @@ const STARTER_WEAPON_WRAPPERS: readonly CraftableWeaponDefinition[] = Object.fre
       base.id === "coral_carbine"
         ? "Salvaged semi-auto reef carbine with crisp recoil and steady damage."
         : "Reliable starter underwater dart rifle issued to every harbor diver.",
-    craftable: false,
+    craftable: base.id === "coral_carbine",
     blueprintsRequired: 0,
-    blueprintCostGold: 0,
-    craftCostGold: 0,
+    blueprintCostGold: 45,
+    craftCostGold: base.id === "coral_carbine" ? 115 : 0,
     projectileKind: "dart" as const,
     bossDamageMultiplier: 1,
     nonLethalTranq: false,
@@ -631,3 +631,5 @@ export const WORKSHOP_CMD = Object.freeze({
 });
 
 export const POISON_DOT_INTERVAL_TICKS = 25 as const;
+export const BURN_DOT_INTERVAL_TICKS = 20 as const;
+export const FLAME_BURN_DAMAGE_PER_PULSE = 5 as const;

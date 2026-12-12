@@ -1021,6 +1021,7 @@ export class WebGL2DiverRenderer {
   private readonly gl: WebGL2RenderingContext | null;
   private readonly threeRenderer: THREE.WebGLRenderer | null;
   private readonly camera: THREE.PerspectiveCamera;
+  private readonly aimCamera: THREE.PerspectiveCamera;
   private readonly vfx = new ParticlesAndVfx();
 
   // Primary isolated scenes sharing one WebGL2 context
@@ -1176,6 +1177,8 @@ export class WebGL2DiverRenderer {
   private diverScreenY = 0.5;
   private lastDiverSimX = 0;
   private lastDiverSimY = 1.5;
+  private lastRenderedDiverX = 0;
+  private lastRenderedDiverY = 1.5;
   private lastCameraMode: AdaptiveCameraMode = "surface";
   private lastRenderAspect = CAMERA_REF_ASPECT;
   private widthPx = 1280;
@@ -1196,6 +1199,9 @@ export class WebGL2DiverRenderer {
 
     this.camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, CAMERA_REF_ASPECT, 0.5, 220);
     this.camera.position.set(0, 1.4, SURFACE_CAMERA_Z);
+    this.aimCamera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, CAMERA_REF_ASPECT, 0.5, 220);
+    this.aimCamera.position.set(0, 1.4, SURFACE_CAMERA_Z);
+    this.aimCamera.updateMatrixWorld();
 
     // Procedural repeating surface textures
     this.rockTex = createRockWallTexture();
@@ -1704,12 +1710,12 @@ export class WebGL2DiverRenderer {
     return this.diverScreenY;
   }
 
-  /** Unprojects normalized viewport coords (0..1 top-left origin) onto the z = 0 sim aim plane (Y-down). */
+  /** Unprojects normalized viewport coords (0..1 top-left origin) onto the z = 0 sim aim plane (Y-down) using the unshaken aimCamera. */
   screenToWorldOnAimPlane(normX: number, normY: number): { readonly x: number; readonly y: number } | null {
     const ndcX = normX * 2 - 1;
     const ndcY = 1 - normY * 2;
-    this.rayOriginScratch.copy(this.camera.position);
-    this.rayTargetScratch.set(ndcX, ndcY, 0.5).unproject(this.camera);
+    this.rayOriginScratch.copy(this.aimCamera.position);
+    this.rayTargetScratch.set(ndcX, ndcY, 0.5).unproject(this.aimCamera);
     this.rayDirScratch.subVectors(this.rayTargetScratch, this.rayOriginScratch);
     if (Math.abs(this.rayDirScratch.z) < 1e-5) return null;
     const t = -this.rayOriginScratch.z / this.rayDirScratch.z;
@@ -1732,19 +1738,50 @@ export class WebGL2DiverRenderer {
     return this.aimDirOut;
   }
 
+  /**
+   * Syncs the unshaken aimCamera and diver aim anchor to the current 50 Hz sim tick
+   * before sampling input, eliminating both camera-shake skew and 1-frame render lag.
+   */
+  syncAimAnchor(
+    diverX: number,
+    diverY: number,
+    worldWidthUnits = 64,
+    worldMaxDepthMeters = 260,
+  ): void {
+    const deltaX = diverX - this.lastRenderedDiverX;
+    const deltaY = diverY - this.lastRenderedDiverY;
+    const worldHalf = worldWidthUnits * 0.5;
+    const panBound = Math.max(4, worldHalf - Math.min(this.halfW * 0.72, worldHalf - 4));
+    const jumped = Math.hypot(deltaX, deltaY) > 14;
+    const unshakenCamX = clamp(jumped ? diverX : this.camX + deltaX, -panBound, panBound);
+    const unshakenCamY = clamp(
+      jumped ? diverY + 0.45 : this.camY + deltaY,
+      -1.8,
+      worldMaxDepthMeters - this.halfH * 0.72,
+    );
+    const camZ = this.lastCameraMode === "dive" ? this.camZ : computeAdaptiveCamera("dive", this.lastRenderAspect).camZ;
+    this.aimCamera.position.set(unshakenCamX, -unshakenCamY + 0.15, camZ);
+    this.aimCamera.lookAt(unshakenCamX, -unshakenCamY - 0.22, 0);
+    this.aimCamera.updateMatrixWorld();
+    this.refreshDiverScreenAnchor(diverX, diverY);
+  }
+
   private applyCameraProjection(mode: AdaptiveCameraMode, aspect: number): AdaptiveCameraFraming {
     const framing = computeAdaptiveCamera(mode, aspect);
     let dirty = false;
     if (Math.abs(this.camera.aspect - aspect) > 0.0005) {
       this.camera.aspect = aspect;
+      this.aimCamera.aspect = aspect;
       dirty = true;
     }
     if (Math.abs(this.camera.fov - framing.fovDeg) > 0.005) {
       this.camera.fov = framing.fovDeg;
+      this.aimCamera.fov = framing.fovDeg;
       dirty = true;
     }
     if (dirty) {
       this.camera.updateProjectionMatrix();
+      this.aimCamera.updateProjectionMatrix();
     }
     this.halfH = framing.halfH;
     this.halfW = framing.halfW;
@@ -1754,7 +1791,7 @@ export class WebGL2DiverRenderer {
   private refreshDiverScreenAnchor(diverX: number, diverY: number): void {
     this.lastDiverSimX = diverX;
     this.lastDiverSimY = diverY;
-    this.projScratch.set(diverX, -diverY, 0.34).project(this.camera);
+    this.projScratch.set(diverX, -diverY, 0.34).project(this.aimCamera);
     this.diverScreenX = (this.projScratch.x + 1) * 0.5;
     this.diverScreenY = (1 - this.projScratch.y) * 0.5;
   }
@@ -1811,6 +1848,8 @@ export class WebGL2DiverRenderer {
       this.camZ = framing.camZ;
       this.camera.position.z = framing.camZ;
       this.camera.updateMatrixWorld();
+      this.aimCamera.position.z = framing.camZ;
+      this.aimCamera.updateMatrixWorld();
       if (this.lastCameraMode === "dive") {
         this.refreshDiverScreenAnchor(this.lastDiverSimX, this.lastDiverSimY);
       }
@@ -3994,6 +4033,7 @@ export class WebGL2DiverRenderer {
     settings: RenderSettings,
     obstacles: readonly RenderObstacleBox[],
     aimActive: boolean,
+    passiveAimVisible: boolean,
     drawCamX: number,
     drawCamY: number,
     diverX: number,
@@ -4575,7 +4615,7 @@ export class WebGL2DiverRenderer {
       this.primFore.pushQuad(lx, ly, 0.54, 0.34, 0.34, 0, 1.6, 1.55, 1.4, 0.94 * lampIntensity, PARTICLE_ORB);
     }
 
-    // Aim sightline & reticle
+    // Aim sightline & reticle (full when aiming/charging, subtle passive cursor sightline otherwise)
     const charging = dive.activeSlot === "harpoon" && dive.harpoon.phase === "ready" && dive.harpoon.phaseTimerSec > 0.01;
     if ((aimActive || charging) && dive.activeSlot !== "knife" && dive.harpoon.phase === "ready") {
       const chargeRatio = charging ? Math.min(1, dive.harpoon.phaseTimerSec / 0.8) : 0;
@@ -4599,6 +4639,20 @@ export class WebGL2DiverRenderer {
       if (charging) {
         this.primFore.pushBar(diverX, diverWY + 1.38, 0.60, 1.82, 0.20, chargeRatio, 1.0, 0.88 - chargeRatio * 0.28, 0.24);
       }
+    } else if (passiveAimVisible && dive.activeSlot !== "knife" && dive.harpoon.phase === "ready") {
+      const range = dive.activeSlot === "harpoon" ? dive.harpoon.maxRangeUnits : 10.5;
+      const ax = Math.cos(diverAim);
+      const ay = -Math.sin(diverAim);
+      const ar = dive.activeSlot === "firearm" ? 0.98 : 0.56;
+      const ag = dive.activeSlot === "firearm" ? 0.88 : 0.96;
+      const ab = dive.activeSlot === "firearm" ? 0.44 : 1.0;
+      this.primFore.pushSegment(diverX + ax * 1.15, diverWY + ay * 1.15, diverX + ax * range, diverWY + ay * range, 0.51, 0.025, ar, ag, ab, 0.14);
+      for (let di = 1; di <= 5; di++) {
+        const dist = (di / 5.5) * range;
+        const dotAlpha = (1 - di / 6.5) * 0.28;
+        this.primFore.pushQuad(diverX + ax * dist, diverWY + ay * dist, 0.53, 0.10, 0.10, diverAim, 0.95, 0.99, 1.0, dotAlpha, PARTICLE_CAPSULE);
+      }
+      this.primFore.pushQuad(diverX + ax * range, diverWY + ay * range, 0.54, 0.46, 0.46, 0, ar, ag, ab, 0.34, PARTICLE_RING);
     }
 
     // Active harpoon tether & tip sprite
@@ -4880,6 +4934,7 @@ export class WebGL2DiverRenderer {
     settings: RenderSettings,
     obstacles: readonly RenderObstacleBox[],
     aimActive: boolean,
+    passiveAimVisible = false,
   ): void {
     this.resize();
     this.animTime += frameDt;
@@ -4980,12 +5035,20 @@ export class WebGL2DiverRenderer {
     const drawCamX = this.camX + this.vfx.getShakeX();
     const drawCamY = this.camY + this.vfx.getShakeY();
     const camWorldY = -drawCamY;
+    const unshakenWorldY = -this.camY;
+    const camPosYOffset = isSushiPhase ? 0.65 : curr.phase === "dive" ? 0.15 : 1.55;
 
-    this.camera.position.set(drawCamX, camWorldY + (isSushiPhase ? 0.65 : curr.phase === "dive" ? 0.15 : 1.55), this.camZ);
+    this.camera.position.set(drawCamX, camWorldY + camPosYOffset, this.camZ);
     this.camera.lookAt(drawCamX, camWorldY + lookOffsetY, 0);
     this.camera.updateMatrixWorld();
 
+    this.aimCamera.position.set(this.camX, unshakenWorldY + camPosYOffset, this.camZ);
+    this.aimCamera.lookAt(this.camX, unshakenWorldY + lookOffsetY, 0);
+    this.aimCamera.updateMatrixWorld();
+
     if (curr.phase === "dive") {
+      this.lastRenderedDiverX = diverX;
+      this.lastRenderedDiverY = diverY;
       this.refreshDiverScreenAnchor(diverX, diverY);
     }
 
@@ -5023,7 +5086,7 @@ export class WebGL2DiverRenderer {
         this.oceanScene.add(this.dynamicOverlay);
       }
       this.updateOceanAtmosphere(curr, drawCamX, drawCamY, animT, danger, hitPulse, lampX, lampY, lampDx, lampDy, lampIntensity, cbMode);
-      this.populateOceanEntities(prev, curr, alpha, t, settings, obstacles, aimActive, drawCamX, drawCamY, diverX, diverY, diverAim, lampIntensity);
+      this.populateOceanEntities(prev, curr, alpha, t, settings, obstacles, aimActive, passiveAimVisible, drawCamX, drawCamY, diverX, diverY, diverAim, lampIntensity);
     }
 
     this.primBack.commit();

@@ -53,9 +53,11 @@ export class InputDriver {
   private mousePressedRight = false;
   private mouseNormX = 0.7;
   private mouseNormY = 0.5;
+  private hasSeenMousePointer = false;
   private mouseAimMoved = false;
   private lastAimActive = false;
   private wheelSwapPending = false;
+  private wasPaused = false;
 
   // Edge tracking for gamepad buttons
   private prevPadPrimary = false;
@@ -143,6 +145,30 @@ export class InputDriver {
     return this.lastAimActive;
   }
 
+  hasPassiveCursorAim(): boolean {
+    return this.mouseAimMoved && !this.touchActive;
+  }
+
+  /**
+   * Restores live mouse/crosshair tracking on frame 1 after closing an overlay
+   * (F9 Playtest Drawer or Esc Pause) and re-anchors resting gamepad axes to
+   * prevent drift from hijacking aim or movement.
+   */
+  restoreLiveMouseTracking(): void {
+    this.keysPressed.clear();
+    this.mouseDownLeft = false;
+    this.mousePressedLeft = false;
+    this.mouseDownRight = false;
+    this.mousePressedRight = false;
+    this.calibrator.reset();
+    if (this.hasSeenMousePointer && !this.touchActive) {
+      this.mouseAimMoved = true;
+    }
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur?.();
+    }
+  }
+
   setProfile(profile: ControlsProfile): void {
     this.profile = profile;
     this.applyTouchOverlayStyle();
@@ -160,8 +186,13 @@ export class InputDriver {
     activeSlot: WeaponSlot | null,
   ): void {
     const phaseChanged = phase !== this.currentPhase;
+    const unpausedNow = this.wasPaused && !paused;
+    this.wasPaused = paused;
     this.currentPhase = phase;
     this.currentWeaponSlot = activeSlot;
+    if (unpausedNow) {
+      this.restoreLiveMouseTracking();
+    }
     if (this.desiredWeaponSlot !== null && (phase !== "dive" || activeSlot === this.desiredWeaponSlot)) {
       this.desiredWeaponSlot = null;
       this.desiredWeaponTicksLeft = 0;
@@ -538,6 +569,7 @@ export class InputDriver {
     if (rect.width <= 0 || rect.height <= 0) return;
     this.mouseNormX = (e.clientX - rect.left) / rect.width;
     this.mouseNormY = (e.clientY - rect.top) / rect.height;
+    this.hasSeenMousePointer = true;
     this.mouseAimMoved = true;
   };
 
@@ -684,12 +716,17 @@ export class InputDriver {
       const mouseAim = this.resolveScreenAim(this.mouseNormX, this.mouseNormY);
       if (mouseAim) {
         aimX = mouseAim.x;
-        aimY = mouseAim.y;
+        // Preserve exact passive due-east cursor aim without colliding with neutral default (1, 0)
+        aimY = mouseAim.x === 1 && mouseAim.y === 0 ? 1e-6 : mouseAim.y;
       }
     }
     if (this.mouseDownLeft || this.mouseDownRight || this.mousePressedLeft || this.mousePressedRight) {
       aimActive = true;
     }
+
+    if (wasPressed("Digit1")) this.requestWeaponSlot("harpoon", false);
+    else if (wasPressed("Digit2")) this.requestWeaponSlot("firearm", false);
+    else if (wasPressed("Digit3")) this.requestWeaponSlot("knife", false);
 
     let directSlotSwap = false;
     if (this.desiredWeaponSlot !== null) {
@@ -705,7 +742,7 @@ export class InputDriver {
     let dashHeld = isDown(kb["dash"]) || isDown("ShiftRight") || this.touchDashHeld || this.touchSushiDashHeld;
     let primaryHeld = this.mouseDownLeft || this.touchPrimaryHeld;
     let primaryPressed = this.mousePressedLeft || this.touchPrimaryPressed;
-    let secondaryPressed = this.mousePressedRight || wasPressed("KeyK") || this.touchSecondaryPressed;
+    let secondaryPressed = wasPressed("KeyK") || wasPressed("KeyV") || this.touchSecondaryPressed;
     let interactHeld = isDown(kb["interact"]) || isDown("KeyE") || this.touchInteractHeld || this.touchPromptInteractHeld;
     let interactPressed = wasPressed(kb["interact"]) || wasPressed("KeyE") || this.touchInteractPressed;
     const discardHeld = isDown(kb["discard"]) || isDown("KeyX");
@@ -719,13 +756,11 @@ export class InputDriver {
     const droneExtractPressed = wasPressed(kb["droneExtract"]) || this.touchDronePressed;
     let weaponSwapPressed =
       wasPressed(kb["weaponSwap"]) ||
-      wasPressed("Digit1") ||
-      wasPressed("Digit2") ||
-      wasPressed("Digit3") ||
       this.wheelSwapPending ||
       this.touchSwapPressed ||
       directSlotSwap;
     let pausePressed = wasPressed(kb["pause"]) || wasPressed("KeyP");
+    const cancelPressed = wasPressed("Escape") || (this.currentPhase === "dive" && this.mousePressedRight);
     let qteLeftPressed = wasPressed(kb["moveLeft"]) || wasPressed("ArrowLeft") || this.touchQteLeftPressed;
     let qteRightPressed = wasPressed(kb["moveRight"]) || wasPressed("ArrowRight") || this.touchQteRightPressed;
 
@@ -791,7 +826,7 @@ export class InputDriver {
 
       const dpadX = (activePad.buttons[15]?.pressed ? 1 : 0) - (activePad.buttons[14]?.pressed ? 1 : 0);
       const dpadY = (activePad.buttons[13]?.pressed ? 1 : 0) - (activePad.buttons[12]?.pressed ? 1 : 0);
-      if (Math.hypot(lx, ly) > 0.05) {
+      if (Math.hypot(lx, ly) > 0.12) {
         moveX = lx;
         moveY = ly;
       } else if (dpadX !== 0 || dpadY !== 0) {
@@ -799,7 +834,7 @@ export class InputDriver {
         moveY = dpadY;
       }
 
-      if (Math.hypot(rx, ry) > 0.2) {
+      if (Math.hypot(rx, ry) > 0.25) {
         const rLen = Math.hypot(rx, ry);
         aimX = rx / rLen;
         aimY = ry / rLen;
@@ -896,7 +931,7 @@ export class InputDriver {
       grateDelta,
       pausePressed,
       confirmPressed: interactPressed || wasPressed("Enter"),
-      cancelPressed: wasPressed("Escape"),
+      cancelPressed,
       command,
     };
   }

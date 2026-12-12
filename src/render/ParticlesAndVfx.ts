@@ -599,6 +599,50 @@ export class ParticlesAndVfx {
           break;
         }
 
+        case "drone_extracted": {
+          // Rising Salvage Drone lift-off beacon rings & upward bubble-thruster plume (zero heap allocations)
+          const isThreeStar = ev.starRank === 3;
+          this.spawn(
+            dx,
+            dy - 0.4,
+            0,
+            -3.8,
+            0.95,
+            0.55,
+            isThreeStar ? 1.0 : 0.34,
+            isThreeStar ? 0.90 : 0.98,
+            isThreeStar ? 0.30 : 1.0,
+            0.94,
+            PARTICLE_RING,
+            0,
+            0.8,
+            -2.4,
+            6.2,
+          );
+          this.spawn(dx, dy - 0.9, 0, -5.4, 0.58, 0.72, 0.48, 0.98, 1.0, 0.9, PARTICLE_RING, 0, 0.6, -3.2, 4.4);
+          const count = reducedMotion ? 8 : 26;
+          for (let k = 0; k < count; k++) {
+            const isSpark = k % 3 === 0;
+            this.spawn(
+              dx + (this.rand() - 0.5) * 1.15,
+              dy - this.rand() * 1.2,
+              (this.rand() - 0.5) * 1.4,
+              -4.2 - this.rand() * 4.6,
+              isSpark ? 0.16 + this.rand() * 0.12 : 0.12 + this.rand() * 0.18,
+              0.72 + this.rand() * 0.58,
+              isSpark ? (isThreeStar ? 1.0 : 0.56) : 0.48,
+              isSpark ? (isThreeStar ? 0.92 : 0.98) : 0.99,
+              isSpark ? (isThreeStar ? 0.32 : 1.0) : 1.0,
+              0.94,
+              isSpark ? PARTICLE_ORB : PARTICLE_BUBBLE,
+              0,
+              0.7,
+              -3.4,
+            );
+          }
+          break;
+        }
+
         case "pickup_collected": {
           this.spawn(dx, dy, 0, 0, 0.65, 0.34, 1.0, 0.90, 0.38, 0.82, PARTICLE_RING, 0, 1.8, 0, 4.8);
           for (let k = 0; k < (reducedMotion ? 4 : 14); k++) {

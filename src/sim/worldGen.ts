@@ -208,6 +208,26 @@ function computeCorridorSpan(
   return { leftOpenX, rightOpenX, kindL, kindR };
 }
 
+const OBSTACLE_CACHE_MAX = 32;
+const OBSTACLE_BUCKET_SIZE = 4;
+const OBSTACLE_BUCKET_PAD = 3.2;
+const obstacleCache = new Map<number, readonly ReefObstacle[]>();
+const obstacleBucketsByArray = new WeakMap<readonly ReefObstacle[], readonly (readonly ReefObstacle[])[]>();
+
+function buildObstacleBuckets(obstacles: readonly ReefObstacle[], maxD: number): readonly (readonly ReefObstacle[])[] {
+  const bucketCount = Math.ceil(maxD / OBSTACLE_BUCKET_SIZE) + 2;
+  const buckets: ReefObstacle[][] = Array.from({ length: bucketCount }, () => []);
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i]!;
+    const bMin = Math.max(0, Math.floor((o.y - OBSTACLE_BUCKET_PAD) / OBSTACLE_BUCKET_SIZE));
+    const bMax = Math.min(bucketCount - 1, Math.floor((o.y + o.height + OBSTACLE_BUCKET_PAD) / OBSTACLE_BUCKET_SIZE));
+    for (let b = bMin; b <= bMax; b++) {
+      buckets[b]!.push(o);
+    }
+  }
+  return Object.freeze(buckets.map((list) => Object.freeze(list)));
+}
+
 /**
  * Derive continuous contoured limestone/basalt strata walls, overhangs, recessed
  * side cave pockets, twin-lane karst arch pillars, and sea-floor terraces purely
@@ -215,6 +235,8 @@ function computeCorridorSpan(
  */
 export function getBlueHoleObstacles(layoutSeed: number): readonly ReefObstacle[] {
   const normalizedSeed = layoutSeed >>> 0 || 0x4b524e4b;
+  const cached = obstacleCache.get(normalizedSeed);
+  if (cached) return cached;
   const rng = new DeterministicRng((normalizedSeed ^ 0x5a17beef) >>> 0);
   const halfW = TUNING.world.halfWidthUnits;
   const maxD = TUNING.world.maxDepthMeters;
@@ -322,7 +344,14 @@ export function getBlueHoleObstacles(layoutSeed: number): readonly ReefObstacle[
     },
   );
 
-  return obstacles;
+  const frozen = Object.freeze(obstacles.map((o) => Object.freeze(o)));
+  obstacleBucketsByArray.set(frozen, buildObstacleBuckets(frozen, maxD));
+  if (obstacleCache.size >= OBSTACLE_CACHE_MAX) {
+    const oldest = obstacleCache.keys().next().value;
+    if (oldest !== undefined) obstacleCache.delete(oldest);
+  }
+  obstacleCache.set(normalizedSeed, frozen);
+  return frozen;
 }
 
 /** Backwards-compatible alias retained for GameApp and Slice 2 callers. */
@@ -336,8 +365,16 @@ export function pointHitsObstacle(
   padding: number,
   obstacles: readonly ReefObstacle[],
 ): boolean {
-  for (let i = 0; i < obstacles.length; i++) {
-    const o = obstacles[i]!;
+  let list = obstacles;
+  if (padding <= OBSTACLE_BUCKET_PAD) {
+    const buckets = obstacleBucketsByArray.get(obstacles);
+    if (buckets) {
+      const idx = Math.max(0, Math.min(buckets.length - 1, Math.floor(y / OBSTACLE_BUCKET_SIZE)));
+      list = buckets[idx]!;
+    }
+  }
+  for (let i = 0; i < list.length; i++) {
+    const o = list[i]!;
     if (
       x + padding > o.x &&
       x - padding < o.x + o.width &&
@@ -376,14 +413,23 @@ export function resolveCircleObstacles(
     hit = true;
   }
 
-  for (let i = 0; i < obstacles.length; i++) {
-    const o = obstacles[i]!;
+  let list = obstacles;
+  if (body.radius <= OBSTACLE_BUCKET_PAD) {
+    const buckets = obstacleBucketsByArray.get(obstacles);
+    if (buckets) {
+      const idx = Math.max(0, Math.min(buckets.length - 1, Math.floor(body.y / OBSTACLE_BUCKET_SIZE)));
+      list = buckets[idx]!;
+    }
+  }
+  const rSq = body.radius * body.radius;
+  for (let i = 0; i < list.length; i++) {
+    const o = list[i]!;
     const closestX = clamp(body.x, o.x, o.x + o.width);
     const closestY = clamp(body.y, o.y, o.y + o.height);
     const dx = body.x - closestX;
     const dy = body.y - closestY;
     const distSq = dx * dx + dy * dy;
-    if (distSq < body.radius * body.radius) {
+    if (distSq < rSq) {
       hit = true;
       if (distSq > 0.000001) {
         const dist = Math.sqrt(distSq);
@@ -496,6 +542,8 @@ export function createDiveState(
         sleepMaxGauge: spec.sleepMaxGauge,
         stunTicks: 0,
         shockTicks: 0,
+        poisonTicks: 0,
+        burnTicks: 0,
         carvesRemaining: spec.carvableCount,
         potentialStar: 3,
         patrolOriginX: anchorX,
@@ -552,6 +600,8 @@ export function createDiveState(
           sleepMaxGauge: spec.sleepMaxGauge,
           stunTicks: 0,
           shockTicks: 0,
+          poisonTicks: 0,
+          burnTicks: 0,
           carvesRemaining: spec.carvableCount,
           potentialStar: 3,
           patrolOriginX: pos.x,
@@ -755,6 +805,8 @@ export function createDiveState(
       cargoCapacityKg: stats.cargoCapacityKg,
       overweightLimitKg: stats.overweightLimitKg,
       overweightTier: 0,
+      dodgeBurstTicks: 0,
+      dodgeCooldownTicks: 0,
     },
     activeSlot: "harpoon",
     harpoon: {

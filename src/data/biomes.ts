@@ -94,7 +94,7 @@ export interface SuitDepthGate {
 
 /** Canonical diving suit safe-depth progression matching src/data/gear.ts. */
 export const SUIT_DEPTH_GATES: readonly SuitDepthGate[] = Object.freeze([
-  { suitLevel: 1, safeDepthMeters: 40, unlockedZone: "reef_shallows", label: "Upper Shallows (40m)" },
+  { suitLevel: 1, safeDepthMeters: 50, unlockedZone: "reef_shallows", label: "Full Shallows (50m)" },
   { suitLevel: 2, safeDepthMeters: 80, unlockedZone: "twilight_kelp", label: "Upper Medium Depth (80m)" },
   { suitLevel: 3, safeDepthMeters: 150, unlockedZone: "abyssal_depths", label: "Upper Depths (150m)" },
   { suitLevel: 4, safeDepthMeters: 230, unlockedZone: "abyssal_depths", label: "Deep Caverns (230m)" },
