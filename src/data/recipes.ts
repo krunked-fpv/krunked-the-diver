@@ -490,9 +490,18 @@ export function getRecipeBySpeciesId(speciesId: string): SushiRecipeDefinition |
   return RECIPE_BY_SPECIES_ID.get(speciesId);
 }
 
+export const RECIPE_PRICE_SCALE_PER_LEVEL = 0.35 as const;
+
 export function getRecipePrice(recipe: SushiRecipeDefinition, level = 1): number {
   const clamped = Math.max(1, Math.min(10, Math.floor(level)));
-  return Math.round(recipe.basePriceGold * (1 + (clamped - 1) * 0.25));
+  return Math.round(recipe.basePriceGold * (1 + (clamped - 1) * RECIPE_PRICE_SCALE_PER_LEVEL));
+}
+
+/** Optional Boat Ledger direct-sell payout per surplus fillet (50% of Lv.1 sushi per-fillet value). */
+export function getDockFishFilletSellPrice(speciesId: string): number {
+  const recipe = RECIPE_BY_SPECIES_ID.get(speciesId);
+  if (!recipe) return 0;
+  return Math.max(1, Math.round((recipe.basePriceGold / Math.max(1, recipe.filletsPerServing)) * 0.5));
 }
 
 export function getRecipeTaste(recipe: SushiRecipeDefinition, level = 1): number {
@@ -527,11 +536,11 @@ export interface ReputationThreshold {
 
 export const REPUTATION_THRESHOLDS: readonly ReputationThreshold[] = Object.freeze([
   { rank: "coal", minLikes: 0, minTaste: 0 },
-  { rank: "bronze", minLikes: 5, minTaste: 25 },
-  { rank: "silver", minLikes: 16, minTaste: 45 },
-  { rank: "gold", minLikes: 35, minTaste: 70 },
-  { rank: "platinum", minLikes: 70, minTaste: 95 },
-  { rank: "diamond", minLikes: 120, minTaste: 120 },
+  { rank: "bronze", minLikes: 12, minTaste: 35 },
+  { rank: "silver", minLikes: 35, minTaste: 75 },
+  { rank: "gold", minLikes: 75, minTaste: 135 },
+  { rank: "platinum", minLikes: 140, minTaste: 210 },
+  { rank: "diamond", minLikes: 240, minTaste: 310 },
 ]);
 
 export function computeReputationRank(likes: number, highestTaste: number): ReputationRank {

@@ -58,6 +58,254 @@ import { DeterministicRng, clamp, quantize } from "./prng.js";
 
 const S = TUNING.sushi;
 
+// Reusable single-call scratch collections for stepSushiService (cleared before every read; zero cross-call state)
+const SCRATCH_ASSIGNED_CUST_IDS = new Set<number>();
+const SCRATCH_COVERED_BY_TRAY = new Map<string, number>();
+const SCRATCH_CLAIMED_PLATE_IDS = new Set<number>();
+const SCRATCH_CLAIMED_DRINK_CUST_IDS = new Set<number>();
+const SCRATCH_CLAIMED_FOOD_CUST_IDS = new Set<number>();
+const SCRATCH_CLAIMED_DIRTY_SEATS = new Set<number>();
+const SCRATCH_PRE_RESERVED_CUST = new Map<number, number>();
+const SCRATCH_FREE_SEATS: ServiceSeat[] = [];
+const SCRATCH_STOCKED_INDICES: number[] = [];
+
+function moveHallStaffToward(
+  curX: number,
+  targetX: number,
+  speed: number,
+  dt: number,
+): { x: number; arrived: boolean } {
+  const clampedTarget = clamp(targetX, S.minServerX, S.maxServerX);
+  const diff = clampedTarget - curX;
+  const stepDist = speed * dt;
+  if (Math.abs(diff) <= Math.max(stepDist, 0.32)) {
+    return { x: quantize(clampedTarget), arrived: true };
+  }
+  return { x: quantize(curX + Math.sign(diff) * stepDist), arrived: false };
+}
+
+function findUnclaimedFoodCustomerIdx(
+  customers: readonly ServiceCustomer[],
+  claimedFoodCustIds: ReadonlySet<number>,
+  preferredId: number | null,
+  recipeId: string,
+): number {
+  let fallbackIdx = -1;
+  for (let i = 0; i < customers.length; i++) {
+    const c = customers[i]!;
+    if (c.state !== "waiting_food" || c.orderedRecipeId !== recipeId || claimedFoodCustIds.has(c.id)) {
+      continue;
+    }
+    if (preferredId !== null && c.id === preferredId) return i;
+    if (fallbackIdx < 0) fallbackIdx = i;
+  }
+  return fallbackIdx;
+}
+
+function findPlateIndexById(passPlates: readonly PlatedDish[], plateId: number | null): number {
+  if (plateId === null) return -1;
+  for (let i = 0; i < passPlates.length; i++) {
+    if (passPlates[i]!.id === plateId) return i;
+  }
+  return -1;
+}
+
+function cloneCustomerWithTimer(c: ServiceCustomer, stateTimerSec: number): ServiceCustomer {
+  return {
+    id: c.id,
+    archetypeId: c.archetypeId,
+    tierLevel: c.tierLevel,
+    seatIndex: c.seatIndex,
+    x: c.x,
+    state: c.state,
+    stateTimerSec,
+    maxWaitSec: c.maxWaitSec,
+    angerTimerSec: c.angerTimerSec,
+    maxAngerSec: c.maxAngerSec,
+    wantsDrink: c.wantsDrink,
+    drinkServedGrade: c.drinkServedGrade,
+    orderedRecipeId: c.orderedRecipeId,
+    likesRollReady: c.likesRollReady,
+    satisfaction: c.satisfaction,
+    isPartyGuest: c.isPartyGuest,
+  };
+}
+
+function cloneCustomerWithX(c: ServiceCustomer, x: number): ServiceCustomer {
+  return {
+    id: c.id,
+    archetypeId: c.archetypeId,
+    tierLevel: c.tierLevel,
+    seatIndex: c.seatIndex,
+    x,
+    state: c.state,
+    stateTimerSec: c.stateTimerSec,
+    maxWaitSec: c.maxWaitSec,
+    angerTimerSec: c.angerTimerSec,
+    maxAngerSec: c.maxAngerSec,
+    wantsDrink: c.wantsDrink,
+    drinkServedGrade: c.drinkServedGrade,
+    orderedRecipeId: c.orderedRecipeId,
+    likesRollReady: c.likesRollReady,
+    satisfaction: c.satisfaction,
+    isPartyGuest: c.isPartyGuest,
+  };
+}
+
+interface MutableServiceTally {
+  revenueGold: number;
+  tipsGold: number;
+  dishesServed: number;
+  drinksServed: number;
+  perfectPours: number;
+  customersWalkedOut: number;
+  likesEarned: number;
+  bestDishGold: number;
+  meta: MetaState;
+}
+
+const SCRATCH_SERVICE_TALLY: MutableServiceTally = {
+  revenueGold: 0,
+  tipsGold: 0,
+  dishesServed: 0,
+  drinksServed: 0,
+  perfectPours: 0,
+  customersWalkedOut: 0,
+  likesEarned: 0,
+  bestDishGold: 0,
+  meta: null as unknown as MetaState,
+};
+
+function applyDrinkPourCompletion(
+  tally: MutableServiceTally,
+  customers: ServiceCustomer[],
+  customerId: number,
+  drink: DrinkKind,
+  grade: PourGrade,
+  nextTick: number,
+  events: SimEvent[],
+): void {
+  const def = DRINK_CATALOG[drink];
+  const combo = computeServiceCombo({
+    dishesServed: tally.dishesServed,
+    perfectPours: tally.perfectPours,
+    customersWalkedOut: tally.customersWalkedOut,
+  });
+  const baseGold = grade === "bad" ? def.badGold : def.baseGold;
+  const tipGold =
+    grade === "perfect"
+      ? Math.round(def.perfectTipGold * combo.multiplier)
+      : grade === "good"
+        ? def.goodTipGold
+        : 0;
+  tally.revenueGold += baseGold;
+  tally.tipsGold += tipGold;
+  tally.drinksServed += 1;
+  if (grade === "perfect") {
+    tally.perfectPours += 1;
+  }
+  if (baseGold + tipGold > tally.bestDishGold) {
+    tally.bestDishGold = baseGold + tipGold;
+  }
+
+  let cIdx = -1;
+  for (let i = 0; i < customers.length; i++) {
+    if (customers[i]!.id === customerId) {
+      cIdx = i;
+      break;
+    }
+  }
+  if (cIdx >= 0 && customers[cIdx]!.state === "waiting_drink") {
+    customers[cIdx] = {
+      ...customers[cIdx]!,
+      state: "ordering",
+      stateTimerSec: 0,
+      wantsDrink: null,
+      drinkServedGrade: grade,
+      satisfaction: grade === "perfect" ? 1 : grade === "good" ? 0.82 : 0.48,
+    };
+  }
+  events.push({
+    type: "drink_poured",
+    tick: nextTick,
+    customerId,
+    drink,
+    grade,
+    gold: baseGold + tipGold,
+  });
+  events.push({
+    type: "sfx_cue",
+    tick: nextTick,
+    key: grade === "perfect" ? "sfx_pour_perfect" : grade === "good" ? "sfx_coin_tip" : "sfx_pour_bad",
+    gain: 0.9,
+  });
+}
+
+function applyDishServeCompletion(
+  tally: MutableServiceTally,
+  customers: ServiceCustomer[],
+  custIdx: number,
+  servedItem: TrayItem,
+  specialEvent: ReturnType<typeof getSpecialEventNight>,
+  nextTick: number,
+  events: SimEvent[],
+): void {
+  const cust = customers[custIdx]!;
+  const patienceRatio = clamp(1 - cust.stateTimerSec / Math.max(1, cust.maxWaitSec), 0, 1);
+  const drinkBonus = cust.drinkServedGrade === "perfect" ? 0.08 : cust.drinkServedGrade === "good" ? 0.04 : 0;
+  const combo = computeServiceCombo({
+    dishesServed: tally.dishesServed,
+    perfectPours: tally.perfectPours,
+    customersWalkedOut: tally.customersWalkedOut,
+  });
+  const rawTipRatio = (0.06 + patienceRatio * 0.12 + drinkBonus) * combo.multiplier;
+  const cappedTipRatio = Math.min(S.maxDishTipRatio, rawTipRatio);
+  const maxTipGold = Math.max(1, Math.floor(servedItem.priceGold * S.maxDishTipRatio));
+  const tipGold = Math.max(
+    1,
+    Math.min(maxTipGold, Math.round(servedItem.priceGold * cappedTipRatio)),
+  );
+  const liked = patienceRatio >= 0.35 || cust.drinkServedGrade === "perfect";
+  tally.revenueGold += servedItem.priceGold;
+  tally.tipsGold += tipGold;
+  tally.dishesServed += 1;
+  if (specialEvent && cust.isPartyGuest && servedItem.recipeOrDrinkId === specialEvent.featuredRecipeId) {
+    tally.likesEarned += specialEvent.bonusLikesOnFeatured;
+  }
+  if (servedItem.priceGold + tipGold > tally.bestDishGold) {
+    tally.bestDishGold = servedItem.priceGold + tipGold;
+  }
+
+  customers[custIdx] = {
+    ...cust,
+    state: "eating",
+    stateTimerSec: 0,
+    likesRollReady: liked,
+    satisfaction: quantize(clamp(0.45 + patienceRatio * 0.55, 0, 1)),
+  };
+
+  tally.meta = {
+    ...tally.meta,
+    recipes: recordRecipeServed(tally.meta.recipes, servedItem.recipeOrDrinkId),
+    reputation: {
+      ...tally.meta.reputation,
+      highestDishTaste: Math.max(tally.meta.reputation.highestDishTaste, servedItem.taste),
+    },
+  };
+
+  events.push({
+    type: "dish_served",
+    tick: nextTick,
+    customerId: cust.id,
+    recipeId: servedItem.recipeOrDrinkId,
+    gold: servedItem.priceGold,
+    tipGold,
+    liked,
+  });
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dish_serve", gain: 0.85 });
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_coin_tip", gain: 0.78 });
+}
+
 export interface ServiceComboInfo {
   readonly streak: number;
   readonly multiplier: number;
@@ -959,7 +1207,7 @@ export function stepSushiService(
   let moveMode: ServerMoveMode = sushi.server.moveMode;
   let stamina = sushi.server.stamina;
   let exhaustedTimerSec = sushi.server.exhaustedTimerSec;
-  const tray: TrayItem[] = sushi.server.tray.map((t) => ({ ...t }));
+  const tray: TrayItem[] = sushi.server.tray.length > 0 ? sushi.server.tray.slice() : [];
   let cleaningSeatIndex: number | null = null;
   let trashHoldSec = sushi.server.trashHoldSec;
 
@@ -968,16 +1216,17 @@ export function stepSushiService(
   const lowThreshold = Math.round(sushi.maxWasabiCharges * S.wasabiLowRatio);
   let activeQte: ActiveServiceQte | null = sushi.activeQte ? { ...sushi.activeQte } : null;
 
-  const menu: MenuSlotEntry[] = sushi.menu.map((m) => ({ ...m }));
-  const cookingSlots: CookingSlot[] = sushi.cookingSlots.map((c) => ({ ...c }));
-  const passPlates: PlatedDish[] = sushi.passPlates.map((p) => ({ ...p }));
-  const seats: ServiceSeat[] = sushi.seats.map((s) => ({ ...s }));
-  const customers: ServiceCustomer[] = sushi.customers.map((c) => ({ ...c }));
-  const hallStaff: ActiveStaffMember[] = sushi.hallStaff.map((m) => ({
-    ...m,
-    carrying: m.carrying ? { ...m.carrying } : null,
-  }));
-  const kitchenStaff: ActiveStaffMember[] = sushi.kitchenStaff.map((m) => ({ ...m }));
+  let menu: MenuSlotEntry[] = sushi.menu as MenuSlotEntry[];
+  let menuCloned = false;
+  let cookingSlots: CookingSlot[] = sushi.cookingSlots as CookingSlot[];
+  let cookingCloned = false;
+  const passPlates: PlatedDish[] = sushi.passPlates.length > 0 ? sushi.passPlates.slice() : [];
+  let seats: ServiceSeat[] = sushi.seats as ServiceSeat[];
+  let seatsCloned = false;
+  const customers: ServiceCustomer[] = sushi.customers.length > 0 ? sushi.customers.slice() : [];
+  const hallStaff: ActiveStaffMember[] = sushi.hallStaff.length > 0 ? sushi.hallStaff.slice() : [];
+  let kitchenStaff: ActiveStaffMember[] = sushi.kitchenStaff as ActiveStaffMember[];
+  let kitchenCloned = false;
   const specialEvent = getSpecialEventNight(state.day, state.meta.reputation.rank);
 
   let meta: MetaState = state.meta;
@@ -994,100 +1243,6 @@ export function stepSushiService(
   let customersWalkedOut = sushi.customersWalkedOut;
   let likesEarned = sushi.likesEarned;
   let bestDishGold = sushi.bestDishGold;
-
-  const completeDrinkPour = (customerId: number, drink: DrinkKind, grade: PourGrade): void => {
-    const def = DRINK_CATALOG[drink];
-    const combo = computeServiceCombo({ dishesServed, perfectPours, customersWalkedOut });
-    const baseGold = grade === "bad" ? def.badGold : def.baseGold;
-    const tipGold =
-      grade === "perfect"
-        ? Math.round(def.perfectTipGold * combo.multiplier)
-        : grade === "good"
-          ? def.goodTipGold
-          : 0;
-    revenueGold += baseGold;
-    tipsGold += tipGold;
-    drinksServed += 1;
-    if (grade === "perfect") {
-      perfectPours += 1;
-      likesEarned += 1;
-    }
-    bestDishGold = Math.max(bestDishGold, baseGold + tipGold);
-
-    const cIdx = customers.findIndex((c) => c.id === customerId);
-    if (cIdx >= 0 && customers[cIdx]!.state === "waiting_drink") {
-      customers[cIdx] = {
-        ...customers[cIdx]!,
-        state: "ordering",
-        stateTimerSec: 0,
-        wantsDrink: null,
-        drinkServedGrade: grade,
-        satisfaction: grade === "perfect" ? 1 : grade === "good" ? 0.82 : 0.48,
-      };
-    }
-    events.push({
-      type: "drink_poured",
-      tick: nextTick,
-      customerId,
-      drink,
-      grade,
-      gold: baseGold + tipGold,
-    });
-    events.push({
-      type: "sfx_cue",
-      tick: nextTick,
-      key: grade === "perfect" ? "sfx_pour_perfect" : grade === "good" ? "sfx_coin_tip" : "sfx_pour_bad",
-      gain: 0.9,
-    });
-  };
-
-  const completeDishServe = (custIdx: number, servedItem: TrayItem): void => {
-    const cust = customers[custIdx]!;
-    const patienceRatio = clamp(1 - cust.stateTimerSec / Math.max(1, cust.maxWaitSec), 0, 1);
-    const drinkBonus = cust.drinkServedGrade === "perfect" ? 0.25 : cust.drinkServedGrade === "good" ? 0.1 : 0;
-    const combo = computeServiceCombo({ dishesServed, perfectPours, customersWalkedOut });
-    const tipGold = Math.max(
-      1,
-      Math.round(servedItem.priceGold * (0.12 + patienceRatio * 0.28 + drinkBonus) * combo.multiplier),
-    );
-    const liked = patienceRatio >= 0.35 || cust.drinkServedGrade === "perfect";
-    revenueGold += servedItem.priceGold;
-    tipsGold += tipGold;
-    dishesServed += 1;
-    if (specialEvent && cust.isPartyGuest && servedItem.recipeOrDrinkId === specialEvent.featuredRecipeId) {
-      likesEarned += specialEvent.bonusLikesOnFeatured;
-    }
-    bestDishGold = Math.max(bestDishGold, servedItem.priceGold + tipGold);
-
-    customers[custIdx] = {
-      ...cust,
-      state: "eating",
-      stateTimerSec: 0,
-      likesRollReady: liked,
-      satisfaction: quantize(clamp(0.45 + patienceRatio * 0.55, 0, 1)),
-    };
-
-    meta = {
-      ...meta,
-      recipes: recordRecipeServed(meta.recipes, servedItem.recipeOrDrinkId),
-      reputation: {
-        ...meta.reputation,
-        highestDishTaste: Math.max(meta.reputation.highestDishTaste, servedItem.taste),
-      },
-    };
-
-    events.push({
-      type: "dish_served",
-      tick: nextTick,
-      customerId: cust.id,
-      recipeId: servedItem.recipeOrDrinkId,
-      gold: servedItem.priceGold,
-      tipGold,
-      liked,
-    });
-    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dish_serve", gain: 0.85 });
-    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_coin_tip", gain: 0.78 });
-  };
 
   // 1. Active Green Tea pour / Wasabi grind minigame
   if (activeQte !== null) {
@@ -1134,7 +1289,21 @@ export function stepSushiService(
         settleElapsedSec += dt;
         if (settleElapsedSec >= activeQte.preCheckDelaySec) {
           const grade = gradeDrinkPour(fillRatio);
-          completeDrinkPour(activeQte.customerId, activeQte.drink, grade);
+          SCRATCH_SERVICE_TALLY.revenueGold = revenueGold;
+          SCRATCH_SERVICE_TALLY.tipsGold = tipsGold;
+          SCRATCH_SERVICE_TALLY.dishesServed = dishesServed;
+          SCRATCH_SERVICE_TALLY.drinksServed = drinksServed;
+          SCRATCH_SERVICE_TALLY.perfectPours = perfectPours;
+          SCRATCH_SERVICE_TALLY.customersWalkedOut = customersWalkedOut;
+          SCRATCH_SERVICE_TALLY.likesEarned = likesEarned;
+          SCRATCH_SERVICE_TALLY.bestDishGold = bestDishGold;
+          SCRATCH_SERVICE_TALLY.meta = meta;
+          applyDrinkPourCompletion(SCRATCH_SERVICE_TALLY, customers, activeQte.customerId, activeQte.drink, grade, nextTick, events);
+          revenueGold = SCRATCH_SERVICE_TALLY.revenueGold;
+          tipsGold = SCRATCH_SERVICE_TALLY.tipsGold;
+          drinksServed = SCRATCH_SERVICE_TALLY.drinksServed;
+          perfectPours = SCRATCH_SERVICE_TALLY.perfectPours;
+          bestDishGold = SCRATCH_SERVICE_TALLY.bestDishGold;
           activeQte = null;
         } else {
           activeQte = {
@@ -1296,7 +1465,14 @@ export function stepSushiService(
         if (c.state !== "waiting_food" || !c.orderedRecipeId) continue;
         const dist = Math.abs(serverX - c.x);
         if (dist > bestServeDist) continue;
-        const tIdx = tray.findIndex((t) => t.kind === "dish" && t.recipeOrDrinkId === c.orderedRecipeId);
+        let tIdx = -1;
+        for (let ti = 0; ti < tray.length; ti++) {
+          const t = tray[ti]!;
+          if (t.kind === "dish" && t.recipeOrDrinkId === c.orderedRecipeId) {
+            tIdx = ti;
+            break;
+          }
+        }
         if (tIdx >= 0) {
           bestServeDist = dist;
           bestServeCust = i;
@@ -1306,7 +1482,22 @@ export function stepSushiService(
 
       if (bestServeCust >= 0 && bestServeTray >= 0) {
         const servedItem = tray.splice(bestServeTray, 1)[0]!;
-        completeDishServe(bestServeCust, servedItem);
+        SCRATCH_SERVICE_TALLY.revenueGold = revenueGold;
+        SCRATCH_SERVICE_TALLY.tipsGold = tipsGold;
+        SCRATCH_SERVICE_TALLY.dishesServed = dishesServed;
+        SCRATCH_SERVICE_TALLY.drinksServed = drinksServed;
+        SCRATCH_SERVICE_TALLY.perfectPours = perfectPours;
+        SCRATCH_SERVICE_TALLY.customersWalkedOut = customersWalkedOut;
+        SCRATCH_SERVICE_TALLY.likesEarned = likesEarned;
+        SCRATCH_SERVICE_TALLY.bestDishGold = bestDishGold;
+        SCRATCH_SERVICE_TALLY.meta = meta;
+        applyDishServeCompletion(SCRATCH_SERVICE_TALLY, customers, bestServeCust, servedItem, specialEvent, nextTick, events);
+        revenueGold = SCRATCH_SERVICE_TALLY.revenueGold;
+        tipsGold = SCRATCH_SERVICE_TALLY.tipsGold;
+        dishesServed = SCRATCH_SERVICE_TALLY.dishesServed;
+        likesEarned = SCRATCH_SERVICE_TALLY.likesEarned;
+        bestDishGold = SCRATCH_SERVICE_TALLY.bestDishGold;
+        meta = SCRATCH_SERVICE_TALLY.meta;
         consumedInteract = true;
       }
 
@@ -1380,9 +1571,18 @@ export function stepSushiService(
         passPlates.length > 0 &&
         tray.length < sushi.server.maxTraySlots
       ) {
-        let pickIdx = passPlates.findIndex((p) =>
-          customers.some((c) => c.id === p.targetCustomerId && c.state === "waiting_food"),
-        );
+        let pickIdx = -1;
+        for (let pIdx = 0; pIdx < passPlates.length; pIdx++) {
+          const p = passPlates[pIdx]!;
+          for (let ci = 0; ci < customers.length; ci++) {
+            const c = customers[ci]!;
+            if (c.id === p.targetCustomerId && c.state === "waiting_food") {
+              pickIdx = pIdx;
+              break;
+            }
+          }
+          if (pickIdx >= 0) break;
+        }
         if (pickIdx < 0) pickIdx = 0;
         const plate = passPlates.splice(pickIdx, 1)[0]!;
         tray.push({
@@ -1426,12 +1626,14 @@ export function stepSushiService(
         const seat = seats[dirtyIdx]!;
         const nextProgress = seat.cleanProgressSec + dt + (input.interactPressed ? S.cleanTapBonusSec : 0);
         if (nextProgress >= S.cleanDurationSec) {
+          if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
           seats[dirtyIdx] = { ...seat, hasTrash: false, cleanProgressSec: 0 };
           tablesCleaned += 1;
           tipsGold += S.cleanTipGold;
           events.push({ type: "table_cleaned", tick: nextTick, seatIndex: seat.seatIndex, tipGold: S.cleanTipGold });
           events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_table_clean", gain: 0.85 });
         } else {
+          if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
           seats[dirtyIdx] = { ...seat, cleanProgressSec: quantize(nextProgress) };
           cleaningSeatIndex = seat.seatIndex;
         }
@@ -1453,39 +1655,54 @@ export function stepSushiService(
   }
 
   // 4. Chef Kuro + Kitchen helper cooking queue & wasabi empty-block plating gate
-  const cookSpeedMult = kitchenStaff.length > 0 ? computeKitchenCookSpeedMultiplier(meta.staff) : 1;
-  const coveredByTray = new Map<string, number>();
-  for (let i = 0; i < tray.length; i++) {
-    const item = tray[i]!;
-    if (item.kind === "dish") {
-      coveredByTray.set(item.recipeOrDrinkId, (coveredByTray.get(item.recipeOrDrinkId) ?? 0) + 1);
+  let hasEmptyCookSlot = false;
+  let hasActiveCookSlot = false;
+  for (let sIdx = 0; sIdx < cookingSlots.length; sIdx++) {
+    if (cookingSlots[sIdx]!.recipeId === null) {
+      hasEmptyCookSlot = true;
+    } else {
+      hasActiveCookSlot = true;
     }
   }
-  for (let i = 0; i < hallStaff.length; i++) {
-    const carried = hallStaff[i]!.carrying;
-    if (carried && carried.kind === "dish") {
-      coveredByTray.set(carried.recipeOrDrinkId, (coveredByTray.get(carried.recipeOrDrinkId) ?? 0) + 1);
+  const cookSpeedMult = hasActiveCookSlot && kitchenStaff.length > 0 ? computeKitchenCookSpeedMultiplier(meta.staff) : 1;
+  const assignedCustomerIds = SCRATCH_ASSIGNED_CUST_IDS;
+  assignedCustomerIds.clear();
+  if (hasEmptyCookSlot) {
+    for (let i = 0; i < cookingSlots.length; i++) {
+      const cid = cookingSlots[i]!.targetCustomerId;
+      if (cid !== null) assignedCustomerIds.add(cid);
     }
-  }
-  const assignedCustomerIds = new Set<number>();
-  for (let i = 0; i < cookingSlots.length; i++) {
-    const cid = cookingSlots[i]!.targetCustomerId;
-    if (cid !== null) assignedCustomerIds.add(cid);
-  }
-  for (let i = 0; i < passPlates.length; i++) {
-    assignedCustomerIds.add(passPlates[i]!.targetCustomerId);
-  }
-  // Reserve carried tray dishes against the longest-waiting uncovered matching guests
-  const waitingOrdered = customers
-    .filter((c) => c.state === "waiting_food" && c.orderedRecipeId !== null && !assignedCustomerIds.has(c.id))
-    .sort((a, b) => b.stateTimerSec - a.stateTimerSec || a.id - b.id);
-  for (let i = 0; i < waitingOrdered.length; i++) {
-    const c = waitingOrdered[i]!;
-    const rid = c.orderedRecipeId!;
-    const avail = coveredByTray.get(rid) ?? 0;
-    if (avail > 0) {
-      coveredByTray.set(rid, avail - 1);
-      assignedCustomerIds.add(c.id);
+    for (let i = 0; i < passPlates.length; i++) {
+      assignedCustomerIds.add(passPlates[i]!.targetCustomerId);
+    }
+    const coveredByTray = SCRATCH_COVERED_BY_TRAY;
+    coveredByTray.clear();
+    for (let i = 0; i < tray.length; i++) {
+      const item = tray[i]!;
+      if (item.kind === "dish") {
+        coveredByTray.set(item.recipeOrDrinkId, (coveredByTray.get(item.recipeOrDrinkId) ?? 0) + 1);
+      }
+    }
+    for (let i = 0; i < hallStaff.length; i++) {
+      const carried = hallStaff[i]!.carrying;
+      if (carried && carried.kind === "dish") {
+        coveredByTray.set(carried.recipeOrDrinkId, (coveredByTray.get(carried.recipeOrDrinkId) ?? 0) + 1);
+      }
+    }
+    // Reserve carried tray dishes against the longest-waiting uncovered matching guests
+    if (coveredByTray.size > 0) {
+      const waitingOrdered = customers
+        .filter((c) => c.state === "waiting_food" && c.orderedRecipeId !== null && !assignedCustomerIds.has(c.id))
+        .sort((a, b) => b.stateTimerSec - a.stateTimerSec || a.id - b.id);
+      for (let i = 0; i < waitingOrdered.length; i++) {
+        const c = waitingOrdered[i]!;
+        const rid = c.orderedRecipeId!;
+        const avail = coveredByTray.get(rid) ?? 0;
+        if (avail > 0) {
+          coveredByTray.set(rid, avail - 1);
+          assignedCustomerIds.add(c.id);
+        }
+      }
     }
   }
 
@@ -1507,6 +1724,7 @@ export function stepSushiService(
         const recipe = getRecipeById(chosen.orderedRecipeId);
         if (recipe) {
           assignedCustomerIds.add(chosen.id);
+          if (!cookingCloned) { cookingSlots = sushi.cookingSlots.slice(); cookingCloned = true; }
           cookingSlots[sIdx] = {
             slotIndex: sIdx,
             recipeId: recipe.id,
@@ -1526,6 +1744,7 @@ export function stepSushiService(
     if (nextProgress >= slot.durationSec && passPlates.length < S.maxPassPlates) {
       if (wasabiCharges <= 0) {
         // Strictly block plating until player refills wasabi at the grater station
+        if (!cookingCloned) { cookingSlots = sushi.cookingSlots.slice(); cookingCloned = true; }
         cookingSlots[sIdx] = { ...slot, progressSec: quantize(slot.durationSec), ready: false };
         if (prevProgress < slot.durationSec || !wasabiLowWarning) {
           wasabiLowWarning = true;
@@ -1545,7 +1764,10 @@ export function stepSushiService(
           events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_wasabi_low", gain: 0.72 });
         }
 
-        const menuMatch = menu.find((m) => m.recipeId === slot.recipeId);
+        let menuMatch: MenuSlotEntry | undefined;
+        for (let m = 0; m < menu.length; m++) {
+          if (menu[m]!.recipeId === slot.recipeId) { menuMatch = menu[m]!; break; }
+        }
         const recipe = getRecipeById(slot.recipeId);
         const lv = recipe ? getRecipeLevel(meta, recipe.id) : 1;
         const priceGold = menuMatch && menuMatch.unitPriceGold > 0 ? menuMatch.unitPriceGold : recipe ? getRecipePrice(recipe, lv) : 20;
@@ -1561,6 +1783,7 @@ export function stepSushiService(
         });
         events.push({ type: "dish_ready", tick: nextTick, slotIndex: sIdx, recipeId: slot.recipeId, plateId });
         events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_dish_ready", gain: 0.8 });
+        if (!cookingCloned) { cookingSlots = sushi.cookingSlots.slice(); cookingCloned = true; }
         cookingSlots[sIdx] = {
           slotIndex: sIdx,
           recipeId: null,
@@ -1572,59 +1795,49 @@ export function stepSushiService(
         };
       }
     } else {
+      if (!cookingCloned) { cookingSlots = sushi.cookingSlots.slice(); cookingCloned = true; }
       cookingSlots[sIdx] = { ...slot, progressSec: quantize(nextProgress), ready: false };
     }
   }
 
   // Reflect active kitchen helper status
   if (kitchenStaff.length > 0) {
-    const activelyCooking = cookingSlots.some((slot) => slot.recipeId !== null && slot.progressSec < slot.durationSec);
+    let activelyCooking = false;
+    for (let sIdx = 0; sIdx < cookingSlots.length; sIdx++) {
+      const slot = cookingSlots[sIdx]!;
+      if (slot.recipeId !== null && slot.progressSec < slot.durationSec) {
+        activelyCooking = true;
+        break;
+      }
+    }
+    const nextTask = activelyCooking ? "cook" : "idle";
     for (let k = 0; k < kitchenStaff.length; k++) {
-      kitchenStaff[k] = {
-        ...kitchenStaff[k]!,
-        task: activelyCooking ? "cook" : "idle",
-        taskTimerSec: activelyCooking ? quantize(kitchenStaff[k]!.taskTimerSec + dt) : 0,
-      };
+      const km = kitchenStaff[k]!;
+      const nextTimer = activelyCooking ? quantize(km.taskTimerSec + dt) : 0;
+      if (km.task !== nextTask || km.taskTimerSec !== nextTimer) {
+        if (!kitchenCloned) { kitchenStaff = sushi.kitchenStaff.slice(); kitchenCloned = true; }
+        kitchenStaff[k] = {
+          ...km,
+          task: nextTask,
+          taskTimerSec: nextTimer,
+        };
+      }
     }
   }
 
   // 4b. Autonomous Hall Server AI (serve plated dishes, auto-pour tea, bus dirty tables)
   if (hallStaff.length > 0) {
-    const moveToward = (curX: number, targetX: number, speed: number): { x: number; arrived: boolean } => {
-      const clampedTarget = clamp(targetX, S.minServerX, S.maxServerX);
-      const diff = clampedTarget - curX;
-      const stepDist = speed * dt;
-      if (Math.abs(diff) <= Math.max(stepDist, 0.32)) {
-        return { x: quantize(clampedTarget), arrived: true };
-      }
-      return { x: quantize(curX + Math.sign(diff) * stepDist), arrived: false };
-    };
-
-    const claimedPlateIds = new Set<number>();
-    const claimedDrinkCustIds = new Set<number>();
-    const claimedFoodCustIds = new Set<number>();
-    const claimedDirtySeats = new Set<number>();
+    const claimedPlateIds = SCRATCH_CLAIMED_PLATE_IDS;
+    const claimedDrinkCustIds = SCRATCH_CLAIMED_DRINK_CUST_IDS;
+    const claimedFoodCustIds = SCRATCH_CLAIMED_FOOD_CUST_IDS;
+    const claimedDirtySeats = SCRATCH_CLAIMED_DIRTY_SEATS;
+    claimedPlateIds.clear();
+    claimedDrinkCustIds.clear();
+    claimedFoodCustIds.clear();
+    claimedDirtySeats.clear();
     if (activeQte?.kind === "pour_drink") {
       claimedDrinkCustIds.add(activeQte.customerId);
     }
-    const findUnclaimedFoodCustomer = (
-      preferredId: number | null,
-      recipeId: string,
-    ): ServiceCustomer | undefined => {
-      if (preferredId !== null) {
-        const exact = customers.find(
-          (c) =>
-            c.id === preferredId &&
-            c.state === "waiting_food" &&
-            c.orderedRecipeId === recipeId &&
-            !claimedFoodCustIds.has(c.id),
-        );
-        if (exact) return exact;
-      }
-      return customers.find(
-        (c) => c.state === "waiting_food" && c.orderedRecipeId === recipeId && !claimedFoodCustIds.has(c.id),
-      );
-    };
     for (let i = 0; i < hallStaff.length; i++) {
       const m = hallStaff[i]!;
       if (m.taskTargetId === null) continue;
@@ -1636,17 +1849,20 @@ export function stepSushiService(
         claimedDirtySeats.add(m.taskTargetId);
       }
     }
-    const preReservedCustByStaff = new Map<number, number>();
+    const preReservedCustByStaff = SCRATCH_PRE_RESERVED_CUST;
+    preReservedCustByStaff.clear();
     for (let i = 0; i < hallStaff.length; i++) {
       const m = hallStaff[i]!;
       if (m.task === "deliver" && m.carrying === null && m.taskTargetId !== null) {
         claimedPlateIds.add(m.taskTargetId);
-        const plate = passPlates.find((p) => p.id === m.taskTargetId);
-        if (plate) {
-          const reserved = findUnclaimedFoodCustomer(plate.targetCustomerId, plate.recipeId);
-          if (reserved) {
-            claimedFoodCustIds.add(reserved.id);
-            preReservedCustByStaff.set(i, reserved.id);
+        const plateIdx = findPlateIndexById(passPlates, m.taskTargetId);
+        if (plateIdx >= 0) {
+          const plate = passPlates[plateIdx]!;
+          const resIdx = findUnclaimedFoodCustomerIdx(customers, claimedFoodCustIds, plate.targetCustomerId, plate.recipeId);
+          if (resIdx >= 0) {
+            const reservedId = customers[resIdx]!.id;
+            claimedFoodCustIds.add(reservedId);
+            preReservedCustByStaff.set(i, reservedId);
           }
         }
       }
@@ -1662,13 +1878,9 @@ export function stepSushiService(
       // Acquire next highest-priority unclaimed task when idle
       if (member.task === "idle") {
         if (member.carrying && member.carrying.kind === "dish") {
-          const match = customers.find(
-            (c) =>
-              c.state === "waiting_food" &&
-              c.orderedRecipeId === member.carrying!.recipeOrDrinkId &&
-              !claimedFoodCustIds.has(c.id),
-          );
-          if (match) {
+          const matchIdx = findUnclaimedFoodCustomerIdx(customers, claimedFoodCustIds, null, member.carrying.recipeOrDrinkId);
+          if (matchIdx >= 0) {
+            const match = customers[matchIdx]!;
             member.task = "deliver";
             member.taskTargetId = match.id;
             member.taskTimerSec = 0;
@@ -1685,10 +1897,10 @@ export function stepSushiService(
           for (let pIdx = 0; pIdx < passPlates.length; pIdx++) {
             const p = passPlates[pIdx]!;
             if (claimedPlateIds.has(p.id)) continue;
-            const target = findUnclaimedFoodCustomer(p.targetCustomerId, p.recipeId);
-            if (target) {
+            const targetIdx = findUnclaimedFoodCustomerIdx(customers, claimedFoodCustIds, p.targetCustomerId, p.recipeId);
+            if (targetIdx >= 0) {
               chosenPlate = p;
-              chosenCust = target;
+              chosenCust = customers[targetIdx]!;
               break;
             }
           }
@@ -1742,30 +1954,39 @@ export function stepSushiService(
 
       if (member.task === "deliver") {
         if (member.carrying === null) {
-          const pIdx = passPlates.findIndex((p) => p.id === member.taskTargetId);
+          const pIdx = findPlateIndexById(passPlates, member.taskTargetId);
           const pendingPlate = pIdx >= 0 ? passPlates[pIdx]! : undefined;
-          const stillHasWaiting =
-            pendingPlate !== undefined &&
-            customers.some((c) => c.state === "waiting_food" && c.orderedRecipeId === pendingPlate.recipeId);
+          let stillHasWaiting = false;
+          if (pendingPlate !== undefined) {
+            for (let cIdx = 0; cIdx < customers.length; cIdx++) {
+              const c = customers[cIdx]!;
+              if (c.state === "waiting_food" && c.orderedRecipeId === pendingPlate.recipeId) {
+                stillHasWaiting = true;
+                break;
+              }
+            }
+          }
           if (pIdx < 0 || !stillHasWaiting) {
             member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0 };
           } else {
-            const moved = moveToward(member.x, sushi.kitchenPassX, stats.moveSpeed);
+            const moved = moveHallStaffToward(member.x, sushi.kitchenPassX, stats.moveSpeed, dt);
             member.x = moved.x;
             if (moved.arrived) {
               const ownReserved = preReservedCustByStaff.get(i);
               if (ownReserved !== undefined) claimedFoodCustIds.delete(ownReserved);
               const plate = passPlates.splice(pIdx, 1)[0]!;
-              const destCust =
-                findUnclaimedFoodCustomer(plate.targetCustomerId, plate.recipeId) ??
-                customers.find(
-                  (c) =>
-                    c.id === plate.targetCustomerId &&
-                    c.state === "waiting_food" &&
-                    c.orderedRecipeId === plate.recipeId,
-                ) ??
-                customers.find((c) => c.state === "waiting_food" && c.orderedRecipeId === plate.recipeId);
-              if (destCust) {
+              let destIdx = findUnclaimedFoodCustomerIdx(customers, claimedFoodCustIds, plate.targetCustomerId, plate.recipeId);
+              if (destIdx < 0) {
+                for (let cIdx = 0; cIdx < customers.length; cIdx++) {
+                  const c = customers[cIdx]!;
+                  if (c.state === "waiting_food" && c.orderedRecipeId === plate.recipeId) {
+                    if (c.id === plate.targetCustomerId) { destIdx = cIdx; break; }
+                    if (destIdx < 0) destIdx = cIdx;
+                  }
+                }
+              }
+              if (destIdx >= 0) {
+                const destCust = customers[destIdx]!;
                 member.carrying = {
                   kind: "dish",
                   recipeOrDrinkId: plate.recipeId,
@@ -1783,21 +2004,26 @@ export function stepSushiService(
             }
           }
         } else {
-          let cIdx = customers.findIndex(
-            (c) =>
-              c.id === member.taskTargetId &&
-              c.state === "waiting_food" &&
-              c.orderedRecipeId === member.carrying!.recipeOrDrinkId,
-          );
+          const carryId = member.carrying.recipeOrDrinkId;
+          let cIdx = -1;
+          for (let j = 0; j < customers.length; j++) {
+            const c = customers[j]!;
+            if (c.id === member.taskTargetId && c.state === "waiting_food" && c.orderedRecipeId === carryId) {
+              cIdx = j;
+              break;
+            }
+          }
           if (cIdx < 0) {
-            const reassigned = findUnclaimedFoodCustomer(null, member.carrying.recipeOrDrinkId);
-            cIdx = reassigned
-              ? customers.findIndex((c) => c.id === reassigned.id)
-              : customers.findIndex(
-                  (c) =>
-                    c.state === "waiting_food" &&
-                    c.orderedRecipeId === member.carrying!.recipeOrDrinkId,
-                );
+            cIdx = findUnclaimedFoodCustomerIdx(customers, claimedFoodCustIds, null, carryId);
+            if (cIdx < 0) {
+              for (let j = 0; j < customers.length; j++) {
+                const c = customers[j]!;
+                if (c.state === "waiting_food" && c.orderedRecipeId === carryId) {
+                  cIdx = j;
+                  break;
+                }
+              }
+            }
             if (cIdx >= 0) {
               member.taskTargetId = customers[cIdx]!.id;
               claimedFoodCustIds.add(member.taskTargetId);
@@ -1809,10 +2035,25 @@ export function stepSushiService(
             member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0, carrying: null };
           } else {
             const cust = customers[cIdx]!;
-            const moved = moveToward(member.x, cust.x, stats.moveSpeed);
+            const moved = moveHallStaffToward(member.x, cust.x, stats.moveSpeed, dt);
             member.x = moved.x;
             if (moved.arrived) {
-              completeDishServe(cIdx, member.carrying);
+              SCRATCH_SERVICE_TALLY.revenueGold = revenueGold;
+              SCRATCH_SERVICE_TALLY.tipsGold = tipsGold;
+              SCRATCH_SERVICE_TALLY.dishesServed = dishesServed;
+              SCRATCH_SERVICE_TALLY.drinksServed = drinksServed;
+              SCRATCH_SERVICE_TALLY.perfectPours = perfectPours;
+              SCRATCH_SERVICE_TALLY.customersWalkedOut = customersWalkedOut;
+              SCRATCH_SERVICE_TALLY.likesEarned = likesEarned;
+              SCRATCH_SERVICE_TALLY.bestDishGold = bestDishGold;
+              SCRATCH_SERVICE_TALLY.meta = meta;
+              applyDishServeCompletion(SCRATCH_SERVICE_TALLY, customers, cIdx, member.carrying, specialEvent, nextTick, events);
+              revenueGold = SCRATCH_SERVICE_TALLY.revenueGold;
+              tipsGold = SCRATCH_SERVICE_TALLY.tipsGold;
+              dishesServed = SCRATCH_SERVICE_TALLY.dishesServed;
+              likesEarned = SCRATCH_SERVICE_TALLY.likesEarned;
+              bestDishGold = SCRATCH_SERVICE_TALLY.bestDishGold;
+              meta = SCRATCH_SERVICE_TALLY.meta;
               member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0, carrying: null };
             }
           }
@@ -1820,18 +2061,47 @@ export function stepSushiService(
       } else if (member.task === "pour_drink") {
         const playerPouringSame =
           activeQte?.kind === "pour_drink" && activeQte.customerId === member.taskTargetId;
-        const cust = playerPouringSame
-          ? undefined
-          : customers.find((c) => c.id === member.taskTargetId && c.state === "waiting_drink" && c.wantsDrink !== null);
+        let cust: ServiceCustomer | undefined;
+        if (!playerPouringSame) {
+          for (let j = 0; j < customers.length; j++) {
+            const c = customers[j]!;
+            if (c.id === member.taskTargetId && c.state === "waiting_drink" && c.wantsDrink !== null) {
+              cust = c;
+              break;
+            }
+          }
+        }
         if (!cust || !cust.wantsDrink) {
           member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0 };
         } else {
-          const moved = moveToward(member.x, cust.x, stats.moveSpeed);
+          const moved = moveHallStaffToward(member.x, cust.x, stats.moveSpeed, dt);
           member.x = moved.x;
           if (moved.arrived) {
             const nextT = member.taskTimerSec + dt;
             if (nextT >= stats.pourDurationSec) {
-              completeDrinkPour(cust.id, cust.wantsDrink, stats.poursPerfectTea ? "perfect" : "good");
+              SCRATCH_SERVICE_TALLY.revenueGold = revenueGold;
+              SCRATCH_SERVICE_TALLY.tipsGold = tipsGold;
+              SCRATCH_SERVICE_TALLY.dishesServed = dishesServed;
+              SCRATCH_SERVICE_TALLY.drinksServed = drinksServed;
+              SCRATCH_SERVICE_TALLY.perfectPours = perfectPours;
+              SCRATCH_SERVICE_TALLY.customersWalkedOut = customersWalkedOut;
+              SCRATCH_SERVICE_TALLY.likesEarned = likesEarned;
+              SCRATCH_SERVICE_TALLY.bestDishGold = bestDishGold;
+              SCRATCH_SERVICE_TALLY.meta = meta;
+              applyDrinkPourCompletion(
+                SCRATCH_SERVICE_TALLY,
+                customers,
+                cust.id,
+                cust.wantsDrink,
+                stats.poursPerfectTea ? "perfect" : "good",
+                nextTick,
+                events,
+              );
+              revenueGold = SCRATCH_SERVICE_TALLY.revenueGold;
+              tipsGold = SCRATCH_SERVICE_TALLY.tipsGold;
+              drinksServed = SCRATCH_SERVICE_TALLY.drinksServed;
+              perfectPours = SCRATCH_SERVICE_TALLY.perfectPours;
+              bestDishGold = SCRATCH_SERVICE_TALLY.bestDishGold;
               member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0 };
             } else {
               member.taskTimerSec = quantize(nextT);
@@ -1844,11 +2114,12 @@ export function stepSushiService(
         if (!seat || !seat.hasTrash) {
           member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0 };
         } else {
-          const moved = moveToward(member.x, seat.x, stats.moveSpeed);
+          const moved = moveHallStaffToward(member.x, seat.x, stats.moveSpeed, dt);
           member.x = moved.x;
           if (moved.arrived) {
             const nextProgress = seat.cleanProgressSec + dt * stats.actionSpeed;
             if (nextProgress >= S.cleanDurationSec) {
+              if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
               seats[seatIdx] = { ...seat, hasTrash: false, cleanProgressSec: 0 };
               tablesCleaned += 1;
               tipsGold += S.cleanTipGold;
@@ -1856,6 +2127,7 @@ export function stepSushiService(
               events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_table_clean", gain: 0.72 });
               member = { ...member, task: "idle", taskTargetId: null, taskTimerSec: 0 };
             } else {
+              if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
               seats[seatIdx] = { ...seat, cleanProgressSec: quantize(nextProgress) };
               member.taskTimerSec = quantize(nextProgress);
             }
@@ -1871,7 +2143,12 @@ export function stepSushiService(
   if (remainingTicks > 0 && hasAvailableMenuStock(menu)) {
     spawnCooldownSec -= dt;
     if (spawnCooldownSec <= 0) {
-      const freeSeats = seats.filter((s) => !s.locked && s.occupantId === null && !s.hasTrash);
+      const freeSeats = SCRATCH_FREE_SEATS;
+      freeSeats.length = 0;
+      for (let sIdx = 0; sIdx < seats.length; sIdx++) {
+        const s = seats[sIdx]!;
+        if (!s.locked && s.occupantId === null && !s.hasTrash) freeSeats.push(s);
+      }
       if (freeSeats.length > 0) {
         const seatPick = freeSeats[rng.nextInt(0, freeSeats.length - 1)]!;
         const customerId = nextEntityId++;
@@ -1883,6 +2160,7 @@ export function stepSushiService(
               : rng.nextFloat() < S.drinkRequestChance
                 ? "green_tea"
                 : null;
+        if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
         seats[seatPick.seatIndex] = { ...seatPick, occupantId: customerId };
         customers.push({
           id: customerId,
@@ -1928,7 +2206,7 @@ export function stepSushiService(
       if (Math.abs(nextX - targetX) <= 0.01) {
         customers[i] = { ...c, x: quantize(targetX), state: "seated_preorder", stateTimerSec: 0 };
       } else {
-        customers[i] = { ...c, x: quantize(nextX) };
+        customers[i] = cloneCustomerWithX(c, quantize(nextX));
       }
     } else if (c.state === "seated_preorder") {
       const nextT = c.stateTimerSec + dt;
@@ -1940,40 +2218,53 @@ export function stepSushiService(
           customers[i] = { ...c, state: "ordering", stateTimerSec: 0 };
         }
       } else {
-        customers[i] = { ...c, stateTimerSec: quantize(nextT) };
+        customers[i] = cloneCustomerWithTimer(c, quantize(nextT));
       }
     } else if (c.state === "waiting_drink") {
       const beingServed = activeQte?.kind === "pour_drink" && activeQte.customerId === c.id;
       const nextT = c.stateTimerSec + dt * (beingServed ? 0.2 : 1);
       if (nextT >= c.maxWaitSec) {
         if (beingServed) activeQte = null;
-        if (seat && seat.occupantId === c.id) seats[c.seatIndex] = { ...seat, occupantId: null };
+        if (seat && seat.occupantId === c.id) {
+          if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
+          seats[c.seatIndex] = { ...seat, occupantId: null };
+        }
         customersWalkedOut += 1;
         customers[i] = { ...c, state: "leaving_angry", stateTimerSec: 0, satisfaction: 0 };
         events.push({ type: "customer_left", tick: nextTick, customerId: c.id, satisfied: false, leftTrash: false });
         events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_customer_angry", gain: 0.85 });
       } else {
-        customers[i] = { ...c, stateTimerSec: quantize(nextT) };
+        customers[i] = cloneCustomerWithTimer(c, quantize(nextT));
       }
     } else if (c.state === "ordering") {
       const nextT = c.stateTimerSec + dt;
       if (nextT >= S.orderingDurationSec) {
-        const stockedIndices: number[] = [];
+        const stockedIndices = SCRATCH_STOCKED_INDICES;
+        stockedIndices.length = 0;
         for (let m = 0; m < menu.length; m++) {
           if (menu[m]!.recipeId !== null && menu[m]!.stockedServings > 0) stockedIndices.push(m);
         }
         if (stockedIndices.length === 0) {
-          if (seat && seat.occupantId === c.id) seats[c.seatIndex] = { ...seat, occupantId: null };
+          if (seat && seat.occupantId === c.id) {
+            if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
+            seats[c.seatIndex] = { ...seat, occupantId: null };
+          }
           const angry = remainingTicks > 0;
           if (angry) customersWalkedOut += 1;
           customers[i] = { ...c, state: angry ? "leaving_angry" : "leaving_happy", stateTimerSec: 0 };
           events.push({ type: "customer_left", tick: nextTick, customerId: c.id, satisfied: !angry, leftTrash: false });
           if (angry) events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_customer_angry", gain: 0.72 });
         } else {
-          const featuredSlotIdx =
-            specialEvent && c.isPartyGuest
-              ? stockedIndices.find((idx) => menu[idx]!.recipeId === specialEvent.featuredRecipeId)
-              : undefined;
+          let featuredSlotIdx: number | undefined;
+          if (specialEvent && c.isPartyGuest) {
+            for (let k = 0; k < stockedIndices.length; k++) {
+              const idx = stockedIndices[k]!;
+              if (menu[idx]!.recipeId === specialEvent.featuredRecipeId) {
+                featuredSlotIdx = idx;
+                break;
+              }
+            }
+          }
           const pickedIdx =
             featuredSlotIdx !== undefined && stockedIndices.length > 1 && rng.nextFloat() < specialEvent!.featuredOrderBias
               ? featuredSlotIdx
@@ -1995,6 +2286,7 @@ export function stepSushiService(
             }
           }
 
+          if (!menuCloned) { menu = sushi.menu.slice(); menuCloned = true; }
           menu[pickedIdx] = {
             ...picked,
             stockedServings: remainingServings,
@@ -2018,14 +2310,18 @@ export function stepSushiService(
           events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_order_chime", gain: 0.7 });
         }
       } else {
-        customers[i] = { ...c, stateTimerSec: quantize(nextT) };
+        customers[i] = cloneCustomerWithTimer(c, quantize(nextT));
       }
     } else if (c.state === "waiting_food") {
       const nextT = c.stateTimerSec + dt;
       if (nextT >= c.maxWaitSec) {
-        if (seat && seat.occupantId === c.id) seats[c.seatIndex] = { ...seat, occupantId: null };
+        if (seat && seat.occupantId === c.id) {
+          if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
+          seats[c.seatIndex] = { ...seat, occupantId: null };
+        }
         for (let k = 0; k < cookingSlots.length; k++) {
           if (cookingSlots[k]!.targetCustomerId === c.id) {
+            if (!cookingCloned) { cookingSlots = sushi.cookingSlots.slice(); cookingCloned = true; }
             cookingSlots[k] = {
               slotIndex: k,
               recipeId: null,
@@ -2042,7 +2338,7 @@ export function stepSushiService(
         events.push({ type: "customer_left", tick: nextTick, customerId: c.id, satisfied: false, leftTrash: false });
         events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_customer_angry", gain: 0.85 });
       } else {
-        customers[i] = { ...c, stateTimerSec: quantize(nextT) };
+        customers[i] = cloneCustomerWithTimer(c, quantize(nextT));
       }
     } else if (c.state === "eating") {
       const nextT = c.stateTimerSec + dt;
@@ -2050,19 +2346,20 @@ export function stepSushiService(
         customersSatisfied += 1;
         if (c.likesRollReady) likesEarned += 1;
         if (seat && seat.occupantId === c.id) {
+          if (!seatsCloned) { seats = sushi.seats.slice(); seatsCloned = true; }
           seats[c.seatIndex] = { ...seat, occupantId: null, hasTrash: true, cleanProgressSec: 0 };
         }
         customers[i] = { ...c, state: "leaving_happy", stateTimerSec: 0 };
         events.push({ type: "customer_left", tick: nextTick, customerId: c.id, satisfied: true, leftTrash: true });
       } else {
-        customers[i] = { ...c, stateTimerSec: quantize(nextT) };
+        customers[i] = cloneCustomerWithTimer(c, quantize(nextT));
       }
     } else {
       const nextX = c.x + S.customerWalkSpeed * 1.12 * dt;
       if (nextX >= S.entranceX + 0.8) {
         customers.splice(i, 1);
       } else {
-        customers[i] = { ...c, x: quantize(nextX) };
+        customers[i] = cloneCustomerWithX(c, quantize(nextX));
       }
     }
   }
@@ -2111,7 +2408,14 @@ export function stepSushiService(
     bestDishGold,
   };
 
-  const hasActivePatrons = customers.some((c) => c.state !== "leaving_happy" && c.state !== "leaving_angry");
+  let hasActivePatrons = false;
+  for (let i = 0; i < customers.length; i++) {
+    const st = customers[i]!.state;
+    if (st !== "leaving_happy" && st !== "leaving_angry") {
+      hasActivePatrons = true;
+      break;
+    }
+  }
   if (remainingTicks <= 0 && (!hasActivePatrons || elapsedTicks >= sushi.totalTicks + S.closingGraceTicks)) {
     return closeSushiService(state, nextSushi, meta, rng.getState(), nextTick, events);
   }

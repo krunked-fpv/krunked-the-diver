@@ -387,19 +387,27 @@ export function pointHitsObstacle(
   return false;
 }
 
+export function getObstacleBuckets(
+  obstacles: readonly ReefObstacle[],
+): readonly (readonly ReefObstacle[])[] | undefined {
+  return obstacleBucketsByArray.get(obstacles);
+}
+
 export function resolveCircleObstacles(
   body: CircleBody,
   obstacles: readonly ReefObstacle[],
   halfW: number,
   maxD: number,
+  preloadedBuckets?: readonly (readonly ReefObstacle[])[],
 ): boolean {
   let hit = false;
-  if (body.x - body.radius < -halfW) {
-    body.x = -halfW + body.radius;
+  const r = body.radius;
+  if (body.x - r < -halfW) {
+    body.x = -halfW + r;
     if (body.vx < 0) body.vx = 0;
     hit = true;
-  } else if (body.x + body.radius > halfW) {
-    body.x = halfW - body.radius;
+  } else if (body.x + r > halfW) {
+    body.x = halfW - r;
     if (body.vx > 0) body.vx = 0;
     hit = true;
   }
@@ -407,25 +415,32 @@ export function resolveCircleObstacles(
     body.y = 0.25;
     if (body.vy < 0) body.vy = 0;
     hit = true;
-  } else if (body.y + body.radius > maxD) {
-    body.y = maxD - body.radius;
+  } else if (body.y + r > maxD) {
+    body.y = maxD - r;
     if (body.vy > 0) body.vy = 0;
     hit = true;
   }
 
   let list = obstacles;
-  if (body.radius <= OBSTACLE_BUCKET_PAD) {
-    const buckets = obstacleBucketsByArray.get(obstacles);
+  if (r <= OBSTACLE_BUCKET_PAD) {
+    const buckets = preloadedBuckets ?? obstacleBucketsByArray.get(obstacles);
     if (buckets) {
-      const idx = Math.max(0, Math.min(buckets.length - 1, Math.floor(body.y / OBSTACLE_BUCKET_SIZE)));
+      let idx = Math.floor(body.y / OBSTACLE_BUCKET_SIZE);
+      if (idx < 0) idx = 0;
+      else if (idx >= buckets.length) idx = buckets.length - 1;
       list = buckets[idx]!;
     }
   }
-  const rSq = body.radius * body.radius;
+  const rSq = r * r;
   for (let i = 0; i < list.length; i++) {
     const o = list[i]!;
-    const closestX = clamp(body.x, o.x, o.x + o.width);
-    const closestY = clamp(body.y, o.y, o.y + o.height);
+    const ox2 = o.x + o.width;
+    const oy2 = o.y + o.height;
+    if (body.x + r <= o.x || body.x - r >= ox2 || body.y + r <= o.y || body.y - r >= oy2) {
+      continue;
+    }
+    const closestX = body.x < o.x ? o.x : body.x > ox2 ? ox2 : body.x;
+    const closestY = body.y < o.y ? o.y : body.y > oy2 ? oy2 : body.y;
     const dx = body.x - closestX;
     const dy = body.y - closestY;
     const distSq = dx * dx + dy * dy;
@@ -435,7 +450,7 @@ export function resolveCircleObstacles(
         const dist = Math.sqrt(distSq);
         const nx = dx / dist;
         const ny = dy / dist;
-        const push = body.radius - dist;
+        const push = r - dist;
         body.x += nx * push;
         body.y += ny * push;
         const vn = body.vx * nx + body.vy * ny;
@@ -445,14 +460,14 @@ export function resolveCircleObstacles(
         }
       } else {
         const leftPen = Math.abs(body.x - o.x);
-        const rightPen = Math.abs(o.x + o.width - body.x);
+        const rightPen = Math.abs(ox2 - body.x);
         const topPen = Math.abs(body.y - o.y);
-        const botPen = Math.abs(o.y + o.height - body.y);
+        const botPen = Math.abs(oy2 - body.y);
         const minPen = Math.min(leftPen, rightPen, topPen, botPen);
-        if (minPen === topPen) body.y = o.y - body.radius;
-        else if (minPen === botPen) body.y = o.y + o.height + body.radius;
-        else if (minPen === leftPen) body.x = o.x - body.radius;
-        else body.x = o.x + o.width + body.radius;
+        if (minPen === topPen) body.y = o.y - r;
+        else if (minPen === botPen) body.y = oy2 + r;
+        else if (minPen === leftPen) body.x = o.x - r;
+        else body.x = ox2 + r;
       }
     }
   }

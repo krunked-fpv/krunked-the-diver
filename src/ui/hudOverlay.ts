@@ -36,12 +36,12 @@ import {
   TUNING,
   WORKSHOP_CMD,
   computeKitchenCookSpeedMultiplier,
-  computeLootGoldValue,
   computeReputationRank,
   computeTotalActiveStaffWages,
   getBlueprintCount,
   getCookstaRankPerk,
   getDepthZoneById,
+  getDockFishFilletSellPrice,
   getEffectiveMenuRecipePrice,
   getEquippedHarpoonTip,
   getFirearmById,
@@ -67,7 +67,9 @@ import {
   getStaffDailyWage,
   getStaffTrainCostGold,
   getWeaponTierSpec,
+  hasRequiredMaterials,
   isHeadlampActiveAtDepth,
+  type MaterialRequirement,
 } from "../data/index.js";
 import {
   MANTIS_PULLEY,
@@ -132,6 +134,29 @@ function formatStars(count: number): string {
 
 function capitalize(word: string): string {
   return word.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function renderMaterialCostHtml(
+  requirements: readonly MaterialRequirement[] | undefined,
+  pantry: Readonly<Record<string, number>>,
+): string {
+  if (!requirements || requirements.length === 0) return "";
+  const badges = requirements
+    .map((req) => {
+      const have = Math.floor(pantry[req.itemId] ?? 0);
+      const ok = have >= req.quantity;
+      const rawLabel = getOreSalvageLabel(req.itemId) ?? capitalize(req.itemId);
+      const shortLabel = rawLabel
+        .replace(/^Limestone\s+/i, "")
+        .replace(/^Twilight\s+/i, "")
+        .replace(/^Abyssal\s+/i, "")
+        .replace(/^Basalt\s+/i, "")
+        .replace(/\s+Chunk$/i, "")
+        .replace(/\s+Vein$/i, "");
+      return `<span style="color:${ok ? "#86efac" : "#fda4af"};font-weight:700;">${escapeHtml(shortLabel)} ${have}/${req.quantity}</span>`;
+    })
+    .join(" · ");
+  return `<div class="kd-upgrade-ores" style="font-size:10px;margin-top:3px;">Ores: ${badges}</div>`;
 }
 
 function formatClock(ticks: number): string {
@@ -689,6 +714,24 @@ export class HudOverlay {
         }
         break;
       }
+      case "sell_pantry_fish": {
+        const speciesId = btn.dataset["species"];
+        const qty = Math.max(1, Math.floor(Number(btn.dataset["qty"] ?? "1")));
+        if (speciesId) {
+          this.callbacks.onCommand({
+            type: "equip_firearm",
+            weaponId: WORKSHOP_CMD.sellPantryFish(speciesId, qty),
+          });
+          const unitPrice = getDockFishFilletSellPrice(speciesId);
+          const avail = Math.floor(this.latestState?.meta.pantry[speciesId] ?? 0);
+          const sold = Math.min(avail, qty);
+          if (sold > 0 && unitPrice > 0) {
+            const name = getSpeciesById(speciesId)?.name ?? capitalize(speciesId);
+            this.pushToast(`Sold ${sold}× ${name} fillet at dock (+${sold * unitPrice}g)`, 2200);
+          }
+        }
+        break;
+      }
       case "enhance_recipe": {
         const recipeId = btn.dataset["recipe"];
         if (recipeId) {
@@ -1114,7 +1157,9 @@ export class HudOverlay {
                 const lv = state.meta.gear[track.key];
                 const cur = getGearTier(track.key, lv);
                 const next = getNextGearTier(track.key, lv);
-                const canAfford = next !== null && state.meta.gold >= next.costGold;
+                const hasOres = next !== null && hasRequiredMaterials(state.meta.pantry, next.requiredMaterials);
+                const canAfford = next !== null && state.meta.gold >= next.costGold && hasOres;
+                const oreHtml = next ? renderMaterialCostHtml(next.requiredMaterials, state.meta.pantry) : "";
                 return `
                   <div class="kd-upgrade-card">
                     <div>
@@ -1124,9 +1169,10 @@ export class HudOverlay {
                       </div>
                       <div class="kd-upgrade-stat">${escapeHtml(cur.summary)}</div>
                       <div class="kd-upgrade-next">${next ? `Next: ${escapeHtml(next.summary)}` : "MAX TIER"}</div>
+                      ${oreHtml}
                     </div>
                     <button type="button" class="kd-btn kd-btn-sm ${canAfford ? "kd-btn-accent" : ""}" data-action="buy_gear" data-key="${track.key}" ${!canAfford ? "disabled" : ""}>
-                      ${next ? `Upgrade · ${next.costGold}g` : "Maxed"}
+                      ${next ? (!hasOres && state.meta.gold >= next.costGold ? `Need Ore · ${next.costGold}g` : `Upgrade · ${next.costGold}g`) : "Maxed"}
                     </button>
                   </div>
                 `;
@@ -1145,11 +1191,14 @@ export class HudOverlay {
                   const isEquipped = owned && equippedGun === w.id;
                   const canBuyBp = w.blueprintCostGold > 0 && state.meta.gold >= w.blueprintCostGold && (owned ? nextSpec !== null && bp < nextSpec.upgradeBlueprints : bp < w.blueprintsRequired);
                   const canCraft = !owned && w.craftable && bp >= w.blueprintsRequired && state.meta.gold >= w.craftCostGold;
+                  const hasUpgradeOres = nextSpec !== null && hasRequiredMaterials(state.meta.pantry, nextSpec.requiredMaterials);
                   const canUpgrade =
                     owned &&
                     nextSpec !== null &&
                     state.meta.gold >= nextSpec.upgradeCostGold &&
-                    bp >= nextSpec.upgradeBlueprints;
+                    bp >= nextSpec.upgradeBlueprints &&
+                    hasUpgradeOres;
+                  const oreHtml = owned && nextSpec ? renderMaterialCostHtml(nextSpec.requiredMaterials, state.meta.pantry) : "";
                   return `
                     <div class="kd-upgrade-card">
                       <div>
@@ -1160,6 +1209,7 @@ export class HudOverlay {
                         <div class="kd-workshop-tag">${escapeHtml(w.roleTag)}</div>
                         <div class="kd-upgrade-stat">${escapeHtml(curSpec.summary)}</div>
                         <div class="kd-upgrade-next">${owned ? (nextSpec ? `Next: ${escapeHtml(nextSpec.label)} (${nextSpec.upgradeCostGold}g${nextSpec.upgradeBlueprints > 0 ? ` · ${nextSpec.upgradeBlueprints} BP` : ""})` : "MAX TIER") : escapeHtml(w.description)}</div>
+                        ${oreHtml}
                       </div>
                       <div class="kd-row" style="gap:6px;margin-top:4px;">
                         ${
@@ -1168,7 +1218,7 @@ export class HudOverlay {
                                <button type="button" class="kd-btn kd-btn-sm ${canCraft ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.craftWeapon(w.id)}" ${!canCraft ? "disabled" : ""}>${w.blueprintsRequired > 0 ? "Craft" : "Buy"} · ${w.craftCostGold}g</button>`
                             : `<button type="button" class="kd-btn kd-btn-sm ${isEquipped ? "kd-tab-active" : ""}" data-action="workshop_cmd" data-cmd="${w.id}" ${isEquipped ? "disabled" : ""}>${isEquipped ? "Equipped" : "Equip"}</button>
                                ${nextSpec && bp < nextSpec.upgradeBlueprints ? `<button type="button" class="kd-btn kd-btn-sm" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.buyBlueprint(w.id)}" ${!canBuyBp ? "disabled" : ""}>+BP ${w.blueprintCostGold}g</button>` : ""}
-                               ${nextSpec ? `<button type="button" class="kd-btn kd-btn-sm ${canUpgrade ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.upgradeWeapon(w.id)}" ${!canUpgrade ? "disabled" : ""}>Up · ${nextSpec.upgradeCostGold}g</button>` : ""}`
+                               ${nextSpec ? `<button type="button" class="kd-btn kd-btn-sm ${canUpgrade ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.upgradeWeapon(w.id)}" ${!canUpgrade ? "disabled" : ""}>${!hasUpgradeOres && state.meta.gold >= nextSpec.upgradeCostGold && bp >= nextSpec.upgradeBlueprints ? "Need Ore" : `Up · ${nextSpec.upgradeCostGold}g`}</button>` : ""}`
                         }
                       </div>
                     </div>
@@ -1181,7 +1231,9 @@ export class HudOverlay {
                   const curSpec = getHarpoonTipTierSpec(t.tip, Math.max(1, lv));
                   const nextSpec = getNextHarpoonTipTierSpec(state.meta.gear, t.tip);
                   const isEquipped = unlocked && equippedTip === t.tip;
-                  const canForge = nextSpec !== null && state.meta.gold >= nextSpec.costGold;
+                  const hasTipOres = nextSpec !== null && hasRequiredMaterials(state.meta.pantry, nextSpec.requiredMaterials);
+                  const canForge = nextSpec !== null && state.meta.gold >= nextSpec.costGold && hasTipOres;
+                  const tipOreHtml = nextSpec ? renderMaterialCostHtml(nextSpec.requiredMaterials, state.meta.pantry) : "";
                   return `
                     <div class="kd-upgrade-card">
                       <div>
@@ -1190,10 +1242,11 @@ export class HudOverlay {
                           <span class="kd-upgrade-lv">${unlocked ? `Lv.${lv}/${t.tiers.length}` : "Locked"}</span>
                         </div>
                         <div class="kd-upgrade-stat">${escapeHtml(curSpec.summary)}</div>
+                        ${tipOreHtml}
                       </div>
                       <div class="kd-row" style="gap:6px;">
                         ${unlocked ? `<button type="button" class="kd-btn kd-btn-sm ${isEquipped ? "kd-tab-active" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.equipTip(t.tip)}" ${isEquipped ? "disabled" : ""}>${isEquipped ? "Equipped" : "Equip"}</button>` : ""}
-                        ${t.tip !== "steel" && nextSpec ? `<button type="button" class="kd-btn kd-btn-sm ${canForge ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.craftTip(t.tip)}" ${!canForge ? "disabled" : ""}>${unlocked ? "Upgrade" : "Forge"} · ${nextSpec.costGold}g</button>` : ""}
+                        ${t.tip !== "steel" && nextSpec ? `<button type="button" class="kd-btn kd-btn-sm ${canForge ? "kd-btn-accent" : ""}" data-action="workshop_cmd" data-cmd="${WORKSHOP_CMD.craftTip(t.tip)}" ${!canForge ? "disabled" : ""}>${!hasTipOres && state.meta.gold >= nextSpec.costGold ? "Need Ore" : `${unlocked ? "Upgrade" : "Forge"} · ${nextSpec.costGold}g`}</button>` : ""}
                       </div>
                     </div>
                   `;
@@ -1207,18 +1260,26 @@ export class HudOverlay {
                   </div>
                 `;
               })()
-            : `<div class="kd-ledger-list">${ALL_SPECIES.map((sp) => {
+            : `<div class="kd-ledger-list"><div class="kd-notice" style="grid-column:1/-1;margin:0 0 6px;font-size:11px;">Night Sushi Bar pays 2×+ (plus tips &amp; dish levels). Sell surplus pantry fillets at the dock below for 50% cash anytime.</div>${ALL_SPECIES.map((sp) => {
               const rec = state.meta.discoveredSpecies[sp.id];
               const fillets = state.meta.pantry[sp.id] ?? 0;
+              const dockSellUnit = fillets > 0 ? getDockFishFilletSellPrice(sp.id) : 0;
               const bossDef = sp.isBoss ? getBossDefinition(sp.id) : undefined;
               const trophyCount = bossDef ? (state.meta.pantry[bossDef.trophyItemId] ?? 0) : 0;
-              const discovered = Boolean(rec || trophyCount > 0);
+              const discovered = Boolean(rec || trophyCount > 0 || fillets > 0);
               const zoneLabel = sp.zoneId ? getDepthZoneById(sp.zoneId).shortName : "Blue Hole";
               const detailText = discovered
                 ? bossDef
                   ? `Trophies ${trophyCount} (${bossDef.trophyName}) · Cuts ${fillets}`
                   : `Caught ${rec ? rec.caughtCount : 0} · Best ${rec ? rec.heaviestKg.toFixed(1) : "0.0"} kg · Pantry ${fillets}`
                 : `${sp.minDepthMeters}–${sp.maxDepthMeters}m ${zoneLabel}${sp.isRare ? " · Rare 3★" : ""}`;
+              const sellControlsHtml =
+                fillets > 0 && dockSellUnit > 0
+                  ? `<div class="kd-row" style="gap:6px;margin-top:5px;">
+                       <button type="button" class="kd-btn kd-btn-sm" data-action="sell_pantry_fish" data-species="${sp.id}" data-qty="1">Dock Sell 1 (+${dockSellUnit}g)</button>
+                       ${fillets >= 2 ? `<button type="button" class="kd-btn kd-btn-sm" data-action="sell_pantry_fish" data-species="${sp.id}" data-qty="${fillets}">Sell All ${fillets} (+${dockSellUnit * fillets}g)</button>` : ""}
+                     </div>`
+                  : "";
               return `
                 <div class="kd-ledger-item">
                   <div class="kd-row">
@@ -1228,6 +1289,7 @@ export class HudOverlay {
                   <div style="color:#94a3b8;font-size:11px;margin-top:3px;">
                     ${escapeHtml(detailText)}
                   </div>
+                  ${sellControlsHtml}
                 </div>
               `;
             }).join("")}${Object.entries(storedMaterials)
@@ -1239,7 +1301,7 @@ export class HudOverlay {
                       <strong>${escapeHtml(getOreSalvageLabel(itemId) ?? capitalize(itemId))}</strong>
                       <span style="color:#67e8f9;font-weight:700;">×${qty}</span>
                     </div>
-                    <div style="color:#94a3b8;font-size:11px;margin-top:3px;">Stored Ore / Salvage Material</div>
+                    <div style="color:#94a3b8;font-size:11px;margin-top:3px;">Stored Ore / Crafting Material</div>
                   </div>
                 `,
               )
@@ -1501,11 +1563,17 @@ export class HudOverlay {
                       : item.speciesId
                         ? (getSpeciesById(item.speciesId)?.name ?? capitalize(item.speciesId))
                         : capitalize(item.itemId);
+                  const spec = item.speciesId ? getSpeciesById(item.speciesId) : undefined;
+                  const rescueFillets = item.speciesId
+                    ? item.kind === "fillet"
+                      ? item.quantity
+                      : (spec ? spec.filletYield[item.starRank] : item.starRank) * item.quantity
+                    : 0;
                   const valLabel = trophy
                     ? "Trophy Relic"
                     : item.kind === "material" || item.kind === "relic"
                       ? `×${item.quantity} material`
-                      : `${formatStars(item.starRank)} · ${computeLootGoldValue(item.speciesId, item.starRank, item.quantity)}g`;
+                      : `${formatStars(item.starRank)} · ${rescueFillets}f → Pantry`;
                   return `
                     <button type="button" class="kd-catch-row kd-rescue-row ${item.keptOnRescue ? "pinned" : ""}" data-action="pick_rescue_item" data-uid="${item.uid}">
                       <span><strong>${escapeHtml(name)}</strong> · ${(item.unitWeightKg * item.quantity).toFixed(1)} kg</span>
@@ -1686,11 +1754,17 @@ export class HudOverlay {
                     : item.speciesId
                       ? (getSpeciesById(item.speciesId)?.name ?? capitalize(item.speciesId))
                       : capitalize(item.itemId);
+                const spec = item.speciesId ? getSpeciesById(item.speciesId) : undefined;
+                const storedFillets = item.speciesId
+                  ? item.kind === "fillet"
+                    ? item.quantity
+                    : (spec ? spec.filletYield[item.starRank] : item.starRank) * item.quantity
+                  : 0;
                 const rightHtml = trophy
                   ? `<span class="kd-stars">${formatStars(item.starRank)}</span> &nbsp; <strong style="color:#c084fc;">Trophy Kept</strong>`
                   : item.kind === "relic" || item.kind === "material"
                     ? `<strong style="color:#67e8f9;">Stored ×${item.quantity}</strong>`
-                    : `<span class="kd-stars">${formatStars(item.starRank)}</span> &nbsp; <strong style="color:#fde047;">+${computeLootGoldValue(item.speciesId, item.starRank, item.quantity)}g</strong>`;
+                    : `<span class="kd-stars">${formatStars(item.starRank)}</span> &nbsp; <strong style="color:#86efac;">+${storedFillets}f → Pantry</strong>`;
                 return `
                   <div class="kd-catch-row">
                     <span><strong>${escapeHtml(name)}</strong> · ${item.unitWeightKg.toFixed(1)} kg</span>
@@ -1710,7 +1784,7 @@ export class HudOverlay {
             <div class="kd-summary-grid">
               <div class="kd-stat-tile"><div class="kd-stat-label">Max Depth</div><div class="kd-stat-val">${(sum?.maxDepthMeters ?? 0).toFixed(1)}m</div></div>
               <div class="kd-stat-tile"><div class="kd-stat-label">Duration</div><div class="kd-stat-val">${Math.round(sum?.durationSec ?? 0)}s</div></div>
-              <div class="kd-stat-tile"><div class="kd-stat-label">Earned Gold</div><div class="kd-stat-val" style="color:#fde047;">+${sum?.goldFound ?? 0}g</div></div>
+              <div class="kd-stat-tile"><div class="kd-stat-label">Salvage Gold</div><div class="kd-stat-val" style="color:#fde047;">+${sum?.goldFound ?? 0}g</div></div>
             </div>
             <div class="kd-catch-rows">${rowsHtml}</div>
             <div class="kd-row">

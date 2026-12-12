@@ -58,9 +58,11 @@ import {
   resolveSpecialProjectileHit,
   stepCreatureVenomDot,
   triggerNetBurst,
+  type MutableCreature,
 } from "./weapons.js";
 import {
   getBlueHoleObstacles,
+  getObstacleBuckets,
   pointHitsObstacle,
   resolveCircleObstacles,
 } from "./worldGen.js";
@@ -286,6 +288,7 @@ export function stepDive(
   const halfW = dive.worldWidthUnits * 0.5;
   const maxD = dive.worldMaxDepthMeters;
   const obstacles = getBlueHoleObstacles(dive.layoutSeed);
+  const obstacleBuckets = getObstacleBuckets(obstacles);
 
   let nextEntityId = dive.nextEntityId;
   let hitstopTicks = 0;
@@ -342,14 +345,42 @@ export function stepDive(
     reloadTicks: number;
   } | null = dive.reserveFirearm ? { ...dive.reserveFirearm } : null;
 
-  const bag: DiveLootItem[] = [...dive.bag];
+  const bag: DiveLootItem[] = dive.bag.length > 0 ? dive.bag.slice() : [];
   let droneExtractionsRemaining = dive.droneExtractionsRemaining;
-  const creatures = dive.creatures.map((c) => ({
-    ...c,
-    poisonTicks: c.poisonTicks ?? 0,
-    burnTicks: c.burnTicks ?? 0,
-  }));
-  const projectiles = dive.projectiles.map((p) => ({ ...p }));
+  const creaturesLen = dive.creatures.length;
+  const creatures: MutableCreature[] = new Array(creaturesLen);
+  for (let i = 0; i < creaturesLen; i++) {
+    const c = dive.creatures[i]!;
+    creatures[i] = {
+      id: c.id,
+      speciesId: c.speciesId,
+      x: c.x,
+      y: c.y,
+      vx: c.vx,
+      vy: c.vy,
+      facing: c.facing,
+      radius: c.radius,
+      hp: c.hp,
+      maxHp: c.maxHp,
+      behavior: c.behavior,
+      aiState: c.aiState,
+      stateTicks: c.stateTicks,
+      aggroTargetActive: c.aggroTargetActive,
+      sleepGauge: c.sleepGauge,
+      sleepMaxGauge: c.sleepMaxGauge,
+      stunTicks: c.stunTicks,
+      shockTicks: c.shockTicks,
+      poisonTicks: c.poisonTicks ?? 0,
+      burnTicks: c.burnTicks ?? 0,
+      carvesRemaining: c.carvesRemaining,
+      potentialStar: c.potentialStar,
+      patrolOriginX: c.patrolOriginX,
+      patrolOriginY: c.patrolOriginY,
+      weightKg: c.weightKg,
+    };
+  }
+  const projectiles: MutableBossProjectile[] =
+    dive.projectiles.length > 0 ? dive.projectiles.map((p) => ({ ...p })) : [];
   const isStruggling = harpoon.phase === "struggle" && harpoon.struggle !== null;
 
   // 1. Weapon slot swap (disabled during active reel struggle)
@@ -474,7 +505,7 @@ export function stepDive(
 
   diver.x += diver.vx * dt;
   diver.y += diver.vy * dt;
-  resolveCircleObstacles(diver, obstacles, halfW, maxD);
+  resolveCircleObstacles(diver, obstacles, halfW, maxD, obstacleBuckets);
 
   const depthMeters = clamp(quantize(diver.y), 0, maxD);
   const maxDepthReachedMeters = Math.max(dive.maxDepthReachedMeters, depthMeters);
@@ -490,34 +521,36 @@ export function stepDive(
   }
 
   // 3b. Quick-release hold [X] jettisons heaviest non-relic cargo item underwater
-  const releaseCandidate = pickQuickReleaseBagItem(bag);
-  if (input.discardHeld && !isStruggling && diver.hitFreezeTicks === 0 && releaseCandidate !== null) {
-    if (diver.action !== "carving") {
-      diver.action = "carving";
-      diver.actionTicks = 0;
-    } else if (diver.actionTicks >= TUNING.overweight.quickReleaseHoldTicks) {
-      const dropIdx = bag.findIndex((item) => item.uid === releaseCandidate.uid);
-      if (dropIdx >= 0) {
-        const prevTier = diver.overweightTier;
-        bag.splice(dropIdx, 1);
-        diver.weightKg = sumBagWeightKg(bag);
-        diver.overweightTier = computeOverweightTier(
-          diver.weightKg,
-          diver.cargoCapacityKg,
-          diver.overweightLimitKg,
-        );
-        if (diver.overweightTier !== prevTier) {
-          events.push({
-            type: "overweight_changed",
-            tick: nextTick,
-            tier: diver.overweightTier,
-            weightKg: diver.weightKg,
-          });
+  if (input.discardHeld && !isStruggling && diver.hitFreezeTicks === 0 && bag.length > 0) {
+    const releaseCandidate = pickQuickReleaseBagItem(bag);
+    if (releaseCandidate !== null) {
+      if (diver.action !== "carving") {
+        diver.action = "carving";
+        diver.actionTicks = 0;
+      } else if (diver.actionTicks >= TUNING.overweight.quickReleaseHoldTicks) {
+        const dropIdx = bag.findIndex((item) => item.uid === releaseCandidate.uid);
+        if (dropIdx >= 0) {
+          const prevTier = diver.overweightTier;
+          bag.splice(dropIdx, 1);
+          diver.weightKg = sumBagWeightKg(bag);
+          diver.overweightTier = computeOverweightTier(
+            diver.weightKg,
+            diver.cargoCapacityKg,
+            diver.overweightLimitKg,
+          );
+          if (diver.overweightTier !== prevTier) {
+            events.push({
+              type: "overweight_changed",
+              tick: nextTick,
+              tier: diver.overweightTier,
+              weightKg: diver.weightKg,
+            });
+          }
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
         }
-        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.55 });
+        diver.action = "idle";
+        diver.actionTicks = 0;
       }
-      diver.action = "idle";
-      diver.actionTicks = 0;
     }
   }
 
@@ -1557,7 +1590,7 @@ export function stepDive(
     if (c.stunTicks > 0) c.stunTicks -= 1;
     if (c.poisonTicks > 0) c.poisonTicks -= 1;
     if (c.burnTicks > 0) c.burnTicks -= 1;
-    if (stepCreatureVenomDot(c, state.meta.gear, nextTick, events, defeatCreatureByDamage)) continue;
+    if ((c.poisonTicks > 0 || c.burnTicks > 0) && stepCreatureVenomDot(c, state.meta.gear, nextTick, events, defeatCreatureByDamage)) continue;
     if (c.aiState === "sleeping" || c.aiState === "netted") {
       c.vx = approachZero(c.vx, 9.0, dt);
       c.vy = approachZero(c.vy, 9.0, dt);
@@ -1654,7 +1687,10 @@ export function stepDive(
     const fleeSpeed = spec?.fleeSpeed ?? 5.0;
     const dxToDiver = diver.x - c.x;
     const dyToDiver = diver.y - c.y;
-    const distToDiver = Math.hypot(dxToDiver, dyToDiver);
+    const absDx = dxToDiver < 0 ? -dxToDiver : dxToDiver;
+    const absDy = dyToDiver < 0 ? -dyToDiver : dyToDiver;
+    const distToDiver =
+      c.aiState === "patrol" && (absDx > 22 || absDy > 22) ? 999 : Math.hypot(dxToDiver, dyToDiver);
     const speedScale = c.shockTicks > 0 ? 0.45 : 1;
 
     if (c.aiState === "patrol") {
@@ -1791,7 +1827,7 @@ export function stepDive(
       c.x += c.vx * dt;
       c.y += c.vy * dt;
       const minY = spec?.isApexPredator ? Math.max(12, spec.minDepthMeters - 10) : 1.6;
-      const bumped = resolveCircleObstacles(c, obstacles, halfW - 0.5, maxD - 0.4);
+      const bumped = resolveCircleObstacles(c, obstacles, halfW - 0.5, maxD - 0.4, obstacleBuckets);
       if (c.y < minY) {
         c.y = minY;
         if (c.vy < 0) c.vy = -c.vy * 0.4;
@@ -1812,47 +1848,61 @@ export function stepDive(
         c.aiState === "charge" ||
         (spec?.isApexPredator && c.speciesId !== "crimson_saw_shark" && c.aiState === "patrol"));
     if (canHurt && diver.invulnTicks <= 0) {
-      const hitDist = Math.hypot(diver.x - c.x, diver.y - c.y);
-      if (hitDist <= diver.radius + c.radius * 0.85) {
-        diver.oxygen = Math.max(0, diver.oxygen - contactDamage);
-        diver.invulnTicks = TUNING.diver.invulnTicks;
-        diver.hitFreezeTicks = TUNING.diver.hitFreezeTicks;
-        diver.action = "hitstun";
-        diver.actionTicks = 0;
-        releaseHarpoonOnDamage(true);
-        hitstopTicks = Math.max(hitstopTicks, 5);
-        const nx = hitDist > 0.001 ? (diver.x - c.x) / hitDist : c.facing;
-        const ny = hitDist > 0.001 ? (diver.y - c.y) / hitDist : -0.4;
-        diver.vx = nx * TUNING.diver.knockbackSpeed;
-        diver.vy = ny * TUNING.diver.knockbackSpeed;
-        if (c.aiState === "charge") {
-          c.aiState = "bite_cooldown";
-          c.stateTicks =
-            c.behavior === "aggressive_pursuit"
-              ? TUNING.combat.sharkBiteCooldownTicks
-              : TUNING.combat.biteCooldownTicks;
+      const hitLim = diver.radius + c.radius * 0.85;
+      if (Math.abs(diver.x - c.x) <= hitLim && Math.abs(diver.y - c.y) <= hitLim) {
+        const hitDist = Math.hypot(diver.x - c.x, diver.y - c.y);
+        if (hitDist <= hitLim) {
+          diver.oxygen = Math.max(0, diver.oxygen - contactDamage);
+          diver.invulnTicks = TUNING.diver.invulnTicks;
+          diver.hitFreezeTicks = TUNING.diver.hitFreezeTicks;
+          diver.action = "hitstun";
+          diver.actionTicks = 0;
+          releaseHarpoonOnDamage(true);
+          hitstopTicks = Math.max(hitstopTicks, 5);
+          const nx = hitDist > 0.001 ? (diver.x - c.x) / hitDist : c.facing;
+          const ny = hitDist > 0.001 ? (diver.y - c.y) / hitDist : -0.4;
+          diver.vx = nx * TUNING.diver.knockbackSpeed;
+          diver.vy = ny * TUNING.diver.knockbackSpeed;
+          if (c.aiState === "charge") {
+            c.aiState = "bite_cooldown";
+            c.stateTicks =
+              c.behavior === "aggressive_pursuit"
+                ? TUNING.combat.sharkBiteCooldownTicks
+                : TUNING.combat.biteCooldownTicks;
+          }
+          events.push({
+            type: "diver_damaged",
+            tick: nextTick,
+            amount: contactDamage,
+            cause: "creature",
+            remainingOxygen: quantize(diver.oxygen),
+          });
+          events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_diver_hit" });
         }
-        events.push({
-          type: "diver_damaged",
-          tick: nextTick,
-          amount: contactDamage,
-          cause: "creature",
-          remainingOxygen: quantize(diver.oxygen),
-        });
-        events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_diver_hit" });
       }
     }
   }
 
-  // 9. Oxygen refill clams
-  const nextOxygenNodes: DiveOxygenNode[] = dive.oxygenNodes.map((node) => {
-    let cooldownTicks = Math.max(0, node.cooldownTicks - 1);
-    const dist = Math.hypot(diver.x - node.x, diver.y - node.y);
-    if (cooldownTicks === 0 && dist <= TUNING.world.clamInteractRadius && diver.oxygen < diver.maxOxygen - 0.5) {
+  // 9. Oxygen refill clams (copy-on-write for zero idle GC overhead)
+  const clamR = TUNING.world.clamInteractRadius;
+  let nextOxygenNodes: readonly DiveOxygenNode[] = dive.oxygenNodes;
+  let oxyCloned = false;
+  for (let i = 0; i < dive.oxygenNodes.length; i++) {
+    const node = dive.oxygenNodes[i]!;
+    let cooldownTicks = node.cooldownTicks > 0 ? node.cooldownTicks - 1 : 0;
+    let changed = cooldownTicks !== node.cooldownTicks;
+    if (
+      cooldownTicks === 0 &&
+      diver.oxygen < diver.maxOxygen - 0.5 &&
+      Math.abs(diver.x - node.x) <= clamR &&
+      Math.abs(diver.y - node.y) <= clamR &&
+      Math.hypot(diver.x - node.x, diver.y - node.y) <= clamR
+    ) {
       const before = diver.oxygen;
       diver.oxygen = Math.min(diver.maxOxygen, diver.oxygen + node.refillAmount);
       const gained = quantize(diver.oxygen - before);
       cooldownTicks = TUNING.world.clamCooldownTicks;
+      changed = true;
       events.push({
         type: "oxygen_refilled",
         tick: nextTick,
@@ -1861,13 +1911,24 @@ export function stepDive(
       });
       events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_o2_refill" });
     }
-    return { ...node, cooldownTicks };
-  });
+    if (changed) {
+      if (!oxyCloned) {
+        nextOxygenNodes = dive.oxygenNodes.slice();
+        oxyCloned = true;
+      }
+      (nextOxygenNodes as DiveOxygenNode[])[i] = { ...node, cooldownTicks };
+    }
+  }
 
-  // 10. Pickups (ammo crate, temporary dive-only weapon/scooter crates, O2 canister, harpoon tip, sunken gold)
-  const nextPickups: DivePickup[] = dive.pickups.map((p) => {
-    if (p.collected) return p;
-    if (Math.hypot(diver.x - p.x, diver.y - p.y) > TUNING.world.pickupCollectRadius) return p;
+  // 10. Pickups (copy-on-write: ammo crate, temporary weapon/scooter crates, O2 canister, harpoon tip, sunken gold)
+  const pickR = TUNING.world.pickupCollectRadius;
+  let nextPickups: readonly DivePickup[] = dive.pickups;
+  let pickupsCloned = false;
+  for (let i = 0; i < dive.pickups.length; i++) {
+    const p = dive.pickups[i]!;
+    if (p.collected) continue;
+    if (Math.abs(diver.x - p.x) > pickR || Math.abs(diver.y - p.y) > pickR) continue;
+    if (Math.hypot(diver.x - p.x, diver.y - p.y) > pickR) continue;
     if (p.kind === "o2_tank") {
       const before = diver.oxygen;
       diver.oxygen = Math.min(diver.maxOxygen, diver.oxygen + p.amount);
@@ -1970,8 +2031,12 @@ export function stepDive(
       itemId: p.itemId,
       amount: p.amount,
     });
-    return { ...p, collected: true };
-  });
+    if (!pickupsCloned) {
+      nextPickups = dive.pickups.slice();
+      pickupsCloned = true;
+    }
+    (nextPickups as DivePickup[])[i] = { ...p, collected: true };
+  }
 
   // 11. Oxygen burn & depth-pressure damage
   const baseDrain = canDash
@@ -2030,11 +2095,17 @@ export function stepDive(
     diver.surfaceHoldSec = Math.max(0, diver.surfaceHoldSec - dt * 1.8);
   }
 
-  const nextEscapePods: DiveEscapePod[] = dive.escapePods.map((pod) => {
+  const podR = TUNING.world.escapePodInteractRadius;
+  let nextEscapePods: readonly DiveEscapePod[] = dive.escapePods;
+  let podsCloned = false;
+  for (let i = 0; i < dive.escapePods.length; i++) {
+    const pod = dive.escapePods[i]!;
     const nearPod =
-      Math.hypot(diver.x - pod.x, diver.y - pod.y) <= TUNING.world.escapePodInteractRadius &&
       input.interactHeld &&
-      !isStruggling;
+      !isStruggling &&
+      Math.abs(diver.x - pod.x) <= podR &&
+      Math.abs(diver.y - pod.y) <= podR &&
+      Math.hypot(diver.x - pod.x, diver.y - pod.y) <= podR;
     let holdProgressSec = pod.holdProgressSec;
     let activated = pod.activated;
     if (nearPod) {
@@ -2043,11 +2114,18 @@ export function stepDive(
         activated = true;
         exitReason = "escape_pod";
       }
-    } else {
+    } else if (holdProgressSec > 0) {
       holdProgressSec = Math.max(0, holdProgressSec - dt * 1.6);
     }
-    return { ...pod, activated, holdProgressSec: quantize(holdProgressSec) };
-  });
+    const qHold = quantize(holdProgressSec);
+    if (activated !== pod.activated || qHold !== pod.holdProgressSec) {
+      if (!podsCloned) {
+        nextEscapePods = dive.escapePods.slice();
+        podsCloned = true;
+      }
+      (nextEscapePods as DiveEscapePod[])[i] = { ...pod, activated, holdProgressSec: qHold };
+    }
+  }
 
   if (diver.oxygen <= 0 && exitReason === "active") {
     exitReason = "oxygen_depleted";

@@ -119,10 +119,16 @@ describe("Wave 3B: Boat Workshop weapon crafting & elemental dive behavior", () 
     expect(getOwnedWeaponTier(s.meta.gear, "tranq_rifle")).toBe(1);
     expect(s.meta.gold).toBe(1000 - 110 - 120);
 
-    // Upgrade Tranq Rifle to Lv.2 (1 BP = 55g, upgrade = 175g)
+    // Upgrade Tranq Rifle to Lv.2 (1 BP = 55g, upgrade = 220g + copper_ore: 2)
     s = stepWith(s, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.buyBlueprint("tranq_rifle") } }).state;
+    // Blocked cleanly while copper_ore is missing
+    s = stepWith(s, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.upgradeWeapon("tranq_rifle") } }).state;
+    expect(getOwnedWeaponTier(s.meta.gear, "tranq_rifle")).toBe(1);
+    // Supply copper_ore: 2 -> upgrade succeeds and consumes ore from pantry
+    s = finalizeSimState({ ...s, meta: { ...s.meta, pantry: { ...s.meta.pantry, copper_ore: 2 } } });
     s = stepWith(s, { command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.upgradeWeapon("tranq_rifle") } }).state;
     expect(getOwnedWeaponTier(s.meta.gear, "tranq_rifle")).toBe(2);
+    expect(s.meta.pantry["copper_ore"]).toBeUndefined();
 
     // Launch dive and verify equipped firearm + tier carry into DiveState
     s = stepWith(s, { command: { type: "launch_dive" } }).state;
@@ -501,7 +507,7 @@ describe("Wave 3B: Dish Enhancement, Staff AI, and Cooksta Rank progression", ()
       meta: {
         ...s.meta,
         pantry: { crimson_saw_shark: 6 },
-        reputation: { ...s.meta.reputation, rank: "bronze", likes: 20, highestDishTaste: 120 },
+        reputation: { ...s.meta.reputation, rank: "bronze", likes: 35, highestDishTaste: 120 },
       },
     });
     s = stepWith(s, { command: { type: "enter_sushi_prep" } }).state;

@@ -29,6 +29,7 @@ import {
   computeLootGoldValue,
   encodeHarpoonTip,
   getBlueprintCount,
+  getDockFishFilletSellPrice,
   getHarpoonTipLevel,
   getNextGearTier,
   getNextHarpoonTipTierSpec,
@@ -40,7 +41,9 @@ import {
   getStaffTrainCostGold,
   getWeaponById,
   harpoonTipKey,
+  hasRequiredMaterials,
   weaponTierKey,
+  type MaterialRequirement,
 } from "../data/index.js";
 import { getBossTrophyDefinition } from "./boss.js";
 import { DeterministicRng, quantize } from "./prng.js";
@@ -77,6 +80,22 @@ function lootItemScore(item: DiveLootItem): number {
 
 export function isGoldLootItem(item: DiveLootItem): boolean {
   return item.kind === "material" && item.itemId === "gold_coins";
+}
+
+/** Deducts required crafting ores/materials from pantry, removing zeroed keys cleanly. */
+export function consumeRequiredMaterials(
+  pantry: Readonly<Record<string, number>>,
+  requirements?: readonly MaterialRequirement[],
+): Record<string, number> {
+  const next: Record<string, number> = { ...pantry };
+  if (!requirements || requirements.length === 0) return next;
+  for (let i = 0; i < requirements.length; i++) {
+    const req = requirements[i]!;
+    const rem = Math.max(0, Math.floor((next[req.itemId] ?? 0) - req.quantity));
+    if (rem <= 0) delete next[req.itemId];
+    else next[req.itemId] = rem;
+  }
+  return next;
 }
 
 /** Counts strictly fish/species fillets stored inside the frozen meta.pantry map. */
@@ -152,7 +171,6 @@ export function settleDiveExtraction(
     ...state.meta.discoveredSpecies,
   };
 
-  let catchGold = 0;
   let securedFishCount = 0;
   for (const item of securedItems) {
     // Persist boss trophy relics and non-gold ore/salvage materials under their unique itemId
@@ -183,7 +201,6 @@ export function settleDiveExtraction(
           ? item.quantity
           : (spec ? spec.filletYield[item.starRank] : item.starRank) * item.quantity;
       nextPantry[item.speciesId] = (nextPantry[item.speciesId] ?? 0) + filletCount;
-      catchGold += computeLootGoldValue(item.speciesId, item.starRank, item.quantity);
       securedFishCount += item.quantity;
 
       const prev = nextDiscovered[item.speciesId];
@@ -195,7 +212,9 @@ export function settleDiveExtraction(
     }
   }
 
-  const totalGoldEarnedThisDive = goldFound + catchGold;
+  // Fish kept in meta.pantry earn their value at the Night Sushi Bar (or via optional 50% dock sale);
+  // surfacing pays strictly salvaged relic/treasure/ore bounties so fish are never double-dipped.
+  const totalGoldEarnedThisDive = goldFound;
   const summary: DiveSummary = {
     day: state.day,
     timeOfDay: state.timeOfDay,
@@ -273,7 +292,10 @@ export function applyBuyGearUpgrade(
   const currentLevel = state.meta.gear[key];
   const nextTier = getNextGearTier(key, currentLevel);
   if (!nextTier) return state.meta;
-  if (state.meta.gold < nextTier.costGold) {
+  if (
+    state.meta.gold < nextTier.costGold ||
+    !hasRequiredMaterials(state.meta.pantry, nextTier.requiredMaterials)
+  ) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
     return state.meta;
   }
@@ -288,6 +310,7 @@ export function applyBuyGearUpgrade(
   return {
     ...state.meta,
     gold: state.meta.gold - nextTier.costGold,
+    pantry: consumeRequiredMaterials(state.meta.pantry, nextTier.requiredMaterials),
     gear: {
       ...state.meta.gear,
       [key]: nextTier.level,
@@ -418,7 +441,11 @@ export function applyUpgradeWeapon(
   const nextSpec = getNextWeaponTierSpec(meta.gear, weaponId);
   if (curTier <= 0 || !nextSpec) return meta;
   const bpCount = getBlueprintCount(meta.gear, weaponId);
-  if (meta.gold < nextSpec.upgradeCostGold || bpCount < nextSpec.upgradeBlueprints) {
+  if (
+    meta.gold < nextSpec.upgradeCostGold ||
+    bpCount < nextSpec.upgradeBlueprints ||
+    !hasRequiredMaterials(meta.pantry, nextSpec.requiredMaterials)
+  ) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
     return meta;
   }
@@ -435,6 +462,7 @@ export function applyUpgradeWeapon(
   return {
     ...meta,
     gold: meta.gold - nextSpec.upgradeCostGold,
+    pantry: consumeRequiredMaterials(meta.pantry, nextSpec.requiredMaterials),
     gear: {
       ...meta.gear,
       weaponBlueprints: nextBlueprints,
@@ -451,7 +479,10 @@ export function applyCraftHarpoonTip(
 ): MetaState | null {
   const nextSpec = getNextHarpoonTipTierSpec(meta.gear, tip);
   if (!nextSpec) return meta;
-  if (meta.gold < nextSpec.costGold) {
+  if (
+    meta.gold < nextSpec.costGold ||
+    !hasRequiredMaterials(meta.pantry, nextSpec.requiredMaterials)
+  ) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
     return meta;
   }
@@ -459,6 +490,7 @@ export function applyCraftHarpoonTip(
   return {
     ...meta,
     gold: meta.gold - nextSpec.costGold,
+    pantry: consumeRequiredMaterials(meta.pantry, nextSpec.requiredMaterials),
     gear: {
       ...meta.gear,
       weaponBlueprints: {
@@ -496,8 +528,47 @@ export function applyEquipHarpoonTip(
 }
 
 /**
- * Resolve either a standard `equip_firearm` request or a namespaced Boat Workshop
- * directive (`buy_bp:`, `craft:`, `upgrade:`, `craft_tip:`, `equip_tip:`).
+ * Optional Boat Ledger dock sale: liquidate surplus fish fillets directly for 50%
+ * of their Lv.1 Sushi per-fillet value so players are never soft-locked out of cash.
+ */
+export function applySellPantryFish(
+  meta: MetaState,
+  speciesId: string,
+  quantity: number,
+  nextTick: number,
+  events: SimEvent[],
+): MetaState | null {
+  const spec = getSpeciesById(speciesId);
+  if (!spec) return null;
+  const available = Math.floor(meta.pantry[speciesId] ?? 0);
+  if (available <= 0) {
+    events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_cancel", gain: 0.6 });
+    return meta;
+  }
+  const unitPrice = getDockFishFilletSellPrice(speciesId);
+  if (unitPrice <= 0) return null;
+  const sellQty = Math.min(available, Math.max(1, Math.floor(Number.isFinite(quantity) ? quantity : 1)));
+  const payout = unitPrice * sellQty;
+  const nextPantry: Record<string, number> = { ...meta.pantry };
+  const rem = available - sellQty;
+  if (rem <= 0) delete nextPantry[speciesId];
+  else nextPantry[speciesId] = rem;
+
+  events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_coin_tip", gain: 0.85 });
+  return {
+    ...meta,
+    gold: meta.gold + payout,
+    pantry: nextPantry,
+    lifetime: {
+      ...meta.lifetime,
+      totalGoldEarned: meta.lifetime.totalGoldEarned + payout,
+    },
+  };
+}
+
+/**
+ * Resolve either a standard `equip_firearm` request or a namespaced Boat Workshop /
+ * Dock Ledger directive (`buy_bp:`, `craft:`, `upgrade:`, `craft_tip:`, `equip_tip:`, `sell_pantry_fish:`).
  */
 export function applyWorkshopFirearmCommand(
   meta: MetaState,
@@ -508,6 +579,13 @@ export function applyWorkshopFirearmCommand(
   if (weaponId === null) {
     events.push({ type: "sfx_cue", tick: nextTick, key: "sfx_ui_move", gain: 0.55 });
     return { ...meta, gear: { ...meta.gear, equippedFirearmId: null } };
+  }
+  if (weaponId.startsWith("sell_pantry_fish:")) {
+    const parts = weaponId.slice(17).split(":");
+    const speciesId = parts[0] ?? "";
+    const qtyRaw = parts[1] !== undefined ? Number(parts[1]) : 1;
+    const qty = Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.floor(qtyRaw) : 1;
+    return applySellPantryFish(meta, speciesId, qty, nextTick, events);
   }
   if (weaponId.startsWith("buy_bp:")) {
     return applyBuyWeaponBlueprint(meta, weaponId.slice(7), nextTick, events);

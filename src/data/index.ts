@@ -9,9 +9,12 @@ export {
   getMaxGearLevel,
   getMinGearLevel,
   getNextGearTier,
+  getTotalGearUpgradeGold,
+  hasRequiredMaterials,
   type DerivedDiveStats,
   type FirearmDefinition,
   type GearUpgradeTrack,
+  type MaterialRequirement,
   type UpgradeTierStat,
 } from "./gear.js";
 export * from "./recipes.js";

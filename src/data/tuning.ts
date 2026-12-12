@@ -215,8 +215,9 @@ export const TUNING = Object.freeze({
 
     baseOperatingExpenseGold: 10,
     operatingExpensePerDayGold: 5,
-    comboStepBonus: 0.1,
-    comboMaxSteps: 10,
+    comboStepBonus: 0.05,
+    comboMaxSteps: 8,
+    maxDishTipRatio: 0.35,
     comboWalkoutPenaltySteps: 3,
   }),
 });

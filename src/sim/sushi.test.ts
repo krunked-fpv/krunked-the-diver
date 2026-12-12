@@ -15,7 +15,17 @@ import { ASSET_KEY_SET } from "../assets/manifest.js";
 import { buildProceduralAtlas } from "../assets/proceduralPack.js";
 import { MAX_ACTIVE_VOICES, SynthAudioEngine } from "../audio/synthAudio.js";
 import { SaveManager, hydrateSimStateFromSave, type StorageLike } from "../app/saveManager.js";
-import { SUSHI_RECIPES, TUNING, getRecipeById } from "../data/index.js";
+import {
+  ENHANCE_FILLET_STEPS,
+  RECIPE_PRICE_SCALE_PER_LEVEL,
+  REPUTATION_THRESHOLDS,
+  SUSHI_RECIPES,
+  TUNING,
+  computeReputationRank,
+  getRecipeById,
+  getRecipeEnhanceFilletCost,
+  getRecipePrice,
+} from "../data/index.js";
 import { WebGL2DiverRenderer } from "../render/WebGL2DiverRenderer.js";
 import {
   computeServiceCombo,
@@ -417,7 +427,7 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
         drinksServed: 1,
         perfectPours: 1,
         customersSatisfied: 1,
-        likesEarned: 6,
+        likesEarned: 12,
       },
       meta: {
         ...s.meta,
@@ -459,7 +469,7 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
     expect(loaded.data.meta.pantry["skipjack_tuna"]).toBe(2);
     expect(loaded.data.meta.pantry["sunburst_tang"]).toBe(2);
     expect(loaded.data.meta.reputation.rank).toBe("bronze");
-    expect(loaded.data.meta.reputation.likes).toBe(6);
+    expect(loaded.data.meta.reputation.likes).toBe(12);
     expect(loaded.data.meta.recipes[0]?.timesServed).toBe(1);
     expect(loaded.data.renderSettings.masterVolume).toBe(0);
     expect(loaded.data.renderSettings.musicVolume).toBe(0.4);
@@ -699,5 +709,164 @@ describe("Slice 2B Night Sushi Bar deterministic simulation", () => {
         (globalThis as { window?: unknown }).window = prevWindow;
       }
     }
+  });
+});
+
+describe("Sprint 2A: capped sushi tips, +35%/lv Dish Enhancement ROI, no tea-like spam & Cooksta curve", () => {
+  it("caps combo multiplier at 1.4x (8 steps * 0.05) and caps dish tips strictly at <= 35% of dish price", () => {
+    expect(TUNING.sushi.comboMaxSteps).toBe(8);
+    expect(TUNING.sushi.comboStepBonus).toBe(0.05);
+    expect(TUNING.sushi.maxDishTipRatio).toBe(0.35);
+    expect(computeServiceCombo({ dishesServed: 25, perfectPours: 12, customersWalkedOut: 0 }).multiplier).toBe(1.4);
+
+    let s = enterPrepWithPantry(6201, { skipjack_tuna: 4 });
+    s = stepWith(s, {
+      command: { type: "set_menu_slot", slotIndex: 0, recipeId: "sushi_skipjack_tuna", servings: 2, autoSupply: false },
+    }).state;
+    s = stepWith(s, { command: { type: "open_sushi_service" } }).state;
+
+    const tuna = getRecipeById("sushi_skipjack_tuna")!;
+    const seat0 = s.sushi!.seats[0]!;
+    s = finalizeSimState({
+      ...s,
+      sushi: {
+        ...s.sushi!,
+        spawnCooldownSec: 99,
+        dishesServed: 20,
+        perfectPours: 10,
+        customersWalkedOut: 0,
+        server: {
+          ...s.sushi!.server,
+          x: seat0.x,
+          tray: [{ kind: "dish", recipeOrDrinkId: tuna.id, taste: tuna.baseTaste, priceGold: tuna.basePriceGold }],
+        },
+        seats: s.sushi!.seats.map((st, idx) => (idx === 0 ? { ...st, occupantId: 88 } : st)),
+        customers: [
+          {
+            id: 88,
+            archetypeId: "guest_a",
+            tierLevel: 1,
+            seatIndex: 0,
+            x: seat0.x,
+            state: "waiting_food",
+            stateTimerSec: 0,
+            maxWaitSec: TUNING.sushi.foodWaitSec,
+            angerTimerSec: 0,
+            maxAngerSec: 6,
+            wantsDrink: null,
+            drinkServedGrade: "perfect",
+            orderedRecipeId: tuna.id,
+            likesRollReady: false,
+            satisfaction: 1,
+            isPartyGuest: false,
+          },
+        ],
+      },
+    });
+    const res = stepWith(s, { interactPressed: true });
+    const servedEv = res.events.find((e) => e.type === "dish_served");
+    expect(servedEv).toBeDefined();
+    if (servedEv && servedEv.type === "dish_served") {
+      expect(servedEv.gold).toBe(tuna.basePriceGold);
+      expect(servedEv.tipGold).toBeLessThanOrEqual(Math.floor(tuna.basePriceGold * 0.35));
+      expect(servedEv.tipGold).toBeGreaterThan(0);
+    }
+  });
+
+  it("removes +1 Cooksta Like spam on perfect tea pours while keeping tips and guest satisfaction intact", () => {
+    let s = enterPrepWithPantry(6202, { amber_snapper: 3 });
+    s = stepWith(s, {
+      command: { type: "set_menu_slot", slotIndex: 0, recipeId: "sushi_amber_snapper", servings: 2, autoSupply: false },
+    }).state;
+    s = stepWith(s, { command: { type: "open_sushi_service" } }).state;
+
+    const seat1 = s.sushi!.seats[1]!;
+    s = finalizeSimState({
+      ...s,
+      sushi: {
+        ...s.sushi!,
+        spawnCooldownSec: 99,
+        likesEarned: 0,
+        server: { ...s.sushi!.server, x: seat1.x },
+        seats: s.sushi!.seats.map((st, idx) => (idx === 1 ? { ...st, occupantId: 91 } : st)),
+        customers: [
+          {
+            id: 91,
+            archetypeId: "guest_b",
+            tierLevel: 1,
+            seatIndex: 1,
+            x: seat1.x,
+            state: "waiting_drink",
+            stateTimerSec: 0,
+            maxWaitSec: TUNING.sushi.drinkWaitSec,
+            angerTimerSec: 0,
+            maxAngerSec: 6,
+            wantsDrink: "green_tea",
+            drinkServedGrade: null,
+            orderedRecipeId: null,
+            likesRollReady: false,
+            satisfaction: 0.5,
+            isPartyGuest: false,
+          },
+        ],
+        activeQte: {
+          kind: "pour_drink",
+          seatIndex: 1,
+          customerId: 91,
+          drink: "green_tea",
+          fillRatio: 0.8,
+          foamRatio: 0.08,
+          pouring: false,
+          released: true,
+          settleElapsedSec: 0.21,
+          totalElapsedSec: 1.5,
+          maxAutoCheckSec: 4.5,
+          preCheckDelaySec: 0.22,
+        },
+      },
+    });
+    const res = stepWith(s, {});
+    expect(res.events.some((e) => e.type === "drink_poured" && e.grade === "perfect")).toBe(true);
+    expect(res.state.sushi!.perfectPours).toBe(1);
+    expect(res.state.sushi!.tipsGold).toBeGreaterThan(0);
+    expect(res.state.sushi!.customers[0]!.satisfaction).toBe(1);
+    // Perfect pour must NOT spam Cooksta Likes
+    expect(res.state.sushi!.likesEarned).toBe(0);
+  });
+
+  it("curves Dish Enhancement to +35%/lv with front-loaded fillets and enforces raised Cooksta rank thresholds", () => {
+    expect(RECIPE_PRICE_SCALE_PER_LEVEL).toBe(0.35);
+    expect(ENHANCE_FILLET_STEPS).toEqual([2, 3, 4, 6, 8, 11, 15, 20, 26]);
+
+    const snapper = getRecipeById("sushi_amber_snapper")!;
+    const lv1Price = getRecipePrice(snapper, 1);
+    const lv2Price = getRecipePrice(snapper, 2);
+    const lv3Price = getRecipePrice(snapper, 3);
+    expect(lv2Price).toBe(Math.round(snapper.basePriceGold * 1.35));
+    expect(lv3Price).toBe(Math.round(snapper.basePriceGold * 1.7));
+
+    // Break-even servings for Lv.1 -> Lv.2: opportunity cost (2 fillets * lv1Price) / per-serving gain (~5.7 -> ~6 servings)
+    const lv1CostFillets = getRecipeEnhanceFilletCost(snapper, 1)!;
+    const lv2CostFillets = getRecipeEnhanceFilletCost(snapper, 2)!;
+    expect(lv1CostFillets).toBe(2);
+    expect(lv2CostFillets).toBe(3);
+    const breakEvenLv2 = (lv1CostFillets * lv1Price) / (lv2Price - lv1Price);
+    const breakEvenLv3 = (lv2CostFillets * lv2Price) / (lv3Price - lv2Price);
+    expect(breakEvenLv2).toBeGreaterThanOrEqual(5);
+    expect(breakEvenLv2).toBeLessThanOrEqual(7);
+    expect(breakEvenLv3).toBeGreaterThanOrEqual(9);
+    expect(breakEvenLv3).toBeLessThanOrEqual(15);
+
+    // Verify exact raised Cooksta thresholds across all 6 tiers
+    expect(REPUTATION_THRESHOLDS.map((t) => t.minLikes)).toEqual([0, 12, 35, 75, 140, 240]);
+    expect(REPUTATION_THRESHOLDS.map((t) => t.minTaste)).toEqual([0, 35, 75, 135, 210, 310]);
+    expect(computeReputationRank(11, 35)).toBe("coal");
+    expect(computeReputationRank(12, 35)).toBe("bronze");
+    expect(computeReputationRank(34, 75)).toBe("bronze");
+    expect(computeReputationRank(35, 75)).toBe("silver");
+    expect(computeReputationRank(75, 134)).toBe("silver");
+    expect(computeReputationRank(75, 135)).toBe("gold");
+    expect(computeReputationRank(140, 210)).toBe("platinum");
+    expect(computeReputationRank(240, 310)).toBe("diamond");
   });
 });

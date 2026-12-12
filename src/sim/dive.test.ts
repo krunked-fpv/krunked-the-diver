@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ASSET_KEY_SET } from "../assets/manifest.js";
-import { SHALLOWS_SPECIES, deriveDiveStats, getNextGearTier } from "../data/index.js";
+import {
+  SHALLOWS_SPECIES,
+  TUNING,
+  WORKSHOP_CMD,
+  deriveDiveStats,
+  evaluateDepthPressure,
+  getDockFishFilletSellPrice,
+  getNextGearTier,
+  getRecipeBySpeciesId,
+  getTotalGearUpgradeGold,
+} from "../data/index.js";
 import {
   createInitialSimState,
   createNeutralInputFrame,
@@ -17,7 +27,6 @@ import {
   type SimState,
 } from "../contracts/index.js";
 import { ParticlesAndVfx } from "../render/ParticlesAndVfx.js";
-import { TUNING, evaluateDepthPressure, WORKSHOP_CMD } from "../data/index.js";
 
 function stepWith(state: SimState, partial: Partial<InputFrame>): { state: SimState; events: readonly SimEvent[] } {
   const input: InputFrame = { ...createNeutralInputFrame(state.tick + 1), ...partial };
@@ -241,7 +250,7 @@ describe("Slice 2A deterministic dive simulation", () => {
   it("purchases iDiver upgrades in boat intermission and advances evening stub cleanly to Day 2", () => {
     let s = createInitialSimState(42);
     s = stepWith(s, { command: { type: "start_new_game", seed: 42 } }).state;
-    s = finalizeSimState({ ...s, meta: { ...s.meta, gold: 400 } });
+    s = finalizeSimState({ ...s, meta: { ...s.meta, gold: 1100 } });
 
     for (const key of ["o2TankLevel", "cargoBoxLevel", "divingSuitLevel", "harpoonLevel"] as const) {
       const next = getNextGearTier(key, s.meta.gear[key])!;
@@ -430,14 +439,23 @@ describe("Sprint 1: dive feel, capture triangle, Salvage Drone, weapon integrity
   });
 
   it("wires Salvage Drone extraction (weight relief, sleeping apex 3★, rescue survival, zero duplication, zero-charge/empty guards)", () => {
-    // Boat upgrade ladder supports salvageDroneLevel 1->3, knifeLevel 2-3, and coral_carbine buy/upgrade
+    // Boat upgrade ladder supports salvageDroneLevel 1->3 (ore-gated at Lv.2-3), knifeLevel 2-3, and coral_carbine buy/upgrade
     let boat = createInitialSimState(3103);
     boat = stepWith(boat, { command: { type: "start_new_game", seed: 3103 } }).state;
-    boat = finalizeSimState({ ...boat, meta: { ...boat.meta, gold: 2500 } });
+    boat = finalizeSimState({
+      ...boat,
+      meta: {
+        ...boat.meta,
+        gold: 2500,
+        pantry: { copper_ore: 1, iron_ore: 1, silver_ore: 1, amethyst_crystal: 1 },
+      },
+    });
     for (let lv = 1; lv <= 3; lv++) {
       boat = stepWith(boat, { command: { type: "buy_gear_upgrade", key: "salvageDroneLevel" } }).state;
       expect(boat.meta.gear.salvageDroneLevel).toBe(lv);
     }
+    expect(boat.meta.pantry["copper_ore"]).toBeUndefined();
+    expect(boat.meta.pantry["amethyst_crystal"]).toBeUndefined();
     expect(deriveDiveStats(boat.meta.gear).droneCalls).toBe(3);
     boat = stepWith(boat, { command: { type: "buy_gear_upgrade", key: "knifeLevel" } }).state;
     expect(boat.meta.gear.knifeLevel).toBe(2);
@@ -733,5 +751,126 @@ describe("Sprint 1: dive feel, capture triangle, Salvage Drone, weapon integrity
     expect(hitDuringQte.state.dive!.harpoon.phase).toBe("retracting");
     expect(hitDuringQte.state.dive!.harpoon.struggle).toBeNull();
     expect(hitDuringQte.state.dive!.diver.invulnTicks).toBe(TUNING.diver.invulnTicks);
+  });
+});
+
+describe("Sprint 2A: no dock double-dip, 50% dock fish sell, and ~7,500g ore-gated gear ladder", () => {
+  it("eliminates surfacing fish-gold double-dip while still paying salvaged relic/treasure bounties", () => {
+    let s = launchDayDive(4101);
+    s = finalizeSimState({
+      ...s,
+      meta: { ...s.meta, gold: 100 },
+      dive: {
+        ...s.dive!,
+        depthMeters: 1.0,
+        diver: { ...s.dive!.diver, x: 0, y: 1.0, surfaceHoldSec: 0.99 },
+        bag: [
+          {
+            uid: 1,
+            kind: "fish_whole",
+            itemId: "skipjack_tuna",
+            speciesId: "skipjack_tuna",
+            quantity: 2,
+            unitWeightKg: 4.8,
+            starRank: 3,
+          },
+          {
+            uid: 2,
+            kind: "material",
+            itemId: "copper_ore",
+            speciesId: null,
+            quantity: 2,
+            unitWeightKg: 0.8,
+            starRank: 2,
+          },
+          {
+            uid: 3,
+            kind: "material",
+            itemId: "gold_coins",
+            speciesId: null,
+            quantity: 45,
+            unitWeightKg: 0,
+            starRank: 1,
+          },
+        ],
+      },
+    });
+    for (let i = 0; i < 5; i++) {
+      s = stepWith(s, { interactHeld: true }).state;
+      if (s.phase === "dive_summary") break;
+    }
+    expect(s.phase).toBe("dive_summary");
+    // Only the 45g treasure bounty is awarded at dock — 0g double-dip for fish kept in pantry!
+    expect(s.meta.lastDiveSummary?.goldFound).toBe(45);
+    expect(s.meta.gold).toBe(145);
+    expect(s.meta.pantry["skipjack_tuna"]).toBeGreaterThanOrEqual(6);
+    expect(s.meta.pantry["copper_ore"]).toBe(2);
+  });
+
+  it("supports optional 50% Boat Ledger dock fish liquidation without softlocking cash", () => {
+    let s = createInitialSimState(4102);
+    s = stepWith(s, { command: { type: "start_new_game", seed: 4102 } }).state;
+    s = finalizeSimState({
+      ...s,
+      meta: { ...s.meta, gold: 0, pantry: { amber_snapper: 3 } },
+    });
+
+    const recipe = getRecipeBySpeciesId("amber_snapper")!;
+    const unitSell = getDockFishFilletSellPrice("amber_snapper");
+    expect(unitSell).toBe(Math.round((recipe.basePriceGold / recipe.filletsPerServing) * 0.5));
+
+    // Sell 1 fillet -> awards exact 50% unit payout and leaves 2 fillets
+    s = stepWith(s, {
+      command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.sellPantryFish("amber_snapper", 1) },
+    }).state;
+    expect(s.meta.gold).toBe(unitSell);
+    expect(s.meta.pantry["amber_snapper"]).toBe(2);
+    expect(s.meta.lifetime.totalGoldEarned).toBe(unitSell);
+
+    // Sell remaining 2 fillets -> cleans pantry key completely
+    s = stepWith(s, {
+      command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.sellPantryFish("amber_snapper", 10) },
+    }).state;
+    expect(s.meta.gold).toBe(unitSell * 3);
+    expect(s.meta.pantry["amber_snapper"]).toBeUndefined();
+
+    // Selling empty stock is a safe no-op
+    const beforeGold = s.meta.gold;
+    s = stepWith(s, {
+      command: { type: "equip_firearm", weaponId: WORKSHOP_CMD.sellPantryFish("amber_snapper", 1) },
+    }).state;
+    expect(s.meta.gold).toBe(beforeGold);
+  });
+
+  it("scales total iDiver gear tracks to ~7,500g and enforces ore sinks on Lv.3-5 upgrades", () => {
+    const totalGearGold = getTotalGearUpgradeGold();
+    expect(totalGearGold).toBeGreaterThanOrEqual(7000);
+    expect(totalGearGold).toBeLessThanOrEqual(8000);
+
+    let s = createInitialSimState(4103);
+    s = stepWith(s, { command: { type: "start_new_game", seed: 4103 } }).state;
+    s = finalizeSimState({
+      ...s,
+      meta: {
+        ...s.meta,
+        gold: 5000,
+        gear: { ...s.meta.gear, o2TankLevel: 2, divingSuitLevel: 2 },
+        pantry: {},
+      },
+    });
+
+    // Lv.3 Air Tank requires copper_ore: 1 -> blocked without ore, zero gold deducted
+    const goldBefore = s.meta.gold;
+    const blocked = stepWith(s, { command: { type: "buy_gear_upgrade", key: "o2TankLevel" } });
+    expect(blocked.state.meta.gear.o2TankLevel).toBe(2);
+    expect(blocked.state.meta.gold).toBe(goldBefore);
+
+    // Supply copper_ore: 2 -> Lv.3 Air Tank succeeds and consumes 1 copper_ore cleanly
+    s = finalizeSimState({ ...s, meta: { ...s.meta, pantry: { copper_ore: 2 } } });
+    const lv3Cost = getNextGearTier("o2TankLevel", 2)!.costGold;
+    const bought = stepWith(s, { command: { type: "buy_gear_upgrade", key: "o2TankLevel" } });
+    expect(bought.state.meta.gear.o2TankLevel).toBe(3);
+    expect(bought.state.meta.gold).toBe(goldBefore - lv3Cost);
+    expect(bought.state.meta.pantry["copper_ore"]).toBe(1);
   });
 });

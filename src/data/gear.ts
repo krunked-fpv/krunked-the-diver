@@ -3,12 +3,30 @@
  */
 import type { GearLevels, GearUpgradeKey } from "../contracts/index.js";
 
+export interface MaterialRequirement {
+  readonly itemId: string;
+  readonly quantity: number;
+}
+
 export interface UpgradeTierStat {
   readonly level: number;
   readonly costGold: number;
+  readonly requiredMaterials?: readonly MaterialRequirement[];
   readonly primaryValue: number;
   readonly secondaryValue?: number;
   readonly summary: string;
+}
+
+export function hasRequiredMaterials(
+  pantry: Readonly<Record<string, number>>,
+  requirements?: readonly MaterialRequirement[],
+): boolean {
+  if (!requirements || requirements.length === 0) return true;
+  for (let i = 0; i < requirements.length; i++) {
+    const req = requirements[i]!;
+    if ((pantry[req.itemId] ?? 0) < req.quantity) return false;
+  }
+  return true;
 }
 
 export interface GearUpgradeTrack {
@@ -27,10 +45,34 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     featuredInIntermission: true,
     tiers: [
       { level: 1, costGold: 0, primaryValue: 100, summary: "100 bar O2" },
-      { level: 2, costGold: 50, primaryValue: 145, summary: "145 bar O2" },
-      { level: 3, costGold: 120, primaryValue: 200, summary: "200 bar O2" },
-      { level: 4, costGold: 230, primaryValue: 270, summary: "270 bar O2" },
-      { level: 5, costGold: 390, primaryValue: 350, summary: "350 bar O2" },
+      { level: 2, costGold: 220, primaryValue: 145, summary: "145 bar O2" },
+      {
+        level: 3,
+        costGold: 290,
+        requiredMaterials: [{ itemId: "copper_ore", quantity: 1 }],
+        primaryValue: 200,
+        summary: "200 bar O2",
+      },
+      {
+        level: 4,
+        costGold: 380,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 1 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
+        primaryValue: 270,
+        summary: "270 bar O2",
+      },
+      {
+        level: 5,
+        costGold: 480,
+        requiredMaterials: [
+          { itemId: "amethyst_crystal", quantity: 1 },
+          { itemId: "titanium_ore", quantity: 1 },
+        ],
+        primaryValue: 350,
+        summary: "350 bar O2",
+      },
     ],
   },
   {
@@ -40,10 +82,37 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     featuredInIntermission: true,
     tiers: [
       { level: 1, costGold: 0, primaryValue: 14, secondaryValue: 21, summary: "14 kg / 21 kg max" },
-      { level: 2, costGold: 45, primaryValue: 22, secondaryValue: 32, summary: "22 kg / 32 kg max" },
-      { level: 3, costGold: 110, primaryValue: 34, secondaryValue: 48, summary: "34 kg / 48 kg max" },
-      { level: 4, costGold: 210, primaryValue: 48, secondaryValue: 68, summary: "48 kg / 68 kg max" },
-      { level: 5, costGold: 360, primaryValue: 68, secondaryValue: 96, summary: "68 kg / 96 kg max" },
+      { level: 2, costGold: 200, primaryValue: 22, secondaryValue: 32, summary: "22 kg / 32 kg max" },
+      {
+        level: 3,
+        costGold: 270,
+        requiredMaterials: [{ itemId: "copper_ore", quantity: 1 }],
+        primaryValue: 34,
+        secondaryValue: 48,
+        summary: "34 kg / 48 kg max",
+      },
+      {
+        level: 4,
+        costGold: 350,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 1 },
+          { itemId: "sunken_hull_salvage", quantity: 1 },
+        ],
+        primaryValue: 48,
+        secondaryValue: 68,
+        summary: "48 kg / 68 kg max",
+      },
+      {
+        level: 5,
+        costGold: 440,
+        requiredMaterials: [
+          { itemId: "amethyst_crystal", quantity: 1 },
+          { itemId: "sunken_hull_salvage", quantity: 1 },
+        ],
+        primaryValue: 68,
+        secondaryValue: 96,
+        summary: "68 kg / 96 kg max",
+      },
     ],
   },
   {
@@ -53,10 +122,37 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     featuredInIntermission: true,
     tiers: [
       { level: 1, costGold: 0, primaryValue: 50, summary: "50m safe depth" },
-      { level: 2, costGold: 60, primaryValue: 80, summary: "80m safe depth" },
-      { level: 3, costGold: 150, primaryValue: 150, summary: "150m safe depth" },
-      { level: 4, costGold: 300, primaryValue: 230, summary: "230m safe depth" },
-      { level: 5, costGold: 520, primaryValue: 375, summary: "375m safe depth" },
+      { level: 2, costGold: 280, primaryValue: 80, summary: "80m safe depth" },
+      {
+        level: 3,
+        costGold: 360,
+        requiredMaterials: [
+          { itemId: "copper_ore", quantity: 2 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
+        primaryValue: 150,
+        summary: "150m safe depth",
+      },
+      {
+        level: 4,
+        costGold: 460,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 2 },
+          { itemId: "sunken_hull_salvage", quantity: 1 },
+        ],
+        primaryValue: 230,
+        summary: "230m safe depth",
+      },
+      {
+        level: 5,
+        costGold: 580,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 2 },
+          { itemId: "amethyst_crystal", quantity: 1 },
+        ],
+        primaryValue: 375,
+        summary: "375m safe depth",
+      },
     ],
   },
   {
@@ -66,10 +162,37 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     featuredInIntermission: true,
     tiers: [
       { level: 1, costGold: 0, primaryValue: 16, secondaryValue: 9.2, summary: "16 dmg · 9.2m line" },
-      { level: 2, costGold: 55, primaryValue: 24, secondaryValue: 10.6, summary: "24 dmg · 10.6m line" },
-      { level: 3, costGold: 135, primaryValue: 34, secondaryValue: 12.0, summary: "34 dmg · 12.0m line" },
-      { level: 4, costGold: 260, primaryValue: 46, secondaryValue: 13.4, summary: "46 dmg · 13.4m line" },
-      { level: 5, costGold: 440, primaryValue: 62, secondaryValue: 14.8, summary: "62 dmg · 14.8m line" },
+      { level: 2, costGold: 230, primaryValue: 24, secondaryValue: 10.6, summary: "24 dmg · 10.6m line" },
+      {
+        level: 3,
+        costGold: 300,
+        requiredMaterials: [
+          { itemId: "copper_ore", quantity: 1 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
+        primaryValue: 34,
+        secondaryValue: 12.0,
+        summary: "34 dmg · 12.0m line",
+      },
+      {
+        level: 4,
+        costGold: 390,
+        requiredMaterials: [{ itemId: "silver_ore", quantity: 2 }],
+        primaryValue: 46,
+        secondaryValue: 13.4,
+        summary: "46 dmg · 13.4m line",
+      },
+      {
+        level: 5,
+        costGold: 490,
+        requiredMaterials: [
+          { itemId: "amethyst_crystal", quantity: 2 },
+          { itemId: "titanium_ore", quantity: 1 },
+        ],
+        primaryValue: 62,
+        secondaryValue: 14.8,
+        summary: "62 dmg · 14.8m line",
+      },
     ],
   },
   {
@@ -79,8 +202,17 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     featuredInIntermission: true,
     tiers: [
       { level: 1, costGold: 0, primaryValue: 12, summary: "12 slash dmg" },
-      { level: 2, costGold: 75, primaryValue: 17, summary: "17 slash dmg" },
-      { level: 3, costGold: 180, primaryValue: 22, summary: "22 slash dmg" },
+      { level: 2, costGold: 180, primaryValue: 17, summary: "17 slash dmg" },
+      {
+        level: 3,
+        costGold: 260,
+        requiredMaterials: [
+          { itemId: "copper_ore", quantity: 1 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
+        primaryValue: 22,
+        summary: "22 slash dmg",
+      },
     ],
   },
   {
@@ -90,9 +222,27 @@ export const GEAR_UPGRADE_TRACKS: readonly GearUpgradeTrack[] = Object.freeze([
     featuredInIntermission: true,
     tiers: [
       { level: 0, costGold: 0, primaryValue: 0, summary: "0 calls/dive" },
-      { level: 1, costGold: 200, primaryValue: 1, summary: "1 call/dive" },
-      { level: 2, costGold: 420, primaryValue: 2, summary: "2 calls/dive" },
-      { level: 3, costGold: 680, primaryValue: 3, summary: "3 calls/dive" },
+      { level: 1, costGold: 240, primaryValue: 1, summary: "1 call/dive" },
+      {
+        level: 2,
+        costGold: 420,
+        requiredMaterials: [
+          { itemId: "copper_ore", quantity: 1 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
+        primaryValue: 2,
+        summary: "2 calls/dive",
+      },
+      {
+        level: 3,
+        costGold: 680,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 1 },
+          { itemId: "amethyst_crystal", quantity: 1 },
+        ],
+        primaryValue: 3,
+        summary: "3 calls/dive",
+      },
     ],
   },
 ]);
@@ -127,6 +277,17 @@ export function getMaxGearLevel(key: GearUpgradeKey): number {
 export function getMinGearLevel(key: GearUpgradeKey): number {
   const track = GEAR_TRACK_BY_KEY.get(key)!;
   return track.tiers[0]!.level;
+}
+
+export function getTotalGearUpgradeGold(): number {
+  let total = 0;
+  for (let i = 0; i < GEAR_UPGRADE_TRACKS.length; i++) {
+    const track = GEAR_UPGRADE_TRACKS[i]!;
+    for (let t = 0; t < track.tiers.length; t++) {
+      total += track.tiers[t]!.costGold;
+    }
+  }
+  return total;
 }
 
 export interface DerivedDiveStats {

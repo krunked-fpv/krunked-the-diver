@@ -330,6 +330,7 @@ function handleMenuCommand(
 
     case "equip_firearm": {
       if (state.phase !== "boat") return null;
+      // Handles Boat Workshop commands (buy_bp/craft/upgrade/tips) and dock Ledger sell_pantry_fish
       const nextMeta = applyWorkshopFirearmCommand(state.meta, command.weaponId, nextTick, events);
       if (nextMeta === null) return null;
       return {

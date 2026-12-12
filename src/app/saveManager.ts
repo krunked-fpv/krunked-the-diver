@@ -38,12 +38,21 @@ export interface StorageLike {
   removeItem?(key: string): void;
 }
 
+export interface PersistedSaveDataPayload extends SaveDataPayload {
+  readonly rngState?: number;
+  readonly diveAttempts?: number;
+}
+
+export interface PersistedSaveData extends PersistedSaveDataPayload {
+  readonly checksum: string;
+}
+
 export interface SaveLoadResult {
   readonly ok: boolean;
   readonly hasExistingSave: boolean;
   readonly recovered: boolean;
   readonly reason: string | null;
-  readonly data: SaveData;
+  readonly data: PersistedSaveData;
 }
 
 const VALID_TIME_OF_DAY = new Set<TimeOfDay>(["morning", "afternoon", "evening"]);
@@ -71,7 +80,19 @@ function clampGear(key: GearUpgradeKey, raw: unknown): number {
   return Math.round(finiteNumber(raw, min, min, max));
 }
 
-export function computeSaveChecksum(payload: SaveDataPayload): string {
+function normalizeRngState(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const normalized = raw >>> 0;
+  return normalized === 0 ? DEFAULT_RNG_SEED : normalized;
+}
+
+function deriveFallbackRngState(seed: number, day: number, diveAttempts: number): number {
+  const base = (seed ^ Math.imul(day, 0x9e3779b1)) >>> 0;
+  if (diveAttempts <= 0) return base || DEFAULT_RNG_SEED;
+  return (base ^ Math.imul(diveAttempts, 0x85ebca6b)) >>> 0 || DEFAULT_RNG_SEED;
+}
+
+export function computeSaveChecksum(payload: PersistedSaveDataPayload): string {
   return fnv1a32Hex(JSON.stringify(payload));
 }
 
@@ -80,15 +101,24 @@ export function buildSaveData(
   renderSettings: RenderSettings,
   controlsProfile: ControlsProfile,
   savedAtIso = new Date().toISOString(),
-): SaveData {
+  diveAttempts?: number,
+): PersistedSaveData {
   const meta =
     state.phase === "sushi_prep" || state.phase === "sushi_service"
       ? refundMenuStockToPantry(state.meta, state.sushi)
       : state.meta;
-  const payload: SaveDataPayload = {
+  const seed = state.seed >>> 0 || DEFAULT_RNG_SEED;
+  const rngState = state.rngState >>> 0 || DEFAULT_RNG_SEED;
+  const normalizedAttempts = Math.max(
+    meta.lifetime.totalDives,
+    Math.floor(finiteNumber(diveAttempts, 0, 0, 1_000_000)),
+  );
+  const payload: PersistedSaveDataPayload = {
     schemaVersion: SAVE_SCHEMA_VERSION,
     savedAtIso,
-    seed: state.seed >>> 0 || DEFAULT_RNG_SEED,
+    seed,
+    rngState,
+    diveAttempts: normalizedAttempts,
     day: Math.max(1, Math.floor(state.day)),
     timeOfDay: state.timeOfDay,
     weather: state.weather,
@@ -104,11 +134,14 @@ export function buildSaveData(
   };
 }
 
-export function createDefaultSaveData(seed = DEFAULT_RNG_SEED): SaveData {
-  const payload: SaveDataPayload = {
+export function createDefaultSaveData(seed = DEFAULT_RNG_SEED): PersistedSaveData {
+  const normalizedSeed = seed >>> 0 || DEFAULT_RNG_SEED;
+  const payload: PersistedSaveDataPayload = {
     schemaVersion: SAVE_SCHEMA_VERSION,
     savedAtIso: "1970-01-01T00:00:00.000Z",
-    seed: seed >>> 0 || DEFAULT_RNG_SEED,
+    seed: normalizedSeed,
+    rngState: normalizedSeed,
+    diveAttempts: 0,
     day: 1,
     timeOfDay: "morning",
     weather: "sunny",
@@ -127,7 +160,9 @@ export function createDefaultSaveData(seed = DEFAULT_RNG_SEED): SaveData {
   };
 }
 
-function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData } | { ok: false; reason: string } {
+function validateAndNormalizePayload(
+  raw: unknown,
+): { ok: true; data: PersistedSaveData } | { ok: false; reason: string } {
   if (!isRecord(raw)) return { ok: false, reason: "root is not an object" };
   if (raw["schemaVersion"] !== SAVE_SCHEMA_VERSION) {
     return { ok: false, reason: `unsupported schemaVersion: ${String(raw["schemaVersion"])}` };
@@ -337,11 +372,21 @@ function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData }
   const forecast: WeatherKind[] =
     rawForecast.length >= 2 ? [rawForecast[0]!, rawForecast[1]!] : ["sunny", "sunny"];
 
-  const normalizedPayload: SaveDataPayload = {
+  const seed = (typeof raw["seed"] === "number" ? raw["seed"] >>> 0 : DEFAULT_RNG_SEED) || DEFAULT_RNG_SEED;
+  const day = Math.max(1, Math.floor(finiteNumber(raw["day"], 1, 1, 99999)));
+  const diveAttempts = Math.max(
+    meta.lifetime.totalDives,
+    Math.floor(finiteNumber(raw["diveAttempts"], meta.lifetime.totalDives, 0, 1_000_000)),
+  );
+  const rngState = normalizeRngState(raw["rngState"]) ?? deriveFallbackRngState(seed, day, diveAttempts);
+
+  const normalizedPayload: PersistedSaveDataPayload = {
     schemaVersion: SAVE_SCHEMA_VERSION,
     savedAtIso: typeof raw["savedAtIso"] === "string" ? raw["savedAtIso"] : "1970-01-01T00:00:00.000Z",
-    seed: (typeof raw["seed"] === "number" ? raw["seed"] >>> 0 : DEFAULT_RNG_SEED) || DEFAULT_RNG_SEED,
-    day: Math.max(1, Math.floor(finiteNumber(raw["day"], 1, 1, 99999))),
+    seed,
+    rngState,
+    diveAttempts,
+    day,
     timeOfDay: raw["timeOfDay"] as TimeOfDay,
     weather: raw["weather"] as WeatherKind,
     forecast,
@@ -360,7 +405,9 @@ function validateAndNormalizePayload(raw: unknown): { ok: true; data: SaveData }
   };
 }
 
-export function parseSaveJson(rawJson: string): { ok: true; data: SaveData } | { ok: false; reason: string } {
+export function parseSaveJson(
+  rawJson: string,
+): { ok: true; data: PersistedSaveData } | { ok: false; reason: string } {
   if (typeof rawJson !== "string" || rawJson.length === 0 || rawJson.length > 512_000) {
     return { ok: false, reason: "empty or oversized save payload" };
   }
@@ -372,13 +419,21 @@ export function parseSaveJson(rawJson: string): { ok: true; data: SaveData } | {
   }
 }
 
-export function hydrateSimStateFromSave(save: SaveData, phase: SimState["phase"] = "title"): SimState {
+export function hydrateSimStateFromSave(
+  save: SaveData & Partial<Pick<PersistedSaveData, "rngState" | "diveAttempts">>,
+  phase: SimState["phase"] = "title",
+): SimState {
   const seed = save.seed >>> 0 || DEFAULT_RNG_SEED;
+  const attempts = Math.max(
+    save.meta.lifetime.totalDives,
+    Math.floor(finiteNumber(save.diveAttempts, 0, 0, 1_000_000)),
+  );
+  const rngState = normalizeRngState(save.rngState) ?? deriveFallbackRngState(seed, save.day, attempts);
   return finalizeSimState({
     schemaVersion: 1,
     tick: 0,
     seed,
-    rngState: (seed ^ Math.imul(save.day, 0x9e3779b1)) >>> 0 || DEFAULT_RNG_SEED,
+    rngState,
     phase,
     previousPhase: null,
     day: save.day,
@@ -408,10 +463,15 @@ function defaultBrowserStorage(): StorageLike | null {
 export class SaveManager {
   private readonly storage: StorageLike | null;
   private readonly key: string;
+  private diveAttempts = 0;
 
   constructor(storage: StorageLike | null = defaultBrowserStorage(), key = SAVE_STORAGE_KEY) {
     this.storage = storage;
     this.key = key;
+  }
+
+  resetDiveAttempts(): void {
+    this.diveAttempts = 0;
   }
 
   load(): SaveLoadResult {
@@ -425,23 +485,68 @@ export class SaveManager {
       return { ok: false, hasExistingSave: false, recovered: true, reason: "storage read failed", data: createDefaultSaveData() };
     }
     if (raw === null) {
+      this.diveAttempts = 0;
       return { ok: true, hasExistingSave: false, recovered: false, reason: null, data: createDefaultSaveData() };
     }
     const parsed = parseSaveJson(raw);
     if (!parsed.ok) {
       // Recover cleanly without throwing and heal corrupt slot with fresh valid payload
       const fresh = createDefaultSaveData();
+      this.diveAttempts = 0;
       this.writeRaw(JSON.stringify(fresh));
       return { ok: false, hasExistingSave: false, recovered: true, reason: parsed.reason, data: fresh };
     }
+    this.diveAttempts = Math.max(
+      parsed.data.meta.lifetime.totalDives,
+      parsed.data.diveAttempts ?? 0,
+    );
     return { ok: true, hasExistingSave: true, recovered: false, reason: null, data: parsed.data };
   }
 
   save(state: SimState, renderSettings: RenderSettings, controlsProfile: ControlsProfile): string {
-    const record = buildSaveData(state, renderSettings, controlsProfile);
+    this.diveAttempts = Math.max(this.diveAttempts, state.meta.lifetime.totalDives);
+    const record = buildSaveData(
+      state,
+      renderSettings,
+      controlsProfile,
+      new Date().toISOString(),
+      this.diveAttempts,
+    );
     const json = JSON.stringify(record);
     this.writeRaw(json);
     return json;
+  }
+
+  /**
+   * Persist live RNG advance & dive attempt counter on dive launch without mutating
+   * boat meta/pantry so refreshing mid-dive cannot save-scum identical Blue Hole spawns.
+   */
+  recordDiveAttempt(nextRngState: number, savedAtIso = new Date().toISOString()): boolean {
+    if (!this.storage) return false;
+    let raw: string | null = null;
+    try {
+      raw = this.storage.getItem(this.key);
+    } catch {
+      return false;
+    }
+    if (raw === null) return false;
+    const parsed = parseSaveJson(raw);
+    if (!parsed.ok) return false;
+    const { checksum: _omit, ...base } = parsed.data;
+    const nextAttempts = Math.max(this.diveAttempts, base.diveAttempts ?? 0, base.meta.lifetime.totalDives) + 1;
+    let rngState = normalizeRngState(nextRngState) ?? DEFAULT_RNG_SEED;
+    if (rngState === base.rngState) {
+      rngState = (rngState ^ Math.imul(nextAttempts, 0x9e3779b1)) >>> 0 || DEFAULT_RNG_SEED;
+    }
+    this.diveAttempts = nextAttempts;
+    const payload: PersistedSaveDataPayload = {
+      ...base,
+      savedAtIso,
+      rngState,
+      diveAttempts: nextAttempts,
+    };
+    this.writeRaw(JSON.stringify({ ...payload, checksum: computeSaveChecksum(payload) }));
+    return true;
   }
 
   /** Update saved settings/controls on an existing valid checkpoint without overwriting meta mid-service. */
@@ -461,7 +566,7 @@ export class SaveManager {
     const parsed = parseSaveJson(raw);
     if (!parsed.ok) return false;
     const { checksum: _omit, ...base } = parsed.data;
-    const payload: SaveDataPayload = {
+    const payload: PersistedSaveDataPayload = {
       ...base,
       savedAtIso,
       renderSettings,
@@ -471,9 +576,13 @@ export class SaveManager {
     return true;
   }
 
-  importJson(rawJson: string): SaveData | null {
+  importJson(rawJson: string): PersistedSaveData | null {
     const parsed = parseSaveJson(rawJson);
     if (!parsed.ok) return null;
+    this.diveAttempts = Math.max(
+      parsed.data.meta.lifetime.totalDives,
+      parsed.data.diveAttempts ?? 0,
+    );
     this.writeRaw(JSON.stringify(parsed.data));
     return parsed.data;
   }

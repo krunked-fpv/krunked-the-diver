@@ -350,7 +350,12 @@ export class GameApp {
       this.hud.ingestEvents(res.events);
       this.audio.playEvents(res.events, this.renderSettings);
       if (shouldAutoSave(this.prevState, this.state, res.events)) {
+        if (input.command?.type === "start_new_game") {
+          this.saveManager.resetDiveAttempts();
+        }
         this.persist();
+      } else if (this.prevState.phase !== "dive" && this.state.phase === "dive") {
+        this.saveManager.recordDiveAttempt(this.state.rngState);
       }
     }
     if (
@@ -488,6 +493,7 @@ export class GameApp {
   }
 
   private reset(seed = DEFAULT_RNG_SEED): SimState {
+    this.saveManager.resetDiveAttempts();
     this.state = createInitialSimState(seed);
     this.prevState = this.state;
     this.accumulator = 0;

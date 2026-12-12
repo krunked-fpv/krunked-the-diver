@@ -10,7 +10,7 @@ import type {
   GearLevels,
   HarpoonTipKind,
 } from "../contracts/index.js";
-import { FIREARMS, type FirearmDefinition } from "./gear.js";
+import { FIREARMS, type FirearmDefinition, type MaterialRequirement } from "./gear.js";
 
 export const MAX_WEAPON_TIER = 3 as const;
 export const MAX_HARPOON_TIP_TIER = 3 as const;
@@ -39,6 +39,7 @@ export interface WeaponTierSpec {
   readonly label: string;
   readonly upgradeCostGold: number;
   readonly upgradeBlueprints: number;
+  readonly requiredMaterials?: readonly MaterialRequirement[];
   readonly element: WeaponElement;
   readonly damage: number;
   readonly statusKind: DiveProjectile["statusKind"];
@@ -72,6 +73,7 @@ export interface HarpoonTipTierSpec {
   readonly tier: 1 | 2 | 3;
   readonly label: string;
   readonly costGold: number;
+  readonly requiredMaterials?: readonly MaterialRequirement[];
   readonly bonusDamage: number;
   readonly statusTicks: number;
   readonly qteDrainScale: number;
@@ -131,8 +133,9 @@ const STARTER_WEAPON_WRAPPERS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 2 as const,
         label: `${base.name} II`,
-        upgradeCostGold: 130,
+        upgradeCostGold: 180,
         upgradeBlueprints: 0,
+        requiredMaterials: [{ itemId: "copper_ore", quantity: 1 }],
         element: "kinetic" as const,
         damage: base.damage + base.tierBonusDamage,
         statusKind: "none" as const,
@@ -149,8 +152,12 @@ const STARTER_WEAPON_WRAPPERS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 3 as const,
         label: `Volt ${base.name}`,
-        upgradeCostGold: 260,
+        upgradeCostGold: 360,
         upgradeBlueprints: 1,
+        requiredMaterials: [
+          { itemId: "iron_ore", quantity: 1 },
+          { itemId: "silver_ore", quantity: 1 },
+        ],
         element: "shock" as const,
         damage: base.damage + base.tierBonusDamage * 2,
         statusKind: "shock" as const,
@@ -212,8 +219,9 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 2,
         label: "Deep-Sleep Rifle II",
-        upgradeCostGold: 175,
+        upgradeCostGold: 220,
         upgradeBlueprints: 1,
+        requiredMaterials: [{ itemId: "copper_ore", quantity: 2 }],
         element: "tranq",
         damage: 4,
         statusKind: "tranq",
@@ -230,8 +238,12 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 3,
         label: "Modified Hush III",
-        upgradeCostGold: 320,
+        upgradeCostGold: 420,
         upgradeBlueprints: 2,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 2 },
+          { itemId: "amethyst_crystal", quantity: 1 },
+        ],
         element: "tranq",
         damage: 6,
         statusKind: "tranq",
@@ -290,8 +302,12 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 2,
         label: "Wide Net Gun II",
-        upgradeCostGold: 195,
+        upgradeCostGold: 240,
         upgradeBlueprints: 1,
+        requiredMaterials: [
+          { itemId: "copper_ore", quantity: 1 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
         element: "net",
         damage: 0,
         statusKind: "net",
@@ -308,8 +324,12 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 3,
         label: "Steel-Weave Net III",
-        upgradeCostGold: 350,
+        upgradeCostGold: 450,
         upgradeBlueprints: 2,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 2 },
+          { itemId: "sunken_hull_salvage", quantity: 1 },
+        ],
         element: "net",
         damage: 0,
         statusKind: "net",
@@ -368,8 +388,12 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 2,
         label: "Shock-Core Sniper II",
-        upgradeCostGold: 240,
+        upgradeCostGold: 300,
         upgradeBlueprints: 1,
+        requiredMaterials: [
+          { itemId: "iron_ore", quantity: 2 },
+          { itemId: "silver_ore", quantity: 1 },
+        ],
         element: "shock",
         damage: 82,
         statusKind: "shock",
@@ -386,8 +410,12 @@ export const WORKSHOP_WEAPONS: readonly CraftableWeaponDefinition[] = Object.fre
       {
         tier: 3,
         label: "Thermal-Core Sniper III",
-        upgradeCostGold: 420,
+        upgradeCostGold: 540,
         upgradeBlueprints: 2,
+        requiredMaterials: [
+          { itemId: "amethyst_crystal", quantity: 1 },
+          { itemId: "titanium_ore", quantity: 1 },
+        ],
         element: "flame",
         damage: 106,
         statusKind: "flame",
@@ -462,7 +490,11 @@ export const HARPOON_TIP_DEFS: readonly HarpoonTipDefinition[] = Object.freeze([
       {
         tier: 2,
         label: "Arc Tip II",
-        costGold: 220,
+        costGold: 260,
+        requiredMaterials: [
+          { itemId: "copper_ore", quantity: 1 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
         bonusDamage: 12,
         statusTicks: 110,
         qteDrainScale: 0.52,
@@ -475,7 +507,11 @@ export const HARPOON_TIP_DEFS: readonly HarpoonTipDefinition[] = Object.freeze([
       {
         tier: 3,
         label: "Storm Tip III",
-        costGold: 360,
+        costGold: 420,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 1 },
+          { itemId: "amethyst_crystal", quantity: 1 },
+        ],
         bonusDamage: 19,
         statusTicks: 140,
         qteDrainScale: 0.44,
@@ -511,7 +547,11 @@ export const HARPOON_TIP_DEFS: readonly HarpoonTipDefinition[] = Object.freeze([
       {
         tier: 2,
         label: "Venom Spine II",
-        costGold: 195,
+        costGold: 240,
+        requiredMaterials: [
+          { itemId: "copper_ore", quantity: 1 },
+          { itemId: "iron_ore", quantity: 1 },
+        ],
         bonusDamage: 10,
         statusTicks: 200,
         qteDrainScale: 0.76,
@@ -524,7 +564,11 @@ export const HARPOON_TIP_DEFS: readonly HarpoonTipDefinition[] = Object.freeze([
       {
         tier: 3,
         label: "Abyssal Toxin III",
-        costGold: 330,
+        costGold: 390,
+        requiredMaterials: [
+          { itemId: "silver_ore", quantity: 1 },
+          { itemId: "amethyst_crystal", quantity: 1 },
+        ],
         bonusDamage: 16,
         statusTicks: 250,
         qteDrainScale: 0.68,
@@ -628,6 +672,8 @@ export const WORKSHOP_CMD = Object.freeze({
   upgradeWeapon: (weaponId: string) => `upgrade:${weaponId}`,
   craftTip: (tip: Extract<HarpoonTipKind, "shock" | "poison">) => `craft_tip:${tip}`,
   equipTip: (tip: Extract<HarpoonTipKind, "steel" | "shock" | "poison">) => `equip_tip:${tip}`,
+  sellPantryFish: (speciesId: string, quantity = 1) =>
+    `sell_pantry_fish:${speciesId}:${Math.max(1, Math.floor(quantity))}`,
 });
 
 export const POISON_DOT_INTERVAL_TICKS = 25 as const;

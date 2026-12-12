@@ -2,9 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_CONTROLS_PROFILE,
   DEFAULT_RENDER_SETTINGS,
+  SAVE_SCHEMA_VERSION,
   SAVE_STORAGE_KEY,
+  createInitialMetaState,
   createInitialSimState,
   createNeutralInputFrame,
+  fnv1a32Hex,
 } from "../contracts/index.js";
 import { ASSET_MANIFEST } from "../assets/manifest.js";
 import { buildProceduralAtlas } from "../assets/proceduralPack.js";
@@ -12,8 +15,8 @@ import { AxisBaselineCalibrator } from "../input/axisBaseline.js";
 import { InputDriver } from "../input/inputDriver.js";
 import { WebGL2DiverRenderer, computeAdaptiveCamera } from "../render/WebGL2DiverRenderer.js";
 import { shouldAutoSave } from "./gameApp.js";
-import { SaveManager, buildSaveData, hydrateSimStateFromSave, type StorageLike } from "./saveManager.js";
-import { createDiveState, finalizeSimState, stepSim } from "../sim/index.js";
+import { SaveManager, buildSaveData, hydrateSimStateFromSave, parseSaveJson, type StorageLike } from "./saveManager.js";
+import { createDiveState, finalizeSimState, hashSimState, stepSim } from "../sim/index.js";
 
 function createMemoryStorage(): StorageLike & { store: Map<string, string> } {
   const store = new Map<string, string>();
@@ -40,7 +43,7 @@ describe("iDiver upgrade persistence and corruption recovery", () => {
       ...s,
       day: 3,
       timeOfDay: "afternoon",
-      meta: { ...s.meta, gold: 260, pantry: { sunburst_tang: 6 } },
+      meta: { ...s.meta, gold: 600, pantry: { sunburst_tang: 6 } },
     });
     s = stepSim(s, { ...createNeutralInputFrame(2), command: { type: "buy_gear_upgrade", key: "o2TankLevel" } }).state;
     s = stepSim(s, { ...createNeutralInputFrame(3), command: { type: "buy_gear_upgrade", key: "harpoonLevel" } }).state;
@@ -55,7 +58,7 @@ describe("iDiver upgrade persistence and corruption recovery", () => {
     expect(loaded.data.day).toBe(3);
     expect(loaded.data.meta.gear.o2TankLevel).toBe(2);
     expect(loaded.data.meta.gear.harpoonLevel).toBe(2);
-    expect(loaded.data.meta.gold).toBe(155);
+    expect(loaded.data.meta.gold).toBe(150);
     expect(loaded.data.meta.pantry["sunburst_tang"]).toBe(6);
     expect(loaded.data.renderSettings.targetFps).toBe(60);
 
@@ -700,5 +703,93 @@ describe("Sprint 1: 90 FPS save compatibility, clean bindings, F9/Esc aim hygien
         (globalThis as { window?: unknown }).window = prevWindow;
       }
     }
+  });
+});
+
+describe("Sprint 2A: live rngState save persistence, anti-save-scum & v1 compatibility", () => {
+  it("persists live rngState and diveAttempts across reloads so refreshing mid-dive changes Blue Hole layoutSeed", () => {
+    const mem = createMemoryStorage();
+    const mgr = new SaveManager(mem);
+
+    let s = createInitialSimState(0x20262a01);
+    s = stepSim(s, { ...createNeutralInputFrame(1), command: { type: "start_new_game", seed: 0x20262a01 } }).state;
+    s = finalizeSimState({ ...s, meta: { ...s.meta, gold: 120, pantry: { sunburst_tang: 3 } } });
+    mgr.save(s, DEFAULT_RENDER_SETTINGS, DEFAULT_CONTROLS_PROFILE);
+
+    // Attempt 1: launch dive and record dive attempt without altering saved boat pantry/gold
+    const dive1 = stepSim(s, { ...createNeutralInputFrame(2), command: { type: "launch_dive" } }).state;
+    expect(dive1.phase).toBe("dive");
+    const layout1 = dive1.dive!.layoutSeed;
+    expect(mgr.recordDiveAttempt(dive1.rngState)).toBe(true);
+
+    // Simulate browser refresh mid-dive via fresh SaveManager reading same localStorage slot
+    const reloadedMgr = new SaveManager(mem);
+    const loaded1 = reloadedMgr.load();
+    expect(loaded1.ok).toBe(true);
+    expect(loaded1.data.rngState).toBe(dive1.rngState);
+    expect(loaded1.data.diveAttempts).toBe(1);
+    expect(loaded1.data.meta.gold).toBe(120);
+    expect(loaded1.data.meta.pantry["sunburst_tang"]).toBe(3);
+
+    // Hydrate and launch dive again -> must NOT repeat layoutSeed1 (cannot save-scum exact spawns)
+    const hydrated1 = hydrateSimStateFromSave(loaded1.data, "boat");
+    expect(hydrated1.rngState).toBe(dive1.rngState);
+    const dive2 = stepSim(hydrated1, { ...createNeutralInputFrame(1), command: { type: "launch_dive" } }).state;
+    const layout2 = dive2.dive!.layoutSeed;
+    expect(layout2).not.toBe(layout1);
+    expect(reloadedMgr.recordDiveAttempt(dive2.rngState)).toBe(true);
+
+    const loaded2 = new SaveManager(mem).load();
+    expect(loaded2.ok).toBe(true);
+    expect(loaded2.data.diveAttempts).toBe(2);
+    expect(loaded2.data.rngState).toBe(dive2.rngState);
+  });
+
+  it("loads legacy v1 saves omitting rngState/diveAttempts cleanly and preserves bit-for-bit twin-replay determinism", () => {
+    const legacyPayload = {
+      schemaVersion: SAVE_SCHEMA_VERSION,
+      savedAtIso: "2026-12-10T10:00:00.000Z",
+      seed: 987654,
+      day: 4,
+      timeOfDay: "morning" as const,
+      weather: "sunny" as const,
+      forecast: ["sunny", "rain"] as const,
+      nightDiveUsedToday: false,
+      meta: {
+        ...createInitialMetaState(),
+        gold: 420,
+        pantry: { amber_snapper: 5, copper_ore: 2 },
+        lifetime: { ...createInitialMetaState().lifetime, totalDives: 6 },
+      },
+      renderSettings: DEFAULT_RENDER_SETTINGS,
+      controlsProfile: DEFAULT_CONTROLS_PROFILE,
+    };
+    const legacyJson = JSON.stringify({
+      ...legacyPayload,
+      checksum: fnv1a32Hex(JSON.stringify(legacyPayload)),
+    });
+
+    const parsed = parseSaveJson(legacyJson);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.data.meta.gold).toBe(420);
+    expect(parsed.data.diveAttempts).toBe(6);
+    expect(parsed.data.rngState).toBeGreaterThan(0);
+
+    // Twin-replay from hydrated legacy save must match bit-for-bit
+    const runTwin = (): string => {
+      let st = hydrateSimStateFromSave(parsed.data, "boat");
+      st = stepSim(st, { ...createNeutralInputFrame(1), command: { type: "launch_dive" } }).state;
+      for (let i = 0; i < 40; i++) {
+        st = stepSim(st, {
+          ...createNeutralInputFrame(st.tick + 1),
+          moveX: i % 16 < 8 ? 0.6 : -0.6,
+          moveY: 0.7,
+          primaryPressed: i === 15,
+        }).state;
+      }
+      return hashSimState(st);
+    };
+    expect(runTwin()).toBe(runTwin());
   });
 });

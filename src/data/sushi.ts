@@ -23,8 +23,8 @@ export const MAX_STAFF_LEVEL = 10 as const;
 export const MAX_HALL_STAFF = 2 as const;
 export const MAX_KITCHEN_STAFF = 2 as const;
 
-/** Base surplus-fillet cost multipliers to enhance a dish from level `L` -> `L + 1`. */
-const ENHANCE_FILLET_STEPS: readonly number[] = Object.freeze([2, 3, 5, 7, 10, 14, 18, 24, 32]);
+/** Front-loaded surplus-fillet cost multipliers to enhance a dish from level `L` -> `L + 1`. */
+export const ENHANCE_FILLET_STEPS: readonly number[] = Object.freeze([2, 3, 4, 6, 8, 11, 15, 20, 26]);
 
 /**
  * Surplus fish fillets required to enhance `recipe` from `currentLevel` to `currentLevel + 1`.
