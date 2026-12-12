@@ -342,8 +342,13 @@ export class AssetPackLoader {
         }
       }
 
-      // 2. Fall back to dev-only local mount when no IndexedDB overrides decoded
-      if (overriddenKeys === 0 && audioBuffers.size === 0 && typeof fetch === "function") {
+      // 2. Fall back to dev-only local mount when no IndexedDB overrides decoded (Vite dev server only)
+      if (
+        import.meta.env?.DEV === true &&
+        overriddenKeys === 0 &&
+        audioBuffers.size === 0 &&
+        typeof fetch === "function"
+      ) {
         try {
           const res = await fetch("/@diver-assets/custom-pack/manifest.json", { cache: "no-store" });
           if (res.ok) {
